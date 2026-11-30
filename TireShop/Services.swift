@@ -2872,8 +2872,16 @@ struct InvoicesAPI {
         try await client.request("/invoices/\(invoiceId)/email", method: "POST", body: InvoiceEmailInput(to: to))
     }
 
-    func downloadPDF(invoiceId: String, fileName: String? = nil) async throws -> URL {
-        try await client.download(pdfPath(invoiceId: invoiceId), fileName: fileName ?? "invoice-\(invoiceId).pdf")
+    func downloadPDF(invoice: SaleInvoice, saleRef: String?) async throws -> URL {
+        let number = Self.pdfFileNumber(invoice.ref) ?? Self.pdfFileNumber(saleRef)
+        let fileName = number.map { "inv-\($0).pdf" } ?? "inv.pdf"
+        return try await client.download(pdfPath(invoiceId: invoice.id), fileName: fileName, preserveFileName: true)
+    }
+
+    private static func pdfFileNumber(_ reference: String?) -> String? {
+        guard let reference = reference?.nilIfBlank else { return nil }
+        let number = reference.lowercased().hasPrefix("inv-") ? String(reference.dropFirst(4)) : reference
+        return number.components(separatedBy: CharacterSet(charactersIn: "/\\")).joined(separator: "-").nilIfBlank
     }
 }
 

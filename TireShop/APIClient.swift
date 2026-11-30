@@ -224,17 +224,36 @@ enum TemporaryDownloadStore {
     static let directory = FileManager.default.temporaryDirectory
         .appendingPathComponent("TireShopDownloads", isDirectory: true)
 
-    static func remove(_ url: URL) {
-        guard url.deletingLastPathComponent().standardizedFileURL == directory.standardizedFileURL else {
-            return
+    static func move(_ source: URL, fileName: String, preserveFileName: Bool) throws -> URL {
+        let id = UUID().uuidString
+        let fileManager = FileManager.default
+        // Isolate downloads with the same attachment name from each other.
+        let parent = preserveFileName ? directory.appendingPathComponent(id, isDirectory: true) : directory
+        let destination = parent.appendingPathComponent(preserveFileName ? fileName : "\(id)-\(fileName)")
+        try fileManager.createDirectory(at: parent, withIntermediateDirectories: true)
+        do {
+            try fileManager.moveItem(at: source, to: destination)
+            return destination
+        } catch {
+            if preserveFileName { try? fileManager.removeItem(at: parent) }
+            throw error
         }
-        try? FileManager.default.removeItem(at: url)
+    }
+
+    static func remove(_ url: URL) {
+        let parent = url.deletingLastPathComponent()
+        if isDownloadDirectory(parent) {
+            try? FileManager.default.removeItem(at: parent)
+        } else if parent.standardizedFileURL == directory.standardizedFileURL {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     static func removeStaleFiles(olderThan cutoff: Date = Date().addingTimeInterval(-86_400)) {
+        let keys: Set<URLResourceKey> = [.contentModificationDateKey, .isRegularFileKey, .isDirectoryKey]
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: directory,
-            includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+            includingPropertiesForKeys: Array(keys),
             options: [.skipsHiddenFiles]
         ) else {
             return
@@ -242,8 +261,8 @@ enum TemporaryDownloadStore {
 
         for file in files {
             guard
-                let values = try? file.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey]),
-                values.isRegularFile == true,
+                let values = try? file.resourceValues(forKeys: keys),
+                values.isRegularFile == true || (values.isDirectory == true && isDownloadDirectory(file)),
                 let modified = values.contentModificationDate,
                 modified < cutoff
             else {
@@ -251,6 +270,11 @@ enum TemporaryDownloadStore {
             }
             remove(file)
         }
+    }
+
+    private static func isDownloadDirectory(_ url: URL) -> Bool {
+        url.deletingLastPathComponent().standardizedFileURL == directory.standardizedFileURL
+            && UUID(uuidString: url.lastPathComponent) != nil
     }
 }
 
@@ -412,7 +436,7 @@ final class APIClient {
         )
     }
 
-    func download(_ path: String, fileName: String) async throws -> URL {
+    func download(_ path: String, fileName: String, preserveFileName: Bool = false) async throws -> URL {
         var request = URLRequest(url: try Self.endpointURL(for: path))
         request.setValue(UserDefaults.standard.string(forKey: "ts_lang") == "zh" ? "zh" : "en", forHTTPHeaderField: "Accept-Language")
         let requestToken = token
@@ -454,11 +478,7 @@ final class APIClient {
             safeName = "download"
         }
 
-        let downloadDirectory = TemporaryDownloadStore.directory
-        try FileManager.default.createDirectory(at: downloadDirectory, withIntermediateDirectories: true)
-        let destination = downloadDirectory.appendingPathComponent("\(UUID().uuidString)-\(safeName)")
-        try FileManager.default.moveItem(at: tempURL, to: destination)
-        return destination
+        return try TemporaryDownloadStore.move(tempURL, fileName: safeName, preserveFileName: preserveFileName)
     }
 
     func data(_ path: String, noAuthBounce: Bool = false) async throws -> Data {

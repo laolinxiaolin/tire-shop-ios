@@ -26,6 +26,66 @@ final class APIClientTests: XCTestCase {
         return SalesAPI(client: APIClient(session: URLSession(configuration: configuration)))
     }
 
+    func testInvoicePDFUsesShortFilename() async throws {
+        let api = makeInvoicesAPI()
+        let cases: [(invoiceRef: String?, saleRef: String?, filename: String)] = [
+            (" InV-123456789 ", "SALE-42", "inv-123456789.pdf"),
+            ("123456789", "SALE-42", "inv-123456789.pdf"),
+            ("INV-2026/123", nil, "inv-2026-123.pdf"),
+            (" ", "INV-987654321", "inv-987654321.pdf"),
+            ("INV-", "INV-987654321", "inv-987654321.pdf"),
+            ("INV-", "inv-", "inv.pdf"),
+            (nil, nil, "inv.pdf")
+        ]
+
+        for (invoiceRef, saleRef, filename) in cases {
+            let invoice = SaleInvoice(id: "invoice-file-test", ref: invoiceRef, amountDue: "100.00", paidTotal: "0.00")
+            let url = try await api.downloadPDF(invoice: invoice, saleRef: saleRef)
+            defer { TemporaryDownloadStore.remove(url) }
+
+            XCTAssertEqual(url.lastPathComponent, filename)
+            XCTAssertEqual(try Data(contentsOf: url), InvoicePDFProtocol.pdfData)
+        }
+    }
+
+    func testInvoicePDFDownloadsWithSameNameStayIndependent() async throws {
+        let api = makeInvoicesAPI()
+        let invoice = SaleInvoice(id: "invoice-file-test", ref: "INV-123", amountDue: "100.00", paidTotal: "0.00")
+        let first = try await api.downloadPDF(invoice: invoice, saleRef: nil)
+        defer { TemporaryDownloadStore.remove(first) }
+        let second = try await api.downloadPDF(invoice: invoice, saleRef: nil)
+        defer { TemporaryDownloadStore.remove(second) }
+
+        XCTAssertEqual(first.lastPathComponent, "inv-123.pdf")
+        XCTAssertEqual(first.lastPathComponent, second.lastPathComponent)
+        XCTAssertNotEqual(first, second)
+        TemporaryDownloadStore.remove(first)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: first.deletingLastPathComponent().path))
+        XCTAssertEqual(try Data(contentsOf: second), InvoicePDFProtocol.pdfData)
+    }
+
+    func testStaleInvoicePDFCleanupRemovesExpiredDownloadDirectory() async throws {
+        let api = makeInvoicesAPI()
+        let invoice = SaleInvoice(id: "invoice-file-test", ref: "INV-123", amountDue: "100.00", paidTotal: "0.00")
+        let expired = try await api.downloadPDF(invoice: invoice, saleRef: nil)
+        defer { TemporaryDownloadStore.remove(expired) }
+        let current = try await api.downloadPDF(invoice: invoice, saleRef: nil)
+        defer { TemporaryDownloadStore.remove(current) }
+
+        let expiredDirectory = expired.deletingLastPathComponent()
+        try FileManager.default.setAttributes([.modificationDate: Date.distantPast], ofItemAtPath: expiredDirectory.path)
+        TemporaryDownloadStore.removeStaleFiles()
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: expiredDirectory.path))
+        XCTAssertEqual(try Data(contentsOf: current), InvoicePDFProtocol.pdfData)
+    }
+
+    private func makeInvoicesAPI() -> InvoicesAPI {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [InvoicePDFProtocol.self]
+        return InvoicesAPI(client: APIClient(session: URLSession(configuration: configuration)))
+    }
+
     func testPaymentRegistrationValidatesCentsBeforePreparingProof() async throws {
         var preparedFields: [[String: String]] = []
         let client = APIClient(multipartBodyPreparation: { _, _, _, _, _, fields, _ in
@@ -81,6 +141,30 @@ final class APIClientTests: XCTestCase {
             XCTAssertEqual(result.totalDue, 25)
         }
     }
+}
+
+private final class InvoicePDFProtocol: URLProtocol {
+    static let pdfData = Data("%PDF-1.4\n%%EOF\n".utf8)
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url,
+              url.path == "/api/invoices/invoice-file-test/pdf",
+              request.httpMethod == "GET",
+              let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                                             headerFields: ["Content-Type": "application/pdf"]) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Self.pdfData)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
 
 private final class SaleSalespersonProtocol: URLProtocol {

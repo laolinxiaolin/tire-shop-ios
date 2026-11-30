@@ -132,7 +132,7 @@ struct SaleDetailNativeView: View {
                         )
 
                         Button {
-                            Task { await downloadPDF(invoice: invoice, number: invoiceNumber(for: sale, invoice: invoice)) }
+                            Task { await downloadPDF(invoice: invoice, saleRef: sale.ref) }
                         } label: {
                             HStack {
                                 Label("View invoice PDF", systemImage: "doc.text")
@@ -145,7 +145,7 @@ struct SaleDetailNativeView: View {
                         .disabled(downloadingPDF || printingPDF)
 
                         Button {
-                            Task { await printPDF(invoice: invoice, number: invoiceNumber(for: sale, invoice: invoice)) }
+                            Task { await printPDF(invoice: invoice, sale: sale) }
                         } label: {
                             HStack {
                                 Label("Print invoice", systemImage: "printer")
@@ -458,17 +458,13 @@ struct SaleDetailNativeView: View {
         savingSalesperson = false
     }
 
-    private func fetchPDF(invoice: SaleInvoice, number: String) async throws -> URL {
-        let fileName = "invoice-\(number).pdf"
-        return try await InvoicesAPI().downloadPDF(invoiceId: invoice.id, fileName: fileName)
-    }
-
     @MainActor
-    private func downloadPDF(invoice: SaleInvoice, number: String) async {
+    private func downloadPDF(invoice: SaleInvoice, saleRef: String?) async {
         downloadingPDF = true
         actionError = nil
         do {
-            pdfPreview = PreviewFile(url: try await fetchPDF(invoice: invoice, number: number))
+            let url = try await InvoicesAPI().downloadPDF(invoice: invoice, saleRef: saleRef)
+            pdfPreview = PreviewFile(url: url)
         } catch {
             actionError = (error as? LocalizedError)?.errorDescription ?? "The invoice PDF could not be downloaded."
         }
@@ -476,14 +472,14 @@ struct SaleDetailNativeView: View {
     }
 
     @MainActor
-    private func printPDF(invoice: SaleInvoice, number: String) async {
+    private func printPDF(invoice: SaleInvoice, sale: Sale) async {
         printingPDF = true
         actionError = nil
         do {
-            let url = try await fetchPDF(invoice: invoice, number: number)
+            let url = try await InvoicesAPI().downloadPDF(invoice: invoice, saleRef: sale.ref)
             DocumentPrinter.print(
                 url: url,
-                jobName: "Invoice \(number)",
+                jobName: "Invoice \(invoiceNumber(for: sale, invoice: invoice))",
                 from: presentationContext.topViewController
             )
         } catch {
