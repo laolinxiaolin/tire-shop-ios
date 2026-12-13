@@ -28,7 +28,7 @@ struct PaymentApplicationRelatedDocumentsSheet: View {
                     Text(i18n.t("pa.noRelatedDocuments")).foregroundStyle(Theme.muted)
                 }
                 ForEach(documents) { document in
-                    HStack {
+                    AdaptiveStack {
                         VStack(alignment: .leading, spacing: Theme.Space.xs) {
                             Text(document.filename).font(.headline)
                             Text(document.sourceType == "PURCHASE_ORDER"
@@ -38,7 +38,7 @@ struct PaymentApplicationRelatedDocumentsSheet: View {
                             Text("\(i18n.t("purchasing.po.kind.\(document.kind)")) · \(document.sizeBytes / 1024) KB")
                                 .font(.caption).foregroundStyle(Theme.muted)
                         }
-                        Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         if document.alreadyAttached {
                             Label(i18n.t("pa.alreadyAttached"), systemImage: "checkmark").font(.caption)
                         } else if importing == document.id {

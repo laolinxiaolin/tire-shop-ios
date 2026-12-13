@@ -102,9 +102,9 @@ struct SaleDetailNativeView: View {
                 Section {
                     RowLine(title: sale.customer.name, subtitle: sale.ref ?? sale.id, trailing: AppFormat.money(sale.total))
                     RowLine(title: "Status", subtitle: sale.status)
-                    HStack {
+                    AdaptiveStack {
                         Text(i18n.t("saleForm.fulfillment"))
-                        Spacer()
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         SaleFulfillmentBadge(fulfillment: sale.fulfillment)
                     }
                     RowLine(title: i18n.t("customers.priceLevel"),
@@ -583,18 +583,16 @@ private struct SaleLineDetailRow: View {
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: Theme.Space.md) {
+        AdaptiveStack(alignment: .top, spacing: Theme.Space.md) {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 Text(title)
                     .font(.body)
                     .fontWeight(.semibold)
                     .foregroundStyle(Theme.text)
-                    .lineLimit(2)
 
                 Text(subtitle)
                     .font(.subheadline)
                     .foregroundStyle(Theme.muted)
-                    .lineLimit(2)
                 if line.itemType == "SKU" {
                     Text("\(i18n.t("pricing.standard")): \(line.standardUnitPrice.map(AppFormat.money) ?? "—")")
                         .font(.caption).foregroundStyle(Theme.muted)
@@ -612,8 +610,7 @@ private struct SaleLineDetailRow: View {
                     }
                 }
             }
-
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             Text(AppFormat.money(line.lineTotal))
                 .font(.subheadline)
@@ -1116,6 +1113,8 @@ struct WorkOrderDetailNativeView: View {
                                 Image(systemName: "plus.circle.fill")
                             }
                         }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Add task")
                         .disabled(savingTask || taskDescription.nilIfBlank == nil)
                     }
                 }
@@ -1203,6 +1202,8 @@ private struct WorkOrderTaskRow: View {
                     .foregroundStyle(task.done ? Theme.success : Theme.muted)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(task.done ? "Mark task incomplete" : "Mark task complete")
+            .accessibilityHint(task.description)
             .disabled(!canManage || busy)
 
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
@@ -1679,16 +1680,11 @@ struct ContainerDetailNativeView: View {
                     .disabled(!canEditDraft)
                 TextField("BOL / container #", text: $bolNumber)
                     .disabled(!canEditDraft)
-                TextField("ETA (YYYY-MM-DD)", text: $etaAt)
-                    .keyboardType(.numbersAndPunctuation)
-                    .disabled(!canEditDraft)
-                TextField("Arrived (YYYY-MM-DD)", text: $arrivedAt)
-                    .keyboardType(.numbersAndPunctuation)
-                    .disabled(!canEditDraft)
+                AppTextField(label: "ETA (YYYY-MM-DD)", text: $etaAt, keyboardType: .numbersAndPunctuation, disabled: !canEditDraft)
+                AppTextField(label: "Arrived (YYYY-MM-DD)", text: $arrivedAt, keyboardType: .numbersAndPunctuation, disabled: !canEditDraft)
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                    TextField("Balance payment due (YYYY-MM-DD)", text: $balanceDueAt)
-                        .keyboardType(.numbersAndPunctuation)
-                        .disabled(!canEditDraft)
+                    AppTextField(label: "Balance payment due (YYYY-MM-DD)", text: $balanceDueAt,
+                                 keyboardType: .numbersAndPunctuation, disabled: !canEditDraft)
                     Text("Due date for the supplier balance bill created when this container is received.")
                         .font(.caption)
                         .foregroundStyle(Theme.muted)
@@ -1700,14 +1696,8 @@ struct ContainerDetailNativeView: View {
                 }
                 .disabled(!canEditDraft || isDDP)
                 if !warehouses.isEmpty {
-                    Picker("Destination warehouse", selection: $location) {
-                        if !location.isEmpty, !warehouses.contains(where: { $0.code == location }) {
-                            Text("\(location) (inactive)").tag(location)
-                        }
-                        ForEach(warehouses) { warehouse in
-                            Text("\(warehouse.code) — \(warehouse.name)").tag(warehouse.code)
-                        }
-                    }
+                    WarehousePicker(title: "Destination warehouse", selection: $location,
+                                    warehouses: warehouses)
                     .disabled(!canEditDraft)
                 } else {
                     TextField("Destination warehouse", text: $location)
@@ -1787,7 +1777,7 @@ struct ContainerDetailNativeView: View {
                         .foregroundStyle(Theme.muted)
                 } else {
                     ForEach(attachments) { attachment in
-                        HStack(alignment: .top) {
+                        AdaptiveStack(alignment: .top) {
                             Button {
                                 Task { await openAttachment(attachment) }
                             } label: {
@@ -1801,8 +1791,7 @@ struct ContainerDetailNativeView: View {
                                 }
                             }
                             .buttonStyle(.plain)
-
-                            Spacer()
+                            .frame(maxWidth: .infinity, alignment: .leading)
 
                             if canManage {
                                 Button(role: .destructive) {
@@ -1812,8 +1801,11 @@ struct ContainerDetailNativeView: View {
                                         ProgressView()
                                     } else {
                                         Image(systemName: "trash")
+                                            .frame(minWidth: 44, minHeight: 44)
                                     }
                                 }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel("Delete \(attachment.filename)")
                                 .disabled(deletingAttachmentId != nil)
                             }
                         }
@@ -2402,6 +2394,7 @@ private struct StatusTimelineView: View {
                 }
                 .padding(.vertical, 2)
             }
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -2550,33 +2543,36 @@ private struct ContainerCostRow: View {
         }
     }
 
+    private var billDetails: String {
+        var fields = ["Bill \(AppFormat.calendarDate(cost.occurredAt ?? cost.createdAt))"]
+        if let vendor = cost.vendor?.nilIfBlank { fields.append(vendor) }
+        if let dueAt = cost.dueAt {
+            fields.append("Due \(AppFormat.shortDate(dueAt))")
+        } else if cost.status == "DUE" {
+            fields.append("No due date")
+        }
+        return fields.joined(separator: " · ")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            HStack(alignment: .firstTextBaseline) {
+            AdaptiveStack(alignment: .firstTextBaseline) {
                 Text(ContainerDetailLabels.costCategory(cost.category))
                     .font(.body)
                     .fontWeight(.semibold)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(AppFormat.money(cost.amount))
                     .font(.subheadline)
                     .fontWeight(.semibold)
             }
 
-            HStack {
+            AdaptiveStack(alignment: .firstTextBaseline) {
                 // VOID is what an un-receive leaves a generated balance bill in:
                 // history, not an open payable. Folded into the "Due" default it
                 // announced a retired bill as money owed, for its full amount.
                 Text(statusLabel)
                     .foregroundStyle(cost.status == "PAID" ? Theme.success : Theme.muted)
-                Text("Bill \(AppFormat.calendarDate(cost.occurredAt ?? cost.createdAt))")
-                if let vendor = cost.vendor?.nilIfBlank {
-                    Text(vendor)
-                }
-                if let dueAt = cost.dueAt {
-                    Text("Due \(AppFormat.shortDate(dueAt))")
-                } else if cost.status == "DUE" {
-                    Text("No due date")
-                }
+                Text(billDetails)
             }
             .font(.caption)
             .foregroundStyle(Theme.muted)
@@ -2592,6 +2588,7 @@ private struct ContainerCostRow: View {
 }
 
 private struct ContainerLineEditRow: View {
+    @Environment(\.dynamicTypeSize) private var textSize
     @Binding var line: ContainerDraftLineEditor
 
     let editable: Bool
@@ -2601,35 +2598,36 @@ private struct ContainerLineEditRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            HStack(alignment: .top) {
+            AdaptiveStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
                     Text(line.skuLabel.nilIfBlank ?? "No SKU selected")
                         .font(.subheadline)
                         .fontWeight(.semibold)
                         .foregroundStyle(line.skuId.isEmpty ? Theme.danger : Theme.text)
-                        .lineLimit(2)
 
                     if editable {
                         Button(line.skuId.isEmpty ? "Pick SKU" : "Change SKU") {
                             onPickSku()
                         }
                         .font(.caption)
+                        .buttonStyle(.borderless)
                     }
                 }
-
-                Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 if editable {
                     Button(role: .destructive) {
                         onRemove()
                     } label: {
                         Image(systemName: "trash")
+                            .frame(minWidth: 44, minHeight: 44)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Remove \(line.skuLabel.nilIfBlank ?? "item")")
                 }
             }
 
-            HStack(spacing: Theme.Space.sm) {
+            AdaptiveStack(spacing: Theme.Space.sm, stacked: textSize >= .xLarge) {
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
                     Text("Qty").font(.caption).foregroundStyle(Theme.muted)
                     TextField("Qty", text: $line.qty)
@@ -2656,11 +2654,11 @@ private struct ContainerLineEditRow: View {
             }
 
             if let previewLine {
-                HStack {
+                AdaptiveStack(stacked: textSize >= .xLarge) {
                     Text("Alloc \(AppFormat.money(previewLine.allocPerUnit))")
-                    Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     Text("Landed \(AppFormat.money(previewLine.landedUnitCost))")
-                    Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     Text(AppFormat.money(previewLine.landedTotal))
                         .fontWeight(.semibold)
                 }
@@ -2702,8 +2700,7 @@ private struct ContainerCostDueDateSheet: View {
                     Text("\(ContainerDetailLabels.costCategory(cost.category)) · \(AppFormat.money(cost.amount))")
                         .font(.subheadline)
                         .foregroundStyle(Theme.muted)
-                    TextField("Due date (YYYY-MM-DD)", text: $dueAt)
-                        .keyboardType(.numbersAndPunctuation)
+                    AppTextField(label: "Due date (YYYY-MM-DD)", text: $dueAt, keyboardType: .numbersAndPunctuation)
                 } footer: {
                     Text("Leave blank to clear the due date. Rescheduling a bill touches no journal.")
                 }
@@ -2880,29 +2877,16 @@ struct SkuSearchSheet: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                HStack(spacing: Theme.Space.sm) {
-                    Image(systemName: "magnifyingglass")
-                        .foregroundStyle(Theme.muted)
-                    TextField("Search SKU, code, brand, model, size, attribute...", text: $q)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .onSubmit { Task { await search() } }
-                        .onChange(of: q) { _, _ in scheduleSearch() }
+                BrowsingSearchField(prompt: "Search SKU, code, brand, model, size, attribute...", query: $q) {
+                    scheduleSearch(immediate: true)
                 }
-                .padding(.horizontal, Theme.Space.md)
-                .frame(height: 44)
-                .background(Theme.card)
-                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-                .overlay(
-                    RoundedRectangle(cornerRadius: Theme.Radius.sm)
-                        .stroke(Theme.border)
-                )
+                .onChange(of: q) { _, _ in scheduleSearch() }
                 .padding(Theme.Space.lg)
 
                 if loading {
                     LoadingView(label: "Searching...")
                 } else if let errorMessage {
-                    RetryView(message: errorMessage) { Task { await search() } }
+                    RetryView(message: errorMessage) { scheduleSearch(immediate: true) }
                 } else if results.isEmpty {
                     EmptyStateView(text: q.nilIfBlank == nil ? "Search for a SKU." : "No SKUs found.")
                 } else {
@@ -2922,6 +2906,7 @@ struct SkuSearchSheet: View {
                         }
                     }
                     .listStyle(.plain)
+                    .scrollDismissesKeyboard(.interactively)
                 }
             }
             .navigationTitle("Pick SKU")
@@ -2937,30 +2922,29 @@ struct SkuSearchSheet: View {
         }
     }
 
-    private func scheduleSearch() {
-        searchTask?.cancel()
-        searchTask = Task {
-            try? await Task.sleep(nanoseconds: 250_000_000)
-            guard !Task.isCancelled else { return }
-            await search()
-        }
-    }
-
     @MainActor
-    private func search() async {
-        guard q.nilIfBlank != nil else {
-            results = []
+    private func scheduleSearch(immediate: Bool = false) {
+        searchTask?.cancel()
+        errorMessage = nil
+        results = []
+        guard let query = q.nilIfBlank else {
+            loading = false
             return
         }
+
         loading = true
-        errorMessage = nil
-        do {
-            let page = try await InventoryAPI().listSkus(q: q.nilIfBlank, pageSize: 30)
-            results = page.items
-        } catch {
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not search SKUs."
+        searchTask = Task {
+            do {
+                if !immediate { try await Task.sleep(for: .milliseconds(250)) }
+                let page = try await InventoryAPI().listSkus(q: query, pageSize: 30)
+                guard !Task.isCancelled else { return }
+                results = page.items
+            } catch {
+                guard !Task.isCancelled else { return }
+                errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not search SKUs."
+            }
+            loading = false
         }
-        loading = false
     }
 }
 
@@ -3102,10 +3086,8 @@ struct NewInventoryCountNativeView: View {
                     TextField("Warehouse", text: $location)
                         .textInputAutocapitalization(.characters)
                 } else {
-                    Picker("Warehouse", selection: $location) {
-                        ForEach(warehouses) { warehouse in
-                            Text("\(warehouse.code) — \(warehouse.name)").tag(warehouse.code)
-                        }
+                    FormOptionPicker(title: "Warehouse", selection: $location, options: warehouses, id: \.code) {
+                        "\($0.code) — \($0.name)"
                     }
                 }
                 TextField("Notes", text: $notes, axis: .vertical)
@@ -3193,7 +3175,6 @@ private struct QuoteCustomerPickerList: View {
     @State private var errorMessage: String?
     @State private var selectingCustomerID: String?
     @State private var pricingProposal: QuotePricingProposal?
-    @FocusState private var searchFieldFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -3219,6 +3200,7 @@ private struct QuoteCustomerPickerList: View {
                         }
                     }
                     .listStyle(.plain)
+                    .scrollDismissesKeyboard(.interactively)
                     .disabled(selectingCustomerID != nil)
                 }
             }
@@ -3251,38 +3233,9 @@ private struct QuoteCustomerPickerList: View {
     }
 
     private var customerSearchField: some View {
-        HStack(spacing: Theme.Space.sm) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(Theme.muted)
-
-            TextField("Search name, company, phone…", text: $q)
-                .focused($searchFieldFocused)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.search)
-
-            if !q.isEmpty {
-                Button {
-                    q = ""
-                    searchFieldFocused = true
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(Theme.muted)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Clear search")
-            }
-        }
-        .padding(.horizontal, Theme.Space.md)
-        .frame(height: 44)
-        .background(Theme.card)
-        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.Radius.sm)
-                .stroke(Theme.border)
-        )
-        .padding(Theme.Space.lg)
-        .background(Theme.background)
+        BrowsingSearchField(prompt: "Search name, company, phone…", query: $q)
+            .padding(Theme.Space.lg)
+            .background(Theme.background)
     }
 
     @MainActor
@@ -3292,7 +3245,6 @@ private struct QuoteCustomerPickerList: View {
         defer { selectingCustomerID = nil }
         errorMessage = nil
 
-        searchFieldFocused = false
         UIApplication.shared.sendAction(
             #selector(UIResponder.resignFirstResponder),
             to: nil,
@@ -3317,11 +3269,12 @@ private struct QuoteCustomerPickerList: View {
         loading = true
         errorMessage = nil
         do {
-            customers = try await CustomersAPI().list(q: q.nilIfBlank, pageSize: 50).items
+            let matches = try await CustomersAPI().list(q: q.nilIfBlank, pageSize: 50).items
+            guard !Task.isCancelled else { return }
+            customers = matches
         } catch {
-            if !Task.isCancelled {
-                errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not load customers."
-            }
+            guard !Task.isCancelled else { return }
+            errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not load customers."
         }
         loading = false
     }

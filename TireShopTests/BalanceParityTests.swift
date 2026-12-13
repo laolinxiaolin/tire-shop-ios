@@ -31,6 +31,26 @@ final class BalanceParityTests: XCTestCase {
     }
 
     @MainActor
+    func testServerPageSizeAndEmptyPagesControlContinuation() async {
+        var requested: [Int] = []
+        let store = BalanceListStore<Row>(pageSize: 50) { number, size, query in
+            requested.append(number)
+            XCTAssertEqual(size, 50)
+            XCTAssertEqual(query, "Acme")
+            let rows = number == 1 ? [Row(id: "a", balance: 5), Row(id: "b", balance: 40)] : []
+            return self.page(number, rows: rows, total: 9, balance: 500)
+        }
+        await store.reload(query: "  Acme ")
+        XCTAssertTrue(store.hasMore)
+        await store.loadMore()
+        XCTAssertFalse(store.hasMore)
+        await store.loadMore()
+        XCTAssertEqual(requested, [1, 2])
+        XCTAssertEqual(store.items.map(\.id), ["a", "b"])
+        XCTAssertEqual(store.summary?.balance, 500)
+    }
+
+    @MainActor
     func testFailedLaterPagePreservesRowsAndRetriesSamePage() async {
         var requested: [Int] = []
         var fail = true

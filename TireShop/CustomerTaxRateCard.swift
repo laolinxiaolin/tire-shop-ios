@@ -176,7 +176,7 @@ struct CustomerTaxRateCard: View {
             if mode == .manual {
                 Toggle(i18n.t("customers.taxOverrideExpiry"), isOn: $hasExpiry)
                 if hasExpiry {
-                    DatePicker(i18n.t("customers.taxOverrideExpiry"), selection: $expiry, displayedComponents: .date)
+                    AdaptiveDatePicker(i18n.t("customers.taxOverrideExpiry"), selection: $expiry, displayedComponents: .date)
                         .environment(\.timeZone, CustomerTaxValidation.expiryTimeZone)
                 }
             }

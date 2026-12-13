@@ -2,26 +2,45 @@ import Combine
 import Foundation
 import SwiftUI
 
+protocol ListPageResponse {
+    associatedtype Row: Identifiable
+    var items: [Row] { get }
+    var total: Int { get }
+    var page: Int { get }
+    var pageSize: Int { get }
+}
+
+extension Paged: ListPageResponse where T: Identifiable {}
+
+typealias PagedListStore<Row: Codable & Identifiable, Scope: Equatable> = PaginatedListStore<Paged<Row>, Scope>
+
 /// Keeps pagination tied to the filter that produced the first page.
 @MainActor
-final class PagedListStore<Row: Codable & Identifiable, Scope: Equatable>: ObservableObject {
-    typealias Loader = (Scope, Int, Int) async throws -> Paged<Row>
+class PaginatedListStore<Response: ListPageResponse, Scope: Equatable>: ObservableObject {
+    typealias Loader = (Scope, Int, Int) async throws -> Response
 
-    @Published private(set) var items: [Row] = []
-    @Published private(set) var total = 0
+    // Publish once at each loading transition. All row and metadata changes
+    // happen synchronously with a transition, never while awaiting the loader.
     @Published private(set) var loading = false
-    @Published private(set) var loaded = false
-    @Published private(set) var errorMessage: String?
+    private(set) var items: [Response.Row] = []
+    private(set) var latestPage: Response?
+    private(set) var scope: Scope?
 
     private let loader: Loader
     private let pageSize: Int
-    private var scope: Scope?
-    private var page = 0
     private var generation = 0
-    private var moreAvailable = false
-    private var failedPage: Int?
+    private var positions: [Response.Row.ID: Int] = [:]
+    private var failure: (page: Int, message: String)?
 
-    var hasMore: Bool { moreAvailable }
+    var loaded: Bool { latestPage != nil || failure != nil }
+    var errorMessage: String? { loading ? nil : failure?.message }
+    var failedPage: Int? { loading ? nil : failure?.page }
+    var total: Int { latestPage?.total ?? 0 }
+    var hasMore: Bool {
+        guard let latestPage, !latestPage.items.isEmpty, total > 0 else { return false }
+        // Use the effective server limit and avoid overflowing page * pageSize.
+        return latestPage.page <= (total - 1) / latestPage.pageSize
+    }
 
     init(pageSize: Int = 50, loader: @escaping Loader) {
         self.pageSize = pageSize
@@ -29,71 +48,69 @@ final class PagedListStore<Row: Codable & Identifiable, Scope: Equatable>: Obser
     }
 
     func reload(scope: Scope, debounce: Bool = false) async {
+        guard !Task.isCancelled else { return }
         generation += 1
-        let request = generation
         if self.scope != scope {
             items = []
-            total = 0
-            page = 0
-            loaded = false
-            moreAvailable = false
+            positions = [:]
+            latestPage = nil
+            failure = nil
         }
         self.scope = scope
-        loading = true
-        errorMessage = nil
-        failedPage = nil
-        defer { if request == generation { loading = false; loaded = true } }
-        do {
-            if debounce { try await Task.sleep(for: .milliseconds(300)) }
-            try Task.checkCancellation()
-            let result = try await loader(scope, 1, pageSize)
-            try Task.checkCancellation()
-            guard request == generation else { return }
-            accept(result, replacing: true)
-        } catch {
-            guard request == generation, !Task.isCancelled else { return }
-            errorMessage = error.localizedDescription
-            failedPage = 1
-        }
+        await request(scope: scope, page: 1, debounce: debounce)
     }
 
     func loadMore() async {
-        guard !loading, hasMore, failedPage != 1, let scope else { return }
-        let request = generation
-        let requestedPage = page + 1
-        loading = true
-        errorMessage = nil
-        failedPage = nil
-        defer { if request == generation { loading = false } }
-        do {
-            let result = try await loader(scope, requestedPage, pageSize)
-            try Task.checkCancellation()
-            guard request == generation else { return }
-            accept(result, replacing: false)
-        } catch {
-            guard request == generation, !Task.isCancelled else { return }
-            errorMessage = error.localizedDescription
-            failedPage = requestedPage
-        }
+        // A failed refresh must be retried before extending the old snapshot.
+        guard !loading, hasMore, failure?.page != 1, let latestPage, let scope else { return }
+        await request(scope: scope, page: latestPage.page + 1)
     }
 
     func retry() async {
         guard !loading, let scope else { return }
-        if let failedPage, failedPage > 1 { await loadMore() }
+        if let failure, failure.page > 1 { await loadMore() }
         else { await reload(scope: scope) }
     }
 
-    private func accept(_ result: Paged<Row>, replacing: Bool) {
-        var next = replacing ? [] : items
-        var positions = Dictionary(uniqueKeysWithValues: next.enumerated().map { ($0.element.id, $0.offset) })
-        for row in result.items {
-            if let index = positions[row.id] { next[index] = row }
-            else { positions[row.id] = next.count; next.append(row) }
+    private func request(scope: Scope, page: Int, debounce: Bool = false) async {
+        let request = generation
+        loading = true
+        defer { if request == generation { loading = false } }
+        do {
+            if debounce { try await Task.sleep(for: .milliseconds(300)) }
+            guard request == generation, !Task.isCancelled else { return }
+            let result = try await loader(scope, page, pageSize)
+            guard request == generation, !Task.isCancelled else { return }
+            guard result.page == page, result.pageSize > 0 else { throw URLError(.badServerResponse) }
+            accept(result)
+            failure = nil
+            didAccept(result, scope: scope)
+        } catch {
+            guard request == generation, !Task.isCancelled, !(error is CancellationError),
+                  (error as? URLError)?.code != .cancelled else { return }
+            failure = (page, error.localizedDescription)
         }
-        items = next
-        total = result.total
-        page = result.page
-        moreAvailable = !result.items.isEmpty && result.page * max(1, result.pageSize) < result.total
+    }
+
+    /// Update derived summaries from the merged rows before publishing the result.
+    func didAccept(_ result: Response, scope: Scope) {}
+
+    private func accept(_ result: Response) {
+        if result.page == 1 {
+            items = []
+            positions = [:]
+        }
+        // Keep the ID index across pages so only incoming rows are visited.
+        for row in result.items {
+            let id = row.id
+            if let index = positions[id] {
+                items[index] = row
+            } else {
+                positions[id] = items.count
+                items.append(row)
+            }
+        }
+        latestPage = result
     }
 }
 

@@ -66,6 +66,10 @@ struct CustomerAnalyticsNativeView: View {
         }
     }
 
+    private func sortTitle(_ sort: CustomerAnalyticsSort) -> String {
+        i18n.t("analytics.\(sort == .priceLevel ? "currentLevel" : sort.rawValue)")
+    }
+
     var body: some View {
         Group {
             if canView {
@@ -115,13 +119,16 @@ struct CustomerAnalyticsNativeView: View {
                     .autocorrectionDisabled()
                 Picker(i18n.t("analytics.sort"), selection: sortBinding) {
                     ForEach(availableSorts, id: \.self) { sort in
-                        Text(i18n.t("analytics.\(sort == .priceLevel ? "currentLevel" : sort.rawValue)")).tag(sort)
+                        Text(sortTitle(sort)).tag(sort)
                     }
                 }
+                .wrappingPickerLabel(i18n.t("analytics.sort"), value: sortTitle(sortBinding.wrappedValue))
                 Picker(i18n.t("analytics.direction"), selection: directionBinding) {
                     Text(i18n.t("analytics.descending")).tag(CustomerAnalyticsDirection.desc)
                     Text(i18n.t("analytics.ascending")).tag(CustomerAnalyticsDirection.asc)
                 }
+                .wrappingPickerLabel(i18n.t("analytics.direction"),
+                                     value: i18n.t(query.direction == .desc ? "analytics.descending" : "analytics.ascending"))
             }
             Section {
                 AnalyticsBasisView(profit: profit)
@@ -388,11 +395,12 @@ struct AnalyticsFiltersView: View {
                 Text(i18n.t("analytics.period.\(preset.rawValue)")).tag(preset)
             }
         }
+        .wrappingPickerLabel(i18n.t("analytics.period"), value: i18n.t("analytics.period.\(filters.period.rawValue)"))
         if filters.period == .custom {
-            DatePicker(i18n.t("analytics.start"), selection: dateBinding(\.start), displayedComponents: .date)
+            AdaptiveDatePicker(i18n.t("analytics.start"), selection: dateBinding(\.start), displayedComponents: .date)
                 .environment(\.timeZone, ShopClock.timeZone)
                 .environment(\.calendar, ShopClock.calendar)
-            DatePicker(i18n.t("analytics.end"), selection: dateBinding(\.end), displayedComponents: .date)
+            AdaptiveDatePicker(i18n.t("analytics.end"), selection: dateBinding(\.end), displayedComponents: .date)
                 .environment(\.timeZone, ShopClock.timeZone)
                 .environment(\.calendar, ShopClock.calendar)
             if !filters.isValid { Text(i18n.t("analytics.invalidDates")).foregroundStyle(Theme.danger) }
@@ -403,6 +411,8 @@ struct AnalyticsFiltersView: View {
                 Text(i18n.t("analytics.level.\(level.rawValue)")).tag(Optional(level))
             }
         }
+        .wrappingPickerLabel(i18n.t("analytics.historicalLevel"),
+                             value: i18n.t(filters.priceLevel.map { "analytics.level.\($0.rawValue)" } ?? "analytics.allLevels"))
         Text(i18n.t("analytics.levelNote")).font(.footnote).foregroundStyle(Theme.muted)
     }
 
@@ -578,10 +588,10 @@ struct AnalyticsPaginationView: View {
                 ForEach([10, 25, 50, 100], id: \.self) { Text(String($0)).tag($0) }
             }
             Text(i18n.t("analytics.page", ["page": page, "pages": pages, "total": total])).font(.caption).foregroundStyle(Theme.muted)
-            HStack {
+            AdaptiveStack {
                 Button { selection = max(1, page - 1) } label: { Label(i18n.t("analytics.previous"), systemImage: "chevron.left") }
                     .disabled(page <= 1)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Button { selection = page + 1 } label: { Label(i18n.t("analytics.next"), systemImage: "chevron.right") }
                     .disabled(page >= pages)
             }

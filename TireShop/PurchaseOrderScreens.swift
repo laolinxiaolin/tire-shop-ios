@@ -76,33 +76,27 @@ struct PurchaseOrdersListNativeView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: Theme.Space.sm) {
-                Image(systemName: "magnifyingglass").foregroundStyle(Theme.muted)
-                TextField(i18n.t("purchasing.po.search"), text: $search)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .submitLabel(.search)
-                    .onSubmit { Task { await load(page: 1) } }
-                    .onChange(of: search) { _, value in
-                        if value.count > 200 { search = String(value.prefix(200)) }
-                    }
-            }
-            .padding(Theme.Space.md)
-            .background(Theme.card)
-            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-            .padding(.horizontal, Theme.Space.lg)
-            .padding(.bottom, Theme.Space.sm)
-
-            Picker(i18n.t("purchasing.po.view.label"), selection: $selectedView) {
-                ForEach(PurchaseOrderListView.allCases) { view in
-                    Text(i18n.t(view.localizationKey)).tag(view)
+        AdaptiveFilterList(page: store.data?.page) {
+            VStack(spacing: 0) {
+                BrowsingSearchField(prompt: i18n.t("purchasing.po.search"), query: $search) {
+                    Task { await load(page: 1) }
                 }
-            }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, Theme.Space.lg)
-            .padding(.bottom, Theme.Space.sm)
+                .onChange(of: search) { _, value in
+                    if value.count > 200 { search = String(value.prefix(200)) }
+                }
+                .padding(.horizontal, Theme.Space.lg)
+                .padding(.bottom, Theme.Space.sm)
 
+                Picker(i18n.t("purchasing.po.view.label"), selection: $selectedView) {
+                    ForEach(PurchaseOrderListView.allCases) { view in
+                        Text(i18n.t(view.localizationKey)).tag(view)
+                    }
+                }
+                .adaptivePickerStyle()
+                .padding(.horizontal, Theme.Space.lg)
+                .padding(.bottom, Theme.Space.sm)
+            }
+        } rows: {
             if let errorMessage = errorMessage ?? store.errorMessage {
                 InlineErrorText(message: errorMessage)
                 Button(i18n.t("common.retry")) { Task { await load(page: store.data?.page ?? 1) } }
@@ -112,21 +106,17 @@ struct PurchaseOrdersListNativeView: View {
             if store.loading && store.data == nil {
                 LoadingView(label: i18n.t("common.loading"))
             } else {
-                List {
-                    if let data = store.data, data.items.isEmpty {
-                        Text(i18n.t(search.nilIfBlank == nil && supplierId == nil ? "purchasing.po.empty" : "purchasing.po.noMatch"))
-                            .foregroundStyle(Theme.muted)
-                    }
-                    ForEach(store.data?.items ?? []) { order in
-                        NavigationLink(value: AppRoute.purchaseOrderDetail(order.id)) {
-                            PurchaseOrderRegisterRow(order: order)
-                        }
+                if let data = store.data, data.items.isEmpty {
+                    Text(i18n.t(search.nilIfBlank == nil && supplierId == nil ? "purchasing.po.empty" : "purchasing.po.noMatch"))
+                        .foregroundStyle(Theme.muted)
+                }
+                ForEach(store.data?.items ?? []) { order in
+                    NavigationLink(value: AppRoute.purchaseOrderDetail(order.id)) {
+                        PurchaseOrderRegisterRow(order: order)
                     }
                 }
-                .listStyle(.plain)
-                .refreshable { await load(page: store.data?.page ?? 1) }
             }
-
+        } footer: {
             if let data = store.data, data.total > 0 {
                 PagedFooter(
                     page: data.page,
@@ -142,6 +132,7 @@ struct PurchaseOrdersListNativeView: View {
                 }
             }
         }
+        .refreshable { await load(page: store.data?.page ?? 1) }
         .background(Theme.background)
         .task(id: listFilter) {
             if store.filter != nil { try? await Task.sleep(nanoseconds: 250_000_000) }
@@ -221,23 +212,23 @@ private struct PurchaseOrderRegisterRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            HStack {
+            AdaptiveStack {
                 Text(order.ref).fontWeight(.semibold)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 PurchaseOrderStatusBadge(status: order.summary.status)
             }
             Text([order.supplier.name, order.supplierReference].compactMap { $0?.nilIfBlank }.joined(separator: " · "))
                 .font(.subheadline).foregroundStyle(Theme.muted)
             Text(i18n.t("purchasing.po.progress", ["received": order.summary.receivedCount, "planned": order.summary.plannedCount]))
                 .font(.caption)
-            HStack {
+            AdaptiveStack {
                 Text(i18n.t("purchasing.po.manifested"))
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(AppFormat.money(order.summary.manifestedGoodsAmount))
             }
-            HStack {
+            AdaptiveStack {
                 Text(i18n.t("purchasing.po.paid"))
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(AppFormat.money(order.summary.supplierPaid))
             }
             .font(.caption).foregroundStyle(Theme.muted)
@@ -402,9 +393,9 @@ struct PurchaseOrderDetailNativeView: View {
     private func content(_ order: PurchaseOrder) -> some View {
         List {
             Section {
-                HStack {
+                AdaptiveStack {
                     Text(order.ref).font(.headline)
-                    Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     PurchaseOrderStatusBadge(status: order.summary.status)
                 }
                 NavigationLink(value: AppRoute.supplierDetail(order.supplierId)) {
@@ -833,9 +824,9 @@ private struct PurchaseOrderHeaderSheet: View {
                 Section {
                     if let order { Text(order.supplier.name).fontWeight(.semibold) }
                     else {
-                        Picker(i18n.t("purchasing.supplier"), selection: $supplierId) {
-                            Text(i18n.t("purchasing.pickSupplier")).tag("")
-                            ForEach(suppliers) { supplier in Text(supplier.name).tag(supplier.id) }
+                        FormOptionPicker(title: i18n.t("purchasing.supplier"), selection: $supplierId,
+                                         options: suppliers, id: \.id, placeholder: i18n.t("purchasing.pickSupplier")) {
+                            $0.name
                         }
                     }
                     PurchaseOrderHeaderFields(draft: $draft)

@@ -21,6 +21,7 @@ private enum StorefrontVisibilityFilter: String, CaseIterable, Identifiable {
 
 struct StorefrontManagementNativeView: View {
     @EnvironmentObject private var i18n: I18nStore
+    @Environment(\.dynamicTypeSize) private var textSize
 
     @State private var q = ""
     @State private var visibility: StorefrontVisibilityFilter = .all
@@ -39,21 +40,23 @@ struct StorefrontManagementNativeView: View {
     @State private var showingLinkReport = false
 
     var body: some View {
-        VStack(spacing: 0) {
+        AdaptiveFilterList {
             controls
-
-            Group {
-                if loading && !loaded {
-                    LoadingView(label: i18n.t("common.loading"))
-                } else if let errorMessage, !loaded {
-                    RetryView(message: errorMessage) { Task { await load() } }
-                } else if loaded && items.isEmpty {
+        } rows: {
+            if loading && !loaded {
+                LoadingView(label: i18n.t("common.loading"))
+            } else if let errorMessage, !loaded {
+                RetryView(message: errorMessage) { Task { await load() } }
+            } else {
+                if let errorMessage { InlineErrorText(message: errorMessage) }
+                if loaded && items.isEmpty {
                     EmptyStateView(text: i18n.t("inventory.empty"))
                 } else {
-                    list
+                    productRows
                 }
             }
         }
+        .refreshable { await load() }
         .background(Theme.background)
         .task {
             if !loaded { await load() }
@@ -98,10 +101,17 @@ struct StorefrontManagementNativeView: View {
                 .font(.caption)
                 .foregroundStyle(Theme.muted)
 
+            if textSize >= .xxLarge {
+                Text(i18n.t("inventory.search"))
+                    .font(.footnote.weight(.semibold))
+                    .accessibilityHidden(true)
+            }
             HStack(spacing: Theme.Space.sm) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(Theme.muted)
-                TextField(i18n.t("inventory.search"), text: $q)
+                    .accessibilityHidden(true)
+                TextField(i18n.t(textSize >= .xxLarge ? "common.search" : "inventory.search"), text: $q)
+                    .accessibilityLabel(i18n.t("inventory.search"))
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .onChange(of: q) { _, _ in scheduleSearch() }
@@ -109,17 +119,18 @@ struct StorefrontManagementNativeView: View {
                 if !q.isEmpty {
                     Button {
                         q = ""
-                        searchTask?.cancel()
-                        Task { await load() }
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(Theme.muted)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
                     }
+                    .accessibilityLabel(i18n.t("common.clear"))
                     .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, Theme.Space.md)
-            .frame(height: 42)
+            .frame(minHeight: 44)
             .background(Theme.card)
             .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
             .overlay(
@@ -132,8 +143,9 @@ struct StorefrontManagementNativeView: View {
                 Text(i18n.t("storefrontMgmt.filterVisible")).tag(StorefrontVisibilityFilter.shown)
                 Text(i18n.t("storefrontMgmt.filterHidden")).tag(StorefrontVisibilityFilter.hidden)
             }
-            .pickerStyle(.segmented)
+            .adaptivePickerStyle()
             .onChange(of: visibility) { _, _ in
+                searchTask?.cancel()
                 Task { await load() }
             }
 
@@ -147,14 +159,15 @@ struct StorefrontManagementNativeView: View {
         .overlay(Rectangle().frame(height: 1).foregroundStyle(Theme.border), alignment: .bottom)
     }
 
-    private var list: some View {
-        List(items) { sku in
+    private var productRows: some View {
+        ForEach(items) { sku in
             if selecting {
                 Button {
                     toggleSelection(sku.id)
                 } label: {
-                    HStack(spacing: Theme.Space.md) {
+                    AdaptiveStack(spacing: Theme.Space.md) {
                         Image(systemName: selectedIDs.contains(sku.id) ? "checkmark.circle.fill" : "circle")
+                            .accessibilityHidden(true)
                             .font(.title3)
                             .foregroundStyle(selectedIDs.contains(sku.id) ? Theme.primary : Theme.muted)
                         StorefrontSkuRow(sku: sku)
@@ -162,6 +175,7 @@ struct StorefrontManagementNativeView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(selectedIDs.contains(sku.id) ? .isSelected : [])
             } else {
                 NavigationLink {
                     StorefrontSkuEditorNativeView(sku: sku) {
@@ -172,33 +186,44 @@ struct StorefrontManagementNativeView: View {
                 }
             }
         }
-        .listStyle(.plain)
-        .refreshable { await load() }
     }
 
     private var selectionBar: some View {
-        HStack(spacing: Theme.Space.sm) {
-            Text(i18n.t("selection.nSelected", ["n": selectedIDs.count]))
-                .font(.subheadline.weight(.semibold))
-
-            Spacer(minLength: Theme.Space.xs)
-
-            Button(i18n.t("storefrontMgmt.bulkShow")) {
-                Task { await setVisibility(true) }
+        let selection = i18n.t("selection.nSelected", ["n": selectedIDs.count])
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: Theme.Space.sm) {
+                Text(selection)
+                    .font(.subheadline.weight(.semibold))
+                Spacer(minLength: Theme.Space.xs)
+                selectionActions
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(selectedIDs.isEmpty || bulkSaving)
-
-            Button(i18n.t("storefrontMgmt.bulkHide")) {
-                Task { await setVisibility(false) }
+            Menu {
+                selectionActions
+            } label: {
+                Label(selection, systemImage: "ellipsis.circle")
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity, minHeight: 44)
             }
-            .buttonStyle(.bordered)
-            .disabled(selectedIDs.isEmpty || bulkSaving)
+            .accessibilityLabel("\(selection), \(i18n.t("common.actions"))")
         }
+        .disabled(selectedIDs.isEmpty || bulkSaving)
+        .frame(maxWidth: .infinity)
         .padding(.horizontal, Theme.Space.lg)
         .padding(.vertical, Theme.Space.sm)
         .background(.bar)
         .overlay(Rectangle().frame(height: 1).foregroundStyle(Theme.border), alignment: .top)
+    }
+
+    @ViewBuilder
+    private var selectionActions: some View {
+        Button(i18n.t("storefrontMgmt.bulkShow")) {
+            Task { await setVisibility(true) }
+        }
+        .buttonStyle(.borderedProminent)
+        Button(i18n.t("storefrontMgmt.bulkHide")) {
+            Task { await setVisibility(false) }
+        }
+        .buttonStyle(.bordered)
     }
 
     private func toggleSelection(_ id: String) {
@@ -212,7 +237,7 @@ struct StorefrontManagementNativeView: View {
     private func scheduleSearch() {
         searchTask?.cancel()
         searchTask = Task {
-            try? await Task.sleep(for: .milliseconds(300))
+            if !q.isEmpty { try? await Task.sleep(for: .milliseconds(300)) }
             guard !Task.isCancelled else { return }
             await load()
         }
@@ -239,7 +264,8 @@ struct StorefrontManagementNativeView: View {
                 page: 1,
                 pageSize: 1000
             )
-            guard loadRequestID == requestID else { return }
+            guard loadRequestID == requestID, !Task.isCancelled,
+                  query == q.nilIfBlank, requestedVisibility == visibility.apiValue else { return }
             items = page.items
             total = page.total
             selectedIDs.formIntersection(Set(page.items.map(\.id)))
@@ -298,13 +324,11 @@ private struct StorefrontSkuRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            HStack(alignment: .firstTextBaseline) {
+            AdaptiveStack(alignment: .firstTextBaseline) {
                 Text("\(sku.brand) \(sku.model)")
                     .font(.body.weight(.semibold))
                     .foregroundStyle(Theme.text)
-                    .lineLimit(1)
-
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                 Text(AppFormat.money(sku.priceRetail))
                     .font(.subheadline.weight(.semibold))
@@ -315,7 +339,7 @@ private struct StorefrontSkuRow: View {
                 .font(.subheadline)
                 .foregroundStyle(Theme.muted)
 
-            HStack {
+            AdaptiveStack {
                 Label(
                     sku.storefrontVisible
                         ? i18n.t("storefrontMgmt.shown")
@@ -323,12 +347,9 @@ private struct StorefrontSkuRow: View {
                     systemImage: sku.storefrontVisible ? "eye.fill" : "eye.slash.fill"
                 )
                 .foregroundStyle(sku.storefrontVisible ? Theme.success : Theme.muted)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-                Spacer()
-
-                Text("\(sku.qtyOnHand) \(i18n.t("inventory.onHand"))")
-                Text("·")
-                Text("\(sku.imageCount.images) \(i18n.t("skuImages.action").lowercased())")
+                Text("\(sku.qtyOnHand) \(i18n.t("inventory.onHand")) · \(sku.imageCount.images) \(i18n.t("skuImages.action").lowercased())")
             }
             .font(.caption)
 
@@ -336,7 +357,6 @@ private struct StorefrontSkuRow: View {
                 Text(description)
                     .font(.caption)
                     .foregroundStyle(Theme.muted)
-                    .lineLimit(2)
             }
         }
         .padding(.vertical, Theme.Space.xs)
@@ -876,7 +896,7 @@ private struct SkuImageManagementRow: View {
     let onDelete: () -> Void
 
     var body: some View {
-        HStack(spacing: Theme.Space.md) {
+        AdaptiveStack(spacing: Theme.Space.md) {
             AsyncImage(url: image.displayURL) { phase in
                 switch phase {
                 case .success(let loaded):
@@ -910,11 +930,9 @@ private struct SkuImageManagementRow: View {
                     Text(externalUrl)
                         .font(.caption2)
                         .foregroundStyle(Theme.muted)
-                        .lineLimit(2)
                 }
             }
-
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             Menu {
                 Button(i18n.t("skuImages.moveEarlier"), action: onMoveEarlier)
@@ -930,7 +948,10 @@ private struct SkuImageManagementRow: View {
             } label: {
                 Image(systemName: "ellipsis.circle")
                     .font(.title3)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
+            .accessibilityLabel(i18n.t("common.actions"))
         }
     }
 }

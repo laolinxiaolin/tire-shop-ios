@@ -47,6 +47,7 @@ struct FilterChips: View {
             .padding(.horizontal, Theme.Space.lg)
             .padding(.vertical, Theme.Space.xs)
         }
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -55,6 +56,7 @@ struct CompactFilterChip: View {
     let selected: Bool
     var invalid = false
     var accessibilityLabel: String?
+    var minimumHeight: CGFloat = 44
     var action: (() -> Void)?
 
     var body: some View {
@@ -78,7 +80,8 @@ struct CompactFilterChip: View {
             .font(.caption)
             .fontWeight(.semibold)
             .padding(.horizontal, Theme.Space.md)
-            .frame(height: 30)
+            .padding(.vertical, Theme.Space.xs)
+            .frame(minWidth: 44, minHeight: minimumHeight)
             .background(selected ? accentColor : Theme.card)
             .foregroundStyle(selected ? Theme.primaryText : foregroundColor)
             .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
@@ -98,6 +101,96 @@ struct CompactFilterChip: View {
 
     private var borderColor: Color {
         invalid ? Theme.danger : Theme.border
+    }
+}
+
+struct FormOptionPicker<Option>: View {
+    let title: String
+    @Binding var selection: String
+    let options: [Option]
+    let id: KeyPath<Option, String>
+    var placeholder: String?
+    let label: (Option) -> String
+
+    var body: some View {
+        Picker(LocalizedStringKey(title), selection: $selection) {
+            if let placeholder { Text(LocalizedStringKey(placeholder)).tag("") }
+            ForEach(options, id: id) { option in
+                Text(label(option)).tag(option[keyPath: id])
+            }
+        }
+        .wrappingPickerLabel(title, value: options.first { $0[keyPath: id] == selection }.map(label)
+            ?? (selection.isEmpty ? placeholder ?? "" : selection))
+    }
+}
+
+/// The system form picker shortens long selected values even in a stacked row.
+/// Keep the original options and selection binding inside the wrapping menu.
+private struct WrappingPickerLabel: ViewModifier {
+    @Environment(\.dynamicTypeSize) private var textSize
+    let title: String
+    let value: String
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if textSize >= .xLarge {
+            Menu {
+                content.labelsHidden().pickerStyle(.inline)
+            } label: {
+                VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                    HStack {
+                        Text(LocalizedStringKey(title)).foregroundStyle(Theme.text)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.up.chevron.down").font(.caption)
+                    }
+                    Text(value).font(.subheadline)
+                }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .foregroundStyle(Theme.primary)
+                .multilineTextAlignment(.leading)
+                .lineLimit(nil)
+                .fixedSize(horizontal: false, vertical: true)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(LocalizedStringKey(title)))
+            .accessibilityValue(value)
+        } else {
+            content
+        }
+    }
+}
+
+extension View {
+    func wrappingPickerLabel(_ title: String, value: String) -> some View {
+        modifier(WrappingPickerLabel(title: title, value: value))
+    }
+}
+
+struct WarehousePicker: View {
+    let title: String
+    @Binding var selection: String
+    let warehouses: [Warehouse]
+    var placeholder: String?
+
+    private var selected: String {
+        if selection.isEmpty { return placeholder ?? "" }
+        guard let warehouse = warehouses.first(where: { $0.code == selection }) else {
+            return "\(selection) (inactive)"
+        }
+        return "\(warehouse.code) — \(warehouse.name)"
+    }
+
+    var body: some View {
+        Picker(LocalizedStringKey(title), selection: $selection) {
+            if let placeholder { Text(LocalizedStringKey(placeholder)).tag("") }
+            if !selection.isEmpty, !warehouses.contains(where: { $0.code == selection }) {
+                Text("\(selection) (inactive)").tag(selection)
+            }
+            ForEach(warehouses) { warehouse in
+                Text("\(warehouse.code) — \(warehouse.name)").tag(warehouse.code)
+            }
+        }
+        .wrappingPickerLabel(title, value: selected)
     }
 }
 
@@ -1016,11 +1109,7 @@ private struct PaymentRowEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            Picker("Method", selection: $row.paymentMethodId) {
-                ForEach(methods) { method in
-                    Text(method.name).tag(method.id)
-                }
-            }
+            FormOptionPicker(title: "Method", selection: $row.paymentMethodId, options: methods, id: \.id) { $0.name }
             .onChange(of: row.paymentMethodId) { _, _ in
                 row.plannedDepositDate = ""
             }

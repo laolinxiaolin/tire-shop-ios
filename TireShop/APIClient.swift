@@ -428,15 +428,12 @@ final class APIClient {
             throw APIError(status: 0, message: "Can't reach the server at \(Server.baseURL.absoluteString).")
         }
 
-        return try decode(
-            data: data,
-            response: response,
-            requestToken: requestToken,
-            unauthorizedMessage: "Session expired. Please sign in again."
-        )
+        try validateResponse(response, data: data, requestToken: requestToken)
+        return try decode(data)
     }
 
     func download(_ path: String, fileName: String, preserveFileName: Bool = false) async throws -> URL {
+        try Task.checkCancellation()
         var request = URLRequest(url: try Self.endpointURL(for: path))
         request.setValue(UserDefaults.standard.string(forKey: "ts_lang") == "zh" ? "zh" : "en", forHTTPHeaderField: "Accept-Language")
         let requestToken = token
@@ -454,34 +451,29 @@ final class APIClient {
             throw APIError(status: 0, message: "Can't reach the server at \(Server.baseURL.absoluteString).")
         }
 
-        guard let http = response as? HTTPURLResponse else {
-            throw APIError(status: 0, message: "The server returned an invalid response.")
+        do {
+            try validateResponse(response, requestToken: requestToken)
+            try Task.checkCancellation()
+            return try TemporaryDownloadStore.move(
+                tempURL, fileName: Self.downloadName(fileName), preserveFileName: preserveFileName
+            )
+        } catch {
+            // URLSession's temporary file is outside the directory swept on launch.
+            try? FileManager.default.removeItem(at: tempURL)
+            throw error
         }
+    }
 
-        if http.statusCode == 401 {
-            invalidateSession(ifCurrentRequestToken: requestToken)
-            throw APIError(status: 401, message: "Session expired. Please sign in again.")
-        }
-
-        guard (200..<300).contains(http.statusCode) else {
-            throw APIError(status: http.statusCode, message: "Download failed (\(http.statusCode)).")
-        }
-
+    private static func downloadName(_ fileName: String) -> String {
         let normalizedName = fileName.replacingOccurrences(of: "\\", with: "/")
         let requestedName = normalizedName.split(separator: "/", omittingEmptySubsequences: true).last.map(String.init)
-        let safeName: String
-        if let requestedName, requestedName != ".", requestedName != ".." {
-            let forbidden = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "/\\:"))
-            let sanitized = requestedName.components(separatedBy: forbidden).joined(separator: "_")
-            safeName = sanitized.nilIfBlank ?? "download"
-        } else {
-            safeName = "download"
-        }
-
-        return try TemporaryDownloadStore.move(tempURL, fileName: safeName, preserveFileName: preserveFileName)
+        guard let requestedName, requestedName != ".", requestedName != ".." else { return "download" }
+        let forbidden = CharacterSet.controlCharacters.union(CharacterSet(charactersIn: "/\\:"))
+        return requestedName.components(separatedBy: forbidden).joined(separator: "_").nilIfBlank ?? "download"
     }
 
     func data(_ path: String, noAuthBounce: Bool = false) async throws -> Data {
+        try Task.checkCancellation()
         var request = URLRequest(url: try Self.endpointURL(for: path))
         request.setValue(UserDefaults.standard.string(forKey: "ts_lang") == "zh" ? "zh" : "en", forHTTPHeaderField: "Accept-Language")
         let requestToken = token
@@ -499,21 +491,8 @@ final class APIClient {
             throw APIError(status: 0, message: "Can't reach the server at \(Server.baseURL.absoluteString).")
         }
 
-        guard let http = response as? HTTPURLResponse else {
-            throw APIError(status: 0, message: "The server returned an invalid response.")
-        }
-
-        if http.statusCode == 401 && !noAuthBounce {
-            invalidateSession(ifCurrentRequestToken: requestToken)
-            throw APIError(status: 401, message: "Session expired. Please sign in again.",
-                           code: Self.errorCode(from: data))
-        }
-
-        guard (200..<300).contains(http.statusCode) else {
-            throw APIError(status: http.statusCode, message: Self.errorMessage(from: data, status: http.statusCode),
-                           code: Self.errorCode(from: data))
-        }
-
+        try validateResponse(response, data: data, noAuthBounce: noAuthBounce, requestToken: requestToken)
+        try Task.checkCancellation()
         return data
     }
 
@@ -570,6 +549,7 @@ final class APIClient {
         cachePolicy: URLRequest.CachePolicy = .useProtocolCachePolicy,
         expectedServerURL: String? = nil
     ) async throws -> T {
+        if method == "GET" { try Task.checkCancellation() }
         let requestServer = Server.baseURL
         guard expectedServerURL == nil || expectedServerURL == requestServer.absoluteString else {
             throw CancellationError()
@@ -605,40 +585,50 @@ final class APIClient {
             )
         }
 
-        let result: T = try decode(
-            data: data,
-            response: response,
-            noAuthBounce: noAuthBounce,
-            requestToken: requestToken,
-            unauthorizedMessage: "Session expired. Please sign in again."
-        )
-        if method != "GET" && (path.hasPrefix("/sales") || path.hasPrefix("/returns")) {
+        try validateResponse(response, data: data, noAuthBounce: noAuthBounce, requestToken: requestToken)
+        // A search may be superseded while a large page is being decoded.
+        // Still deliver confirmed writes, even if their caller has since cancelled.
+        if method == "GET" { try Task.checkCancellation() }
+        let result: T = try decode(data)
+        if method == "GET" {
+            try Task.checkCancellation()
+        } else if path.hasPrefix("/sales") || path.hasPrefix("/returns") {
             NotificationCenter.default.post(name: .customerSalePricesChanged, object: nil)
         }
         return result
     }
 
-    private func decode<T: Decodable>(
-        data: Data,
-        response: URLResponse,
+    private func validateResponse(
+        _ response: URLResponse,
+        data: Data? = nil,
         noAuthBounce: Bool = false,
-        requestToken: String?,
-        unauthorizedMessage: String
-    ) throws -> T {
+        requestToken: String?
+    ) throws {
         guard let http = response as? HTTPURLResponse else {
             throw APIError(status: 0, message: "The server returned an invalid response.")
         }
+        if (200..<300).contains(http.statusCode) { return }
 
-        if http.statusCode == 401 && !noAuthBounce {
-            invalidateSession(ifCurrentRequestToken: requestToken)
-            throw APIError(status: 401, message: unauthorizedMessage, code: Self.errorCode(from: data))
+        let sessionExpired = http.statusCode == 401 && !noAuthBounce
+        if sessionExpired { invalidateSession(ifCurrentRequestToken: requestToken) }
+        let object = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        let code = (object?["code"] as? String)?.nilIfBlank
+        let message: String
+        if sessionExpired {
+            message = "Session expired. Please sign in again."
+        } else if data == nil {
+            message = "Download failed (\(http.statusCode))."
+        } else if let text = object?["message"] as? String {
+            message = text
+        } else if let messages = object?["message"] as? [String] {
+            message = messages.joined(separator: ", ")
+        } else {
+            message = "Request failed (\(http.statusCode))."
         }
+        throw APIError(status: http.statusCode, message: message, code: code)
+    }
 
-        guard (200..<300).contains(http.statusCode) else {
-            throw APIError(status: http.statusCode, message: Self.errorMessage(from: data, status: http.statusCode),
-                           code: Self.errorCode(from: data))
-        }
-
+    private func decode<T: Decodable>(_ data: Data) throws -> T {
         if T.self == EmptyResponse.self {
             guard let empty = EmptyResponse.value as? T else {
                 throw APIError(status: 0, message: "The empty response type is invalid.")
@@ -772,30 +762,6 @@ final class APIClient {
             .replacingOccurrences(of: "\"", with: "_")
             .replacingOccurrences(of: "\\", with: "_")
         return sanitized.nilIfBlank ?? fallback
-    }
-
-    private static func errorCode(from data: Data) -> String? {
-        let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        return (object?["code"] as? String)?.nilIfBlank
-    }
-
-    private static func errorMessage(from data: Data, status: Int) -> String {
-        guard
-            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let message = object["message"]
-        else {
-            return "Request failed (\(status))."
-        }
-
-        if let text = message as? String {
-            return text
-        }
-
-        if let messages = message as? [String] {
-            return messages.joined(separator: ", ")
-        }
-
-        return "Request failed (\(status))."
     }
 
     private static func isCancellation(_ error: Error) -> Bool {

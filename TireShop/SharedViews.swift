@@ -282,6 +282,147 @@ struct QuickLookSheet: UIViewControllerRepresentable {
     }
 }
 
+/// Keep the same controls (including field focus and edits) when text grows.
+struct AdaptiveStack<Content: View>: View {
+    @Environment(\.dynamicTypeSize) private var textSize
+    private let alignment: VerticalAlignment
+    private let spacing: CGFloat
+    private let stacked: Bool?
+    private let content: Content
+
+    init(
+        alignment: VerticalAlignment = .center,
+        spacing: CGFloat = Theme.Space.sm,
+        stacked: Bool? = nil,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.alignment = alignment
+        self.spacing = spacing
+        self.stacked = stacked
+        self.content = content()
+    }
+
+    var body: some View {
+        let layout = (stacked ?? textSize.isAccessibilitySize)
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: spacing))
+            : AnyLayout(HStackLayout(alignment: alignment, spacing: spacing))
+        layout { content }
+    }
+}
+
+private struct AdaptivePickerStyle: ViewModifier {
+    @Environment(\.horizontalSizeClass) private var width
+    @Environment(\.dynamicTypeSize) private var textSize
+    let compact: Bool
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if textSize >= .xLarge || (compact && width != .regular) {
+            content.pickerStyle(.menu)
+                .frame(minHeight: 44)
+        } else {
+            content.pickerStyle(.segmented)
+        }
+    }
+}
+
+extension View {
+    /// Use compact for options whose labels are too long for a phone's segments.
+    func adaptivePickerStyle(compact: Bool = false) -> some View {
+        modifier(AdaptivePickerStyle(compact: compact))
+    }
+}
+
+/// A compact UIDatePicker can be wider than the entire form row at large
+/// sizes. Present the same bounded picker in a calendar with a wrapping label.
+struct AdaptiveDatePicker: View {
+    @Environment(\.dynamicTypeSize) private var textSize
+    @EnvironmentObject private var i18n: I18nStore
+    @State private var showingCalendar = false
+    private let title: LocalizedStringKey
+    @Binding private var selection: Date
+    private let range: ClosedRange<Date>
+    private let components: DatePickerComponents
+
+    init(_ title: String, selection: Binding<Date>, in range: ClosedRange<Date> = Date.distantPast...Date.distantFuture,
+         displayedComponents: DatePickerComponents) {
+        self.title = LocalizedStringKey(title)
+        self._selection = selection
+        self.range = range
+        self.components = displayedComponents
+    }
+
+    init(_ title: String, selection: Binding<Date>, in range: PartialRangeThrough<Date>,
+         displayedComponents: DatePickerComponents) {
+        self.init(title, selection: selection, in: Date.distantPast...range.upperBound,
+                  displayedComponents: displayedComponents)
+    }
+
+    private var picker: some View {
+        DatePicker(title, selection: $selection, in: range, displayedComponents: components)
+    }
+
+    var body: some View {
+        if textSize < .xxLarge {
+            picker
+        } else {
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                Text(title).accessibilityHidden(true)
+                Button {
+                    showingCalendar = true
+                } label: {
+                    VStack(alignment: .leading, spacing: 0) {
+                        Text(selection, style: .date)
+                        if components.contains(.hourAndMinute) {
+                            Text(selection, style: .time)
+                        }
+                    }
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(minHeight: 44, alignment: .leading)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(Text(title))
+                .accessibilityValue(Text(selection, style: .date) + (components.contains(.hourAndMinute)
+                    ? Text(" ") + Text(selection, style: .time) : Text("")))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .sheet(isPresented: $showingCalendar) {
+                NavigationStack {
+                    ScrollView {
+                        picker.datePickerStyle(.graphical)
+                            .labelsHidden()
+                            .frame(maxWidth: 500)
+                    }
+                    .navigationTitle(title)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button(i18n.t("common.done")) { showingCalendar = false }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Center a short status on screen, but keep its actions reachable on a
+/// short screen or when a translated message wraps to many lines.
+struct CenteredScrollContent<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            content()
+                .fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                content().frame(maxWidth: .infinity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
 struct LoadingView: View {
     let label: String
 
@@ -312,12 +453,15 @@ struct PrimaryButton: View {
 
                 Text(LocalizedStringKey(title))
                     .fontWeight(.semibold)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .frame(maxWidth: .infinity)
             .padding(.vertical, 13)
+            .padding(.horizontal, Theme.Space.md)
+            .frame(maxWidth: .infinity, minHeight: 48)
             .background(disabled ? Theme.border : Theme.primary)
             .foregroundStyle(disabled ? Theme.muted : Theme.primaryText)
-            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
+            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.md))
         }
         .disabled(disabled || loading)
     }
@@ -332,12 +476,16 @@ struct SecondaryButton: View {
         Button(action: action) {
             Text(LocalizedStringKey(title))
                 .fontWeight(.semibold)
-                .frame(maxWidth: .infinity)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.vertical, 13)
+                .padding(.horizontal, Theme.Space.md)
+                .frame(maxWidth: .infinity, minHeight: 48)
                 .background(Theme.card)
-                .foregroundStyle(Theme.text)
+                .foregroundStyle(disabled ? Theme.muted : Theme.text)
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.md))
                 .overlay(
-                    RoundedRectangle(cornerRadius: Theme.Radius.sm)
+                    RoundedRectangle(cornerRadius: Theme.Radius.md)
                         .stroke(Theme.border)
                 )
         }
@@ -372,7 +520,7 @@ struct LanguageMenuButton: View {
             .font(.subheadline.weight(.semibold))
             .foregroundStyle(Theme.text)
             .padding(.horizontal, Theme.Space.md)
-            .frame(height: 38)
+            .frame(minHeight: 44)
             .background(Theme.card)
             .overlay {
                 Capsule().stroke(Theme.border)
@@ -392,6 +540,7 @@ struct AppTextField: View {
     var textContentType: UITextContentType?
     var secure = false
     var disabled = false
+    var highlighted = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
@@ -399,28 +548,40 @@ struct AppTextField: View {
                 .font(.footnote)
                 .fontWeight(.semibold)
                 .foregroundStyle(Theme.text)
+                .accessibilityHidden(true)
 
             if secure {
                 SecureField(LocalizedStringKey(placeholder), text: $text)
                     .textContentType(textContentType)
                     .disabled(disabled)
                     .textFieldStyle(.plain)
-                    .fieldChrome()
+                    .accessibilityLabel(Text(LocalizedStringKey(label)))
+                    .fieldChrome(highlighted: highlighted)
             } else {
-                TextField(LocalizedStringKey(placeholder), text: $text)
+                TextField(LocalizedStringKey(label), text: $text, prompt: prompt)
                     .keyboardType(keyboardType)
                     .textContentType(textContentType)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .disabled(disabled)
                     .textFieldStyle(.plain)
-                    .fieldChrome()
+                    .accessibilityLabel(Text(LocalizedStringKey(label)))
+                    .fieldChrome(highlighted: highlighted)
             }
         }
+    }
+
+    private var prompt: Text {
+        // LocalizedStringKey would render email and URL examples as links.
+        if keyboardType == .emailAddress || keyboardType == .URL {
+            return Text(verbatim: placeholder)
+        }
+        return Text(LocalizedStringKey(placeholder))
     }
 }
 
 struct AddressLookupFields: View {
+    @Environment(\.dynamicTypeSize) private var textSize
     @Binding var postalCode: String
     @Binding var state: String
     @Binding var city: String
@@ -432,7 +593,7 @@ struct AddressLookupFields: View {
 
     var body: some View {
         Group {
-            HStack {
+            AdaptiveStack(stacked: textSize >= .xxLarge) {
                 TextField("ZIP", text: $postalCode)
                     .keyboardType(.numberPad)
                     .textContentType(.postalCode)
@@ -452,6 +613,7 @@ struct AddressLookupFields: View {
                 Button("Lookup") {
                     Task { await lookupZip() }
                 }
+                .buttonStyle(.borderless)
                 .disabled(postalCode.count != 5)
             }
 
@@ -512,16 +674,16 @@ struct AddressLookupFields: View {
 }
 
 private extension View {
-    func fieldChrome() -> some View {
+    func fieldChrome(highlighted: Bool) -> some View {
         self
             .padding(.horizontal, Theme.Space.md)
-            .frame(height: 46)
-            .background(Theme.card)
+            .padding(.vertical, Theme.Space.sm)
+            .frame(minHeight: 48)
+            .background(Theme.card, in: RoundedRectangle(cornerRadius: Theme.Radius.md))
             .overlay(
-                RoundedRectangle(cornerRadius: Theme.Radius.sm)
-                    .stroke(Theme.border)
+                RoundedRectangle(cornerRadius: Theme.Radius.md)
+                    .strokeBorder(highlighted ? Theme.primary : Theme.border, lineWidth: highlighted ? 2 : 1)
             )
-            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
     }
 }
 
@@ -542,23 +704,25 @@ struct PlaceholderScreen: View {
     var blurb: String?
 
     var body: some View {
-        VStack(spacing: Theme.Space.md) {
-            Image(systemName: "iphone")
-                .font(.system(size: 34, weight: .semibold))
-                .foregroundStyle(Theme.primary)
+        CenteredScrollContent {
+            VStack(spacing: Theme.Space.md) {
+                Image(systemName: "iphone")
+                    .font(.largeTitle.weight(.semibold))
+                    .foregroundStyle(Theme.primary)
+                    .accessibilityHidden(true)
 
-            Text(LocalizedStringKey(title))
-                .font(.title3)
-                .fontWeight(.bold)
-                .foregroundStyle(Theme.text)
+                Text(LocalizedStringKey(title))
+                    .font(.title3)
+                    .fontWeight(.bold)
+                    .foregroundStyle(Theme.text)
 
-            Text(LocalizedStringKey(blurb ?? "Coming soon to mobile. This module is available on the web app today."))
-                .font(.body)
-                .multilineTextAlignment(.center)
-                .foregroundStyle(Theme.muted)
-                .padding(.horizontal, Theme.Space.xl)
+                Text(LocalizedStringKey(blurb ?? "Coming soon to mobile. This module is available on the web app today."))
+                    .font(.body)
+                    .foregroundStyle(Theme.muted)
+            }
+            .multilineTextAlignment(.center)
+            .padding(Theme.Space.xl)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.background)
     }
 }
@@ -595,9 +759,10 @@ struct AsyncContentView<Value, Content: View>: View {
     let load: () async throws -> Value
     let content: (Value) -> Content
 
+    @Environment(\.locale) private var locale
     @State private var value: Value?
     @State private var errorMessage: String?
-    @State private var loading = false
+    @State private var loadTask: Task<Void, Never>?
 
     init(load: @escaping () async throws -> Value, @ViewBuilder content: @escaping (Value) -> Content) {
         self.load = load
@@ -605,51 +770,75 @@ struct AsyncContentView<Value, Content: View>: View {
     }
 
     var body: some View {
-        Group {
+        VStack(spacing: 0) {
             if let value {
                 content(value)
-            } else if loading {
-                LoadingView(label: "Loading...")
-            } else if let errorMessage {
-                VStack(spacing: Theme.Space.md) {
-                    Text(errorMessage)
-                        .foregroundStyle(Theme.muted)
-                        .multilineTextAlignment(.center)
-
-                    PrimaryButton(title: "Retry") {
-                        Task { await refresh() }
+                    .safeAreaInset(edge: .top, spacing: 0) {
+                        if let errorMessage {
+                            refreshError(errorMessage)
+                        }
                     }
-                    .frame(maxWidth: 220)
-                }
-                .padding(Theme.Space.xl)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Theme.background)
+            } else if let errorMessage, loadTask == nil {
+                RetryView(message: errorMessage) { startLoad() }
             } else {
                 LoadingView(label: "Loading...")
             }
         }
-        .task {
-            if value == nil && !loading {
-                await refresh()
-            }
+        .onAppear {
+            if value == nil && errorMessage == nil { startLoad() }
+        }
+        .onDisappear {
+            loadTask?.cancel()
+            loadTask = nil
         }
         .refreshable {
-            await refresh()
+            await startLoad()?.value
         }
     }
 
-    @MainActor
-    private func refresh() async {
-        loading = true
-        errorMessage = nil
-
-        do {
-            value = try await load()
-        } catch {
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? "Something went wrong."
+    private func refreshError(_ message: String) -> some View {
+        HStack(spacing: Theme.Space.md) {
+            Label {
+                Text(message)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .foregroundStyle(Theme.danger)
+            }
+            .font(.subheadline)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button("Retry") { startLoad() }
+                .buttonStyle(.bordered)
+                .disabled(loadTask != nil)
         }
+        .padding(.horizontal, Theme.Space.lg)
+        .padding(.vertical, Theme.Space.sm)
+        .background(Theme.card)
+        .overlay(alignment: .bottom) { Divider() }
+    }
 
-        loading = false
+    // Some loaders create payment intents. Share a single request between
+    // appearance, pull-to-refresh, and explicit retries.
+    @MainActor
+    @discardableResult
+    private func startLoad() -> Task<Void, Never>? {
+        guard !Task.isCancelled else { return nil }
+        if let loadTask { return loadTask }
+        let task = Task {
+            guard !Task.isCancelled else { return }
+            do {
+                let updated = try await load()
+                guard !Task.isCancelled else { return }
+                value = updated
+                errorMessage = nil
+            } catch {
+                guard !Task.isCancelled else { return }
+                errorMessage = (error as? LocalizedError)?.errorDescription
+                    ?? String(localized: "Something went wrong.", locale: locale)
+            }
+            loadTask = nil
+        }
+        loadTask = task
+        return task
     }
 }
 
@@ -657,38 +846,39 @@ struct AsyncContentView<Value, Content: View>: View {
 /// at the grid's center. Narrow windows and larger text can use a single column.
 struct EvenColumnGrid<Content: View>: View {
     @ScaledMetric private var minimumColumnWidth: CGFloat
-    @State private var availableWidth: CGFloat = 0
+    @State private var columnCount = 1
 
+    private let maximumColumns: Int
     private let horizontalSpacing: CGFloat
     private let verticalSpacing: CGFloat
     private let content: Content
 
     init(
         minimumColumnWidth: CGFloat,
+        maximumColumns: Int = .max,
         horizontalSpacing: CGFloat = Theme.Space.md,
         verticalSpacing: CGFloat = Theme.Space.md,
         @ViewBuilder content: () -> Content
     ) {
         _minimumColumnWidth = ScaledMetric(wrappedValue: minimumColumnWidth, relativeTo: .body)
+        self.maximumColumns = maximumColumns
         self.horizontalSpacing = horizontalSpacing
         self.verticalSpacing = verticalSpacing
         self.content = content()
     }
 
-    private var columns: [GridItem] {
-        let fittingCount = max(1, Int((availableWidth + horizontalSpacing) / (minimumColumnWidth + horizontalSpacing)))
-        let count = fittingCount > 1 ? fittingCount - fittingCount % 2 : 1
-        return Array(repeating: GridItem(.flexible(minimum: 0), spacing: horizontalSpacing, alignment: .leading), count: count)
-    }
-
     var body: some View {
+        let column = GridItem(.flexible(minimum: 0), spacing: horizontalSpacing, alignment: .topLeading)
+        let columns = Array(repeating: column, count: columnCount)
         LazyVGrid(columns: columns, alignment: .leading, spacing: verticalSpacing) {
             content
         }
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { width in
-            availableWidth = width
+        .onGeometryChange(for: Int.self) { proxy in
+            let fitting = Int((proxy.size.width + horizontalSpacing) / (minimumColumnWidth + horizontalSpacing))
+            let count = min(maximumColumns, fitting)
+            return count > 1 ? count - count % 2 : 1
+        } action: { count in
+            columnCount = count
         }
     }
 }
@@ -737,6 +927,7 @@ struct SectionHeader: View {
 }
 
 struct RowLine: View {
+    @Environment(\.dynamicTypeSize) private var textSize
     let title: String
     let subtitle: String?
     let trailing: String?
@@ -748,33 +939,39 @@ struct RowLine: View {
     }
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
+        let stacked = textSize.isAccessibilitySize
+        let layout = stacked
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.Space.xs))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: Theme.Space.md))
+        layout {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 Text(LocalizedStringKey(title))
                     .font(.body)
                     .fontWeight(.semibold)
                     .foregroundStyle(Theme.text)
-                    .lineLimit(1)
+                    .fixedSize(horizontal: false, vertical: true)
 
                 if let subtitle, !subtitle.isEmpty {
                     Text(LocalizedStringKey(subtitle))
                         .font(.subheadline)
                         .foregroundStyle(Theme.muted)
-                        .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
-
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             if let trailing, !trailing.isEmpty {
                 Text(LocalizedStringKey(trailing))
                     .font(.subheadline)
                     .fontWeight(.semibold)
                     .foregroundStyle(Theme.muted)
-                    .multilineTextAlignment(.trailing)
+                    .monospacedDigit()
+                    .multilineTextAlignment(stacked ? .leading : .trailing)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(.vertical, Theme.Space.xs)
+        .accessibilityElement(children: .combine)
     }
 }
 
@@ -796,9 +993,11 @@ struct PagedFooter: View {
             Button {
                 onPrev()
             } label: {
-                Image(systemName: "chevron.left")
-                    .frame(width: 36, height: 36)
+                Image(systemName: "chevron.backward")
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
+            .accessibilityLabel("Previous page")
             .disabled(page <= 1 || loading)
 
             VStack(spacing: 2) {
@@ -810,19 +1009,25 @@ struct PagedFooter: View {
                     .foregroundStyle(Theme.muted)
             }
             .frame(maxWidth: .infinity)
+            .multilineTextAlignment(.center)
+            .monospacedDigit()
+            .accessibilityElement(children: .combine)
 
             Button {
                 onNext()
             } label: {
-                Image(systemName: "chevron.right")
-                    .frame(width: 36, height: 36)
+                Image(systemName: "chevron.forward")
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
+            .accessibilityLabel("Next page")
             .disabled(page >= totalPages || loading)
         }
         .padding(.horizontal, Theme.Space.lg)
         .padding(.vertical, Theme.Space.sm)
         .background(Theme.card)
         .overlay(Rectangle().frame(height: 1).foregroundStyle(Theme.border), alignment: .top)
+        .buttonStyle(.borderless)
     }
 }
 
@@ -838,5 +1043,66 @@ struct InlineErrorText: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, Theme.Space.md)
             .padding(.vertical, Theme.Space.sm)
+    }
+}
+
+extension EnvironmentValues {
+    var scrollListControls: Bool {
+        verticalSizeClass == .compact || dynamicTypeSize >= .xxLarge
+    }
+}
+
+/// Keep filters and paging controls reachable without pinning them over the
+/// entire results area on short screens or when text needs more space.
+struct AdaptiveFilterList<Filters: View, Rows: View, Footer: View>: View {
+    @Environment(\.scrollListControls) private var scrollControls
+    @State private var listRevision = 0
+
+    private let page: Int?
+    private let filters: Filters
+    private let rows: Rows
+    private let footer: Footer
+
+    init(
+        page: Int? = nil,
+        @ViewBuilder filters: () -> Filters,
+        @ViewBuilder rows: () -> Rows,
+        @ViewBuilder footer: () -> Footer = { EmptyView() }
+    ) {
+        self.page = page
+        self.filters = filters()
+        self.rows = rows()
+        self.footer = footer()
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if !scrollControls { filters }
+            List {
+                if scrollControls {
+                    filters
+                        .buttonStyle(.borderless)
+                        .listRowInsets(EdgeInsets())
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Theme.background)
+                }
+                rows
+                if scrollControls {
+                    footer
+                        .buttonStyle(.borderless)
+                        .listRowInsets(EdgeInsets())
+                        .listRowSeparator(.hidden)
+                }
+            }
+            .listStyle(.plain)
+            .scrollDismissesKeyboard(.interactively)
+            // Start a new page at the top. Clearing results while typing must
+            // preserve the identity of the search field and its keyboard.
+            .id(listRevision)
+            .onChange(of: page) { previous, next in
+                if previous != nil, next != nil { listRevision += 1 }
+            }
+            if !scrollControls { footer }
+        }
     }
 }

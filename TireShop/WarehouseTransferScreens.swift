@@ -209,14 +209,15 @@ private struct WarehouseRow: View {
     let working: Bool
 
     var body: some View {
-        HStack(alignment: .top, spacing: Theme.Space.md) {
+        AdaptiveStack(alignment: .top, spacing: Theme.Space.md) {
             Image(systemName: warehouse.isDefault ? "building.2.fill" : "building.2")
                 .font(.title3)
                 .foregroundStyle(warehouse.active ? Theme.primary : Theme.muted)
-                .frame(width: 28)
+                .frame(minWidth: 28)
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                HStack(spacing: Theme.Space.sm) {
+                AdaptiveStack(spacing: Theme.Space.sm) {
                     Text(warehouse.code)
                         .font(.body.monospaced().weight(.semibold))
                         .foregroundStyle(Theme.text)
@@ -251,11 +252,9 @@ private struct WarehouseRow: View {
                     Text(notes)
                         .font(.caption)
                         .foregroundStyle(Theme.muted)
-                        .lineLimit(2)
                 }
             }
-
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             if working {
                 ProgressView()
@@ -446,7 +445,6 @@ struct StockTransfersListNativeView: View {
     @State private var status = ""
     @State private var currentPage = 1
     @State private var data: Paged<StockTransfer>?
-    @State private var loaded = false
     @State private var loading = false
     @State private var errorMessage: String?
     @State private var loadGeneration = 0
@@ -455,22 +453,25 @@ struct StockTransfersListNativeView: View {
 
     private var canCreate: Bool { auth.has("transfers.manage") }
     private var totalPages: Int {
-        guard let data else { return 1 }
+        guard let data, data.pageSize > 0 else { return 1 }
         return max(1, Int(ceil(Double(data.total) / Double(data.pageSize))))
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
+        AdaptiveFilterList(page: data?.page) {
+            AdaptiveStack(spacing: Theme.Space.xs) {
                 Text("Status")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Theme.muted)
-
+                    .accessibilityHidden(true)
                 Picker("Status", selection: Binding(
                     get: { status },
                     set: { next in
+                        guard next != status else { return }
                         status = next
                         currentPage = 1
+                        data = nil
+                        errorMessage = nil
                     }
                 )) {
                     Text("All").tag("")
@@ -478,78 +479,56 @@ struct StockTransfersListNativeView: View {
                     Text("Posted").tag("POSTED")
                     Text("Voided").tag("VOIDED")
                 }
+                .labelsHidden()
                 .pickerStyle(.menu)
-
-                Spacer()
-
-                if loading, loaded {
-                    ProgressView()
-                        .controlSize(.small)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                if loading, data != nil {
+                    ProgressView().controlSize(.small)
                 }
             }
             .padding(.horizontal, Theme.Space.lg)
-            .padding(.vertical, Theme.Space.sm)
+            .padding(.vertical, Theme.Space.xs)
             .background(Theme.card)
-
-            Divider()
-
-            Group {
-                if !loaded {
-                    LoadingView(label: "Loading transfers...")
-                } else if let errorMessage, data == nil {
-                    RetryView(message: errorMessage) { Task { await load() } }
-                } else if let data, data.items.isEmpty {
+            .overlay(alignment: .bottom) {
+                Rectangle().fill(Theme.border).frame(height: 1)
+            }
+        } rows: {
+            if let data {
+                if let errorMessage {
+                    InlineErrorText(message: errorMessage)
+                    Button("Retry") { Task { await load() } }
+                        .disabled(loading)
+                }
+                if data.items.isEmpty {
                     EmptyStateView(text: status.isEmpty ? "No transfers yet." : "No \(status.lowercased()) transfers.")
-                } else if let data {
-                    List {
-                        if let errorMessage {
-                            Section {
-                                Label(errorMessage, systemImage: "exclamationmark.triangle")
-                                    .font(.subheadline)
-                                    .foregroundStyle(Theme.danger)
-                            }
-                        }
-
-                        Section {
-                            ForEach(data.items) { transfer in
-                                NavigationLink(value: AppRoute.transferDetail(transfer.id)) {
-                                    StockTransferRow(transfer: transfer)
-                                }
-                            }
-                        }
-
-                        if totalPages > 1 {
-                            Section {
-                                HStack {
-                                    Button {
-                                        currentPage = max(1, currentPage - 1)
-                                    } label: {
-                                        Label("Previous", systemImage: "chevron.left")
-                                    }
-                                    .disabled(currentPage <= 1 || loading)
-
-                                    Spacer()
-                                    Text("Page \(currentPage) of \(totalPages)")
-                                        .font(.subheadline)
-                                        .foregroundStyle(Theme.muted)
-                                    Spacer()
-
-                                    Button {
-                                        currentPage = min(totalPages, currentPage + 1)
-                                    } label: {
-                                        Label("Next", systemImage: "chevron.right")
-                                            .labelStyle(.titleAndIcon)
-                                    }
-                                    .disabled(currentPage >= totalPages || loading)
-                                }
-                            }
-                        }
+                }
+                ForEach(data.items) { transfer in
+                    NavigationLink(value: AppRoute.transferDetail(transfer.id)) {
+                        StockTransferRow(transfer: transfer)
                     }
-                    .listStyle(.plain)
-                    .refreshable { await load() }
+                }
+            } else if let errorMessage {
+                RetryView(message: errorMessage) { Task { await load() } }
+            } else {
+                LoadingView(label: "Loading transfers...")
+            }
+        } footer: {
+            if let data, totalPages > 1 {
+                PagedFooter(
+                    page: data.page,
+                    totalPages: totalPages,
+                    total: data.total,
+                    label: "transfers",
+                    singularLabel: "transfer",
+                    loading: loading
+                ) {
+                    currentPage = max(1, data.page - 1)
+                } onNext: {
+                    currentPage = min(totalPages, data.page + 1)
                 }
             }
         }
+        .refreshable { await load() }
         .background(Theme.background)
         .toolbar {
             if canCreate {
@@ -563,9 +542,6 @@ struct StockTransfersListNativeView: View {
         .task(id: "\(status):\(currentPage)") {
             await load()
         }
-        .onAppear {
-            if loaded { Task { await load() } }
-        }
     }
 
     @MainActor
@@ -578,7 +554,6 @@ struct StockTransfersListNativeView: View {
         loading = true
         defer {
             if loadGeneration == generation {
-                loaded = true
                 loading = false
             }
         }
@@ -614,12 +589,11 @@ private struct StockTransferRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            HStack(alignment: .firstTextBaseline) {
+            AdaptiveStack(alignment: .firstTextBaseline) {
                 Text(transfer.ref ?? String(transfer.id.prefix(8)))
                     .font(.body.monospaced().weight(.semibold))
                     .foregroundStyle(Theme.text)
-
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                 TransferStatusBadge(status: transfer.status)
             }
@@ -628,11 +602,9 @@ private struct StockTransferRow: View {
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(Theme.text)
 
-            HStack {
-                Text("\(totalQuantity) tire\(totalQuantity == 1 ? "" : "s")")
-                Text("·")
-                Text("Freight \(AppFormat.money(transfer.freightAmount))")
-                Spacer()
+            AdaptiveStack {
+                Text("\(totalQuantity) tire\(totalQuantity == 1 ? "" : "s") · Freight \(AppFormat.money(transfer.freightAmount))")
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(AppFormat.dateTime(transfer.createdAt))
             }
             .font(.caption)
@@ -733,10 +705,10 @@ struct StockTransferDetailNativeView: View {
     private func content(_ transfer: StockTransfer) -> some View {
         List {
             Section {
-                HStack {
+                AdaptiveStack {
                     Text(transfer.ref ?? String(transfer.id.prefix(8)))
                         .font(.headline.monospaced())
-                    Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     TransferStatusBadge(status: transfer.status)
                 }
 
@@ -773,10 +745,10 @@ struct StockTransferDetailNativeView: View {
 
                 ForEach(transfer.costs) { cost in
                     VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                        HStack {
+                        AdaptiveStack {
                             Text("Payable")
                                 .font(.subheadline.weight(.semibold))
-                            Spacer()
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             TransferBadge(text: cost.status.capitalized, color: transferCostColor(cost.status))
                         }
                         Text("\(AppFormat.money(cost.amount)) · \(AppFormat.money(cost.amountPaid)) paid")
@@ -944,7 +916,7 @@ private struct StockTransferLineRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            HStack(alignment: .firstTextBaseline) {
+            AdaptiveStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(line.sku.sku)
                         .font(.subheadline.monospaced().weight(.semibold))
@@ -953,8 +925,7 @@ private struct StockTransferLineRow: View {
                         .font(.caption)
                         .foregroundStyle(Theme.muted)
                 }
-
-                Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 Text("× \(line.qty)")
                     .font(.body.weight(.semibold))
@@ -962,7 +933,7 @@ private struct StockTransferLineRow: View {
             }
 
             if showCosts {
-                HStack(spacing: Theme.Space.md) {
+                AdaptiveStack(spacing: Theme.Space.md) {
                     TransferCostLabel(title: "Cost out", value: transferDecimal(line.unitCostFrom))
                     TransferCostLabel(title: "Freight/unit", value: transferDecimal(line.freightPerUnit))
                     TransferCostLabel(title: "Landed", value: transferDecimal(line.landedUnitCost))
@@ -1148,25 +1119,11 @@ struct StockTransferFormNativeView: View {
             }
 
             Section {
-                Picker("From warehouse", selection: $fromLocation) {
-                    Text("Choose source").tag("")
-                    if !fromLocation.isEmpty, !warehouses.contains(where: { $0.code == fromLocation }) {
-                        Text("\(fromLocation) (inactive)").tag(fromLocation)
-                    }
-                    ForEach(warehouses) { warehouse in
-                        Text("\(warehouse.code) — \(warehouse.name)").tag(warehouse.code)
-                    }
-                }
+                WarehousePicker(title: "From warehouse", selection: $fromLocation,
+                                warehouses: warehouses, placeholder: "Choose source")
 
-                Picker("To warehouse", selection: $toLocation) {
-                    Text("Choose destination").tag("")
-                    if !toLocation.isEmpty, !warehouses.contains(where: { $0.code == toLocation }) {
-                        Text("\(toLocation) (inactive)").tag(toLocation)
-                    }
-                    ForEach(warehouses.filter { $0.code != fromLocation }) { warehouse in
-                        Text("\(warehouse.code) — \(warehouse.name)").tag(warehouse.code)
-                    }
-                }
+                WarehousePicker(title: "To warehouse", selection: $toLocation,
+                                warehouses: warehouses.filter { $0.code != fromLocation }, placeholder: "Choose destination")
             } header: {
                 Text("Route")
             } footer: {
@@ -1189,7 +1146,7 @@ struct StockTransferFormNativeView: View {
 
                 ForEach($lines) { $line in
                     VStack(alignment: .leading, spacing: Theme.Space.sm) {
-                        HStack(alignment: .firstTextBaseline) {
+                        AdaptiveStack(alignment: .firstTextBaseline) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(line.sku)
                                     .font(.subheadline.monospaced().weight(.semibold))
@@ -1197,21 +1154,23 @@ struct StockTransferFormNativeView: View {
                                     .font(.caption)
                                     .foregroundStyle(Theme.muted)
                             }
-
-                            Spacer()
+                            .frame(maxWidth: .infinity, alignment: .leading)
 
                             Button(role: .destructive) {
                                 lines.removeAll { $0.id == line.id }
                             } label: {
                                 Image(systemName: "trash")
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
+                            .accessibilityLabel("Remove tire")
                             .buttonStyle(.borderless)
                         }
 
                         Stepper(value: $line.quantity, in: 1...9_999) {
-                            HStack {
+                            AdaptiveStack {
                                 Text("Quantity")
-                                Spacer()
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                 Text(line.quantity.formatted())
                                     .fontWeight(.semibold)
                             }
@@ -1246,11 +1205,9 @@ struct StockTransferFormNativeView: View {
                 TextField("Amount", text: $freightAmount)
                     .keyboardType(.decimalPad)
 
-                Picker("Trucking vendor", selection: $freightVendorId) {
-                    Text("No linked vendor").tag("")
-                    ForEach(vendors) { vendor in
-                        Text(vendor.name).tag(vendor.id)
-                    }
+                FormOptionPicker(title: "Trucking vendor", selection: $freightVendorId,
+                                 options: vendors, id: \.id, placeholder: "No linked vendor") {
+                    $0.name
                 }
 
                 if freightVendorId.isEmpty {
@@ -1444,7 +1401,7 @@ private struct TransferSkuPickerNativeView: View {
                             ))
                             dismiss()
                         } label: {
-                            HStack(alignment: .firstTextBaseline) {
+                            AdaptiveStack(alignment: .firstTextBaseline) {
                                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
                                     Text(sku.sku)
                                         .font(.subheadline.monospaced().weight(.semibold))
@@ -1453,8 +1410,7 @@ private struct TransferSkuPickerNativeView: View {
                                         .font(.caption)
                                         .foregroundStyle(Theme.muted)
                                 }
-
-                                Spacer()
+                                .frame(maxWidth: .infinity, alignment: .leading)
 
                                 if alreadyAdded {
                                     Text("Added")

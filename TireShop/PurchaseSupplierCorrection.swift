@@ -164,18 +164,14 @@ struct PurchaseSupplierCorrectionSheet: View {
             Form {
                 Section {
                     LabeledContent(i18n.t("purchasing.supplierChange.originalSupplier"), value: preview?.oldSupplier.name ?? container.supplier.name)
-                    Picker(i18n.t("purchasing.supplierChange.newSupplier"), selection: Binding(
+                    FormOptionPicker(title: i18n.t("purchasing.supplierChange.newSupplier"), selection: Binding(
                         get: { supplierId },
                         set: {
                             preview = nil
                             supplierId = $0
                         }
-                    )) {
-                        Text(i18n.t("purchasing.pickSupplier")).tag("")
-                        ForEach(suppliers.filter { $0.id != (preview?.oldSupplier.id ?? container.supplier.id) }) { supplier in
-                            Text(supplier.name).tag(supplier.id)
-                        }
-                    }
+                    ), options: suppliers.filter { $0.id != (preview?.oldSupplier.id ?? container.supplier.id) },
+                        id: \.id, placeholder: i18n.t("purchasing.pickSupplier")) { $0.name }
                     .disabled(saving || suppliers.isEmpty)
                 }
 

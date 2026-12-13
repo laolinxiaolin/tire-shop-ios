@@ -15,6 +15,7 @@ final class AppNavigationModel: ObservableObject {
     @Published private(set) var selectedInventoryID: String?
     @Published private(set) var selectedCustomerID: String?
     @Published private var paths: [String: [AppRoute]] = [:]
+    private var pinnedKeys = DestinationRegistry.defaultPinned
 
     init(selectedDestinationKey: String = DestinationRegistry.defaultPinned.first ?? "dashboard") {
         self.selectedDestinationKey = selectedDestinationKey
@@ -29,17 +30,19 @@ final class AppNavigationModel: ObservableObject {
 
     func selectDestination(_ key: String) {
         guard DestinationRegistry.destination(for: key) != nil else { return }
-        selectedDestinationKey = key
+        if selectedDestinationKey != key { selectedDestinationKey = key }
 
         // More stores only the module prefix. Its detail routes are owned by
         // the module so compact and sidebar stacks read the same workflow.
-        paths[Self.moreKey] = [.module(key)]
+        if !pinnedKeys.contains(key), moreDestinationKey != key {
+            paths[Self.moreKey] = [.module(key)]
+        }
     }
 
     func selectCompactTab(_ key: String) {
         guard key == Self.moreKey || DestinationRegistry.destination(for: key) != nil else { return }
         // Selecting a tab restores its stack; it does not open a module in More.
-        selectedDestinationKey = key
+        if selectedDestinationKey != key { selectedDestinationKey = key }
     }
 
     func compactTab(pinnedKeys: [String]) -> String {
@@ -100,21 +103,22 @@ final class AppNavigationModel: ObservableObject {
         }
     }
 
-    func sanitize(visibleDestinationKeys: Set<String>) {
+    func sanitize(visibleDestinationKeys: Set<String>, pinnedKeys: [String] = DestinationRegistry.defaultPinned) {
+        self.pinnedKeys = pinnedKeys.filter(visibleDestinationKeys.contains)
         if selectedDestinationKey != Self.moreKey,
            !visibleDestinationKeys.contains(selectedDestinationKey) {
-            selectedDestinationKey = visibleDestinationKeys.contains("dashboard")
-                ? "dashboard"
-                : visibleDestinationKeys.first ?? Self.moreKey
+            selectedDestinationKey = self.pinnedKeys.first
+                ?? DestinationRegistry.all.first(where: { visibleDestinationKeys.contains($0.key) })?.key
+                ?? Self.moreKey
         }
 
-        if !visibleDestinationKeys.contains("sales") {
+        if selectedSaleID != nil && !visibleDestinationKeys.contains("sales") {
             selectedSaleID = nil
         }
-        if !visibleDestinationKeys.contains("inventory") {
+        if selectedInventoryID != nil && !visibleDestinationKeys.contains("inventory") {
             selectedInventoryID = nil
         }
-        if !visibleDestinationKeys.contains("customers") {
+        if selectedCustomerID != nil && !visibleDestinationKeys.contains("customers") {
             selectedCustomerID = nil
         }
 
@@ -123,14 +127,28 @@ final class AppNavigationModel: ObservableObject {
                 paths.removeValue(forKey: owner)
                 continue
             }
-            paths[owner] = paths[owner]?.filter { route in
-                guard case .module(let key) = route else { return true }
-                return visibleDestinationKeys.contains(key)
+            // A removed module also invalidates any detail screens it pushed.
+            if let path = paths[owner], let firstHidden = path.firstIndex(where: { route in
+                guard case .module(let key) = route else { return false }
+                return !visibleDestinationKeys.contains(key)
+            }) {
+                paths[owner] = Array(path.prefix(firstHidden))
             }
+        }
+
+        // Keep a single stack for each module when tabs are edited or permissions change.
+        if let key = moreDestinationKey, self.pinnedKeys.contains(key) {
+            if selectedDestinationKey == Self.moreKey { selectedDestinationKey = key }
+            paths.removeValue(forKey: Self.moreKey)
+        }
+        if selectedDestinationKey != Self.moreKey, !self.pinnedKeys.contains(selectedDestinationKey),
+           moreDestinationKey != selectedDestinationKey {
+            paths[Self.moreKey] = [.module(selectedDestinationKey)]
         }
     }
 
     func resetForSessionChange() {
+        pinnedKeys = DestinationRegistry.defaultPinned
         selectedDestinationKey = DestinationRegistry.defaultPinned.first ?? "dashboard"
         sidebarVisibility = .automatic
         selectedSaleID = nil
@@ -140,6 +158,7 @@ final class AppNavigationModel: ObservableObject {
     }
 
     private func setPath(_ path: [AppRoute], for owner: String) {
+        guard pathValue(for: owner) != path else { return }
         guard owner == Self.moreKey else {
             paths[owner] = path
             return

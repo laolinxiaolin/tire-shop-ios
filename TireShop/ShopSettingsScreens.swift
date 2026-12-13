@@ -158,6 +158,7 @@ struct ShopSettingsNativeView: View {
                     Text(item.label).tag(item.value)
                 }
             }
+            .wrappingPickerLabel("Timezone", value: settingsTimezones.first { $0.value == timezone }?.label ?? timezone)
             .disabled(!canManage || savingGeneral)
 
             HStack {
@@ -169,14 +170,8 @@ struct ShopSettingsNativeView: View {
             }
 
             if !warehouses.isEmpty {
-                Picker("Storefront warehouse", selection: $storefrontLocation) {
-                    if !storefrontLocation.isEmpty, !warehouses.contains(where: { $0.code == storefrontLocation }) {
-                        Text("\(storefrontLocation) (inactive)").tag(storefrontLocation)
-                    }
-                    ForEach(warehouses) { warehouse in
-                        Text("\(warehouse.code) — \(warehouse.name)").tag(warehouse.code)
-                    }
-                }
+                WarehousePicker(title: "Storefront warehouse", selection: $storefrontLocation,
+                                warehouses: warehouses)
                 .disabled(!canManage || savingGeneral)
             }
 
@@ -228,7 +223,7 @@ struct ShopSettingsNativeView: View {
                 Text("SMTP").tag("smtp")
                 Text("Resend").tag("resend")
             }
-            .pickerStyle(.segmented)
+            .adaptivePickerStyle()
             .disabled(!canManage || savingMail)
 
             if mailProvider == "smtp" {
@@ -271,7 +266,7 @@ struct ShopSettingsNativeView: View {
             }
             .disabled(!canManage || savingMail)
 
-            HStack {
+            AdaptiveStack {
                 TextField("Test recipient", text: $testTo)
                     .keyboardType(.emailAddress)
                     .textInputAutocapitalization(.never)

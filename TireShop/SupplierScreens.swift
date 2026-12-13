@@ -129,7 +129,7 @@ struct SupplierDetailNativeView: View {
                         .foregroundStyle(Theme.muted)
                 }
 
-                SupplierInfoSection(rows: [
+                ProfileInfoSection(title: "Supplier info", rows: [
                     ("Contact", supplier.contactName ?? "-"),
                     ("Phone", AppFormat.phone(supplier.phone).nilIfBlank ?? "-"),
                     ("Email", supplier.email ?? "-"),
@@ -143,9 +143,9 @@ struct SupplierDetailNativeView: View {
                 if let payee = supplier.payeeVendor,
                    auth.has("vendors.view") || auth.has("paymentapps.manage")
                 {
-                    HStack {
+                    AdaptiveStack {
                         SectionHeader("Pay to")
-                        Spacer()
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         if auth.has("paymentapps.manage"), payee.active {
                             NavigationLink(value: AppRoute.paymentApplicationEditor(id: nil, vendorId: payee.id)) {
                                 Label("New application", systemImage: "doc.badge.plus")
@@ -168,7 +168,7 @@ struct SupplierDetailNativeView: View {
                         Text("Warranty claims").tag(SupplierDetailTab.returns)
                     }
                 }
-                .pickerStyle(.segmented)
+                .adaptivePickerStyle(compact: true)
 
                 switch tab {
                 case .containers:
@@ -311,50 +311,6 @@ private enum SupplierDetailLabels {
     }
 }
 
-private struct SupplierInfoSection: View {
-    let rows: [(String, String)]
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            SectionHeader("Supplier info")
-            VStack(spacing: 0) {
-                ForEach(rows, id: \.0) { row in
-                    HStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
-                        Text(row.0)
-                            .font(.subheadline)
-                            .foregroundStyle(Theme.muted)
-                        Spacer()
-                        Text(row.1)
-                            .font(.subheadline)
-                            .fontWeight(.semibold)
-                            .foregroundStyle(Theme.text)
-                            .multilineTextAlignment(.trailing)
-                    }
-                    .padding(.vertical, Theme.Space.sm)
-                    Divider()
-                }
-            }
-            .padding(.horizontal, Theme.Space.md)
-            .background(Theme.card)
-            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-        }
-    }
-}
-
-private struct SupplierEmptyInlineView: View {
-    let text: String
-
-    var body: some View {
-        Text(text)
-            .font(.subheadline)
-            .foregroundStyle(Theme.muted)
-            .frame(maxWidth: .infinity, alignment: .center)
-            .padding(Theme.Space.lg)
-            .background(Theme.card)
-            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-    }
-}
-
 /// Inline error line shown under a list that already has data when a page
 /// load fails, so paging failures are never silent.
 
@@ -385,7 +341,7 @@ private struct SupplierContainersTab: View {
             if let errorMessage, data == nil {
                 RetryView(message: errorMessage) { Task { await load() } }
             } else if let data, data.items.isEmpty {
-                SupplierEmptyInlineView(text: "No activity yet.")
+                ProfileEmptyRow(text: "No activity yet.")
                 // A failed request after a previously-empty response must not
                 // masquerade as "this filter has no records".
                 if let errorMessage {
@@ -469,12 +425,12 @@ private struct SupplierContainerRowView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            HStack(alignment: .firstTextBaseline) {
+            AdaptiveStack(alignment: .firstTextBaseline) {
                 Text(row.ref ?? String(row.id.prefix(8)))
                     .font(.subheadline)
                     .fontWeight(.semibold)
                     .foregroundStyle(Theme.text)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(i18n.t("status.\(row.status)"))
                     .font(.caption2)
                     .fontWeight(.bold)
@@ -489,9 +445,9 @@ private struct SupplierContainerRowView: View {
                 .font(.caption)
                 .foregroundStyle(Theme.muted)
 
-            HStack(alignment: .firstTextBaseline) {
+            AdaptiveStack(alignment: .firstTextBaseline) {
                 Text(i18n.t("purchasing.paymentStatus"))
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 if let costs = row.costs {
                     let status = PurchasePaymentStatus.from(costs: costs)
                     Text(status.label(using: i18n))
@@ -508,9 +464,9 @@ private struct SupplierContainerRowView: View {
             .font(.caption)
             .foregroundStyle(Theme.muted)
 
-            HStack {
+            AdaptiveStack {
                 Text("\(i18n.t("purchasing.lines")): \(row.count.map { String($0.lines) } ?? "—")")
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text("\(i18n.t("purchasing.totalTires")): \(row.tireQty)")
             }
             .font(.caption)
@@ -585,7 +541,7 @@ private struct SupplierCostsTab: View {
             if let errorMessage, data == nil {
                 RetryView(message: errorMessage) { Task { await load() } }
             } else if let data, data.items.isEmpty {
-                SupplierEmptyInlineView(text: "No activity yet.")
+                ProfileEmptyRow(text: "No activity yet.")
                 // A failed request after a previously-empty response must not
                 // masquerade as "this filter has no records".
                 if let errorMessage {
@@ -635,26 +591,13 @@ private struct SupplierCostsTab: View {
     }
 
     private func chip(value: String, selected: Binding<String>, label: String) -> some View {
-        Button {
+        CompactFilterChip(title: label, selected: selected.wrappedValue == value) {
             guard selected.wrappedValue != value else { return }
             selected.wrappedValue = value
             // Filter changes restart at page 1; the request id guard makes
             // sure a slower response for the previous filter can't land after
             // this one.
             Task { await load(page: 1) }
-        } label: {
-            Text(label)
-                .font(.caption)
-                .fontWeight(.semibold)
-                .padding(.horizontal, Theme.Space.md)
-                .padding(.vertical, 7)
-                .background(selected.wrappedValue == value ? Theme.primary : Theme.card)
-                .foregroundStyle(selected.wrappedValue == value ? Theme.primaryText : Theme.text)
-                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-                .overlay(
-                    RoundedRectangle(cornerRadius: Theme.Radius.sm)
-                        .stroke(selected.wrappedValue == value ? Theme.primary : Theme.border)
-                )
         }
     }
 
@@ -711,27 +654,27 @@ private struct SupplierCostRowView: View {
 
     private func content(containerLabel: String) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            HStack(alignment: .firstTextBaseline) {
+            AdaptiveStack(alignment: .firstTextBaseline) {
                 Text(SupplierDetailLabels.costCategory(cost.category))
                     .font(.subheadline)
                     .fontWeight(.semibold)
                     .foregroundStyle(Theme.text)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(AppFormat.money(cost.amount))
                     .font(.subheadline)
                     .fontWeight(.semibold)
                     .foregroundStyle(Theme.text)
             }
 
-            HStack {
+            AdaptiveStack {
                 Text("\(SupplierDetailLabels.costStatus(cost.status)) - \(cost.vendor ?? "No vendor")")
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text("Paid \(AppFormat.money(cost.amountPaid))")
             }
             .font(.caption)
             .foregroundStyle(Theme.muted)
 
-            HStack {
+            AdaptiveStack {
                 Text([
                     cost.description,
                     cost.reference,
@@ -739,7 +682,7 @@ private struct SupplierCostRowView: View {
                     cost.dueAt.map { "Due \(AppFormat.shortDate($0))" },
                     cost.paidAt.map { "Paid \(AppFormat.shortDate($0))" }
                 ].compactMap { $0?.nilIfBlank }.joined(separator: " - "))
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text("Container \(containerLabel)")
             }
             .font(.caption)
@@ -776,7 +719,7 @@ private struct SupplierPaymentsTab: View {
             if let errorMessage, data == nil {
                 RetryView(message: errorMessage) { Task { await load() } }
             } else if let data, data.items.isEmpty {
-                SupplierEmptyInlineView(text: "No activity yet.")
+                ProfileEmptyRow(text: "No activity yet.")
                 // A failed request after a previously-empty response must not
                 // masquerade as "this filter has no records".
                 if let errorMessage {
@@ -860,12 +803,12 @@ private struct SupplierPaymentRowView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            HStack(alignment: .firstTextBaseline) {
+            AdaptiveStack(alignment: .firstTextBaseline) {
                 Text(payment.ref)
                     .font(.subheadline)
                     .fontWeight(.semibold)
                     .foregroundStyle(Theme.text)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(payment.status)
                     .font(.caption2)
                     .fontWeight(.bold)
@@ -876,21 +819,21 @@ private struct SupplierPaymentRowView: View {
                     .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
             }
 
-            HStack {
+            AdaptiveStack {
                 Text(payment.vendor ?? "No vendor")
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text("Total \(AppFormat.money(payment.total))")
             }
             .font(.caption)
             .foregroundStyle(Theme.muted)
 
-            HStack {
+            AdaptiveStack {
                 Text([
                     payment.fundingAccount.map { "\($0.name) (\($0.code))" },
                     payment.reference,
                     AppFormat.shortDate(payment.paidAt)
                 ].compactMap { $0?.nilIfBlank }.joined(separator: " - "))
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text("Applied here \(AppFormat.money(payment.appliedToSupplier))")
             }
             .font(.caption)
@@ -944,7 +887,7 @@ private struct SupplierReturnsTab: View {
             if let errorMessage, data == nil {
                 RetryView(message: errorMessage) { Task { await load() } }
             } else if let data, data.items.isEmpty {
-                SupplierEmptyInlineView(text: "No activity yet.")
+                ProfileEmptyRow(text: "No activity yet.")
                 // A failed request after a previously-empty response must not
                 // masquerade as "this filter has no records".
                 if let errorMessage {
@@ -1026,21 +969,21 @@ private struct SupplierReturnRowView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            HStack(alignment: .firstTextBaseline) {
+            AdaptiveStack(alignment: .firstTextBaseline) {
                 Text(record.ref ?? String(record.id.prefix(8)))
                     .font(.subheadline)
                     .fontWeight(.semibold)
                     .foregroundStyle(Theme.text)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(AppFormat.money(record.refundTotal))
                     .font(.subheadline)
                     .fontWeight(.semibold)
                     .foregroundStyle(Theme.text)
             }
 
-            HStack {
+            AdaptiveStack {
                 Text("\(SupplierDetailLabels.returnType(record.type)) - \(SupplierDetailLabels.returnStatus(record.status))")
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text("\(record.count?.lines ?? 0) lines")
             }
             .font(.caption)

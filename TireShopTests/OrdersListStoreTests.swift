@@ -54,6 +54,23 @@ final class OrdersListStoreTests: XCTestCase {
         XCTAssertNil(store.errorMessage)
     }
 
+    func testClampedPagesAndRefreshReplaceTheOrderIndex() async throws {
+        var refreshing = false
+        let store = OrdersListStore(pageSize: 50) { _, page, _ in
+            let ids = refreshing ? ["b", "a"] : ["a", "b"]
+            return Paged(items: [try self.order(ids[page - 1])], total: 2, page: page, pageSize: 1)
+        }
+        await store.reload(status: "PENDING")
+        await store.loadMore()
+        XCTAssertEqual(store.items.map(\.id), ["a", "b"])
+        refreshing = true
+        await store.reload(status: "PENDING")
+        XCTAssertEqual(store.items.map(\.id), ["b"])
+        await store.loadMore()
+        XCTAssertEqual(store.items.map(\.id), ["b", "a"])
+        XCTAssertFalse(store.hasMore)
+    }
+
     func testStatusChangeRejectsAnOlderPageResponse() async throws {
         let started = expectation(description: "Older page started")
         var completion: CheckedContinuation<Paged<Order>, Error>?

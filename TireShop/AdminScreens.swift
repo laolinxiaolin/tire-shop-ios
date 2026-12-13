@@ -155,18 +155,16 @@ private struct UserRow: View {
     let user: UserAccount
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
+        AdaptiveStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 Text(user.fullName)
                     .font(.body)
                     .fontWeight(.semibold)
                     .foregroundStyle(Theme.text)
-                    .lineLimit(1)
                 Text(user.email)
                     .font(.subheadline)
                     .foregroundStyle(Theme.muted)
-                    .lineLimit(1)
-                HStack(spacing: Theme.Space.sm) {
+                AdaptiveStack(spacing: Theme.Space.sm) {
                     Text(user.roleName)
                     if let warehouse = user.homeWarehouse?.nilIfBlank {
                         Label(warehouse, systemImage: "building.2")
@@ -182,8 +180,7 @@ private struct UserRow: View {
                 .font(.caption)
                 .foregroundStyle(Theme.muted)
             }
-
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             StatusPill(text: user.active ? "Active" : "Inactive", color: user.active ? Theme.success : Theme.muted)
         }
@@ -247,23 +244,14 @@ private struct UserEditorView: View {
                 }
 
                 Section("Role") {
-                    Picker("Role", selection: $roleId) {
-                        Text("Select a role").tag("")
-                        ForEach(roles) { role in
-                            Text(role.name).tag(role.id)
-                        }
+                    FormOptionPicker(title: "Role", selection: $roleId,
+                                     options: roles, id: \.id, placeholder: "Select a role") {
+                        $0.name
                     }
 
                     if !warehouses.isEmpty {
-                        Picker("Home warehouse", selection: $homeWarehouse) {
-                            Text("System default").tag("")
-                            if !homeWarehouse.isEmpty, !warehouses.contains(where: { $0.code == homeWarehouse }) {
-                                Text("\(homeWarehouse) (inactive)").tag(homeWarehouse)
-                            }
-                            ForEach(warehouses) { warehouse in
-                                Text("\(warehouse.code) — \(warehouse.name)").tag(warehouse.code)
-                            }
-                        }
+                        WarehousePicker(title: "Home warehouse", selection: $homeWarehouse,
+                                        warehouses: warehouses, placeholder: "System default")
                     }
                 }
 
@@ -472,6 +460,8 @@ struct RolesNativeView: View {
                 LoadingView(label: "Loading...")
             } else if let errorMessage, roles.isEmpty {
                 RetryView(message: errorMessage) { Task { await load() } }
+            } else if roles.isEmpty {
+                EmptyStateView(text: i18n.t("roles.empty"))
             } else {
                 List {
                     ForEach(roles) { role in
@@ -547,9 +537,9 @@ private struct RoleRow: View {
     let role: Role
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
+        AdaptiveStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                HStack(spacing: Theme.Space.sm) {
+                AdaptiveStack(spacing: Theme.Space.sm) {
                     Text(role.name)
                         .font(.body)
                         .fontWeight(.semibold)
@@ -562,14 +552,12 @@ private struct RoleRow: View {
                     Text(description)
                         .font(.subheadline)
                         .foregroundStyle(Theme.muted)
-                        .lineLimit(1)
                 }
                 Text("\(role.permissions.count) granted · \(role.approvalPermissions.count) approval")
                     .font(.caption)
                     .foregroundStyle(Theme.muted)
             }
-
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             Text("\(role.userCount) users")
                 .font(.subheadline)
@@ -666,7 +654,7 @@ private struct RoleEditorView: View {
                     }
                 }
             }
-            .pickerStyle(.segmented)
+            .adaptivePickerStyle()
             .disabled(permissionsLocked)
         }
         .padding(.vertical, Theme.Space.xs)
@@ -823,13 +811,12 @@ private struct ApiKeyRow: View {
     let key: ApiKey
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
+        AdaptiveStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 Text(key.name)
                     .font(.body)
                     .fontWeight(.semibold)
                     .foregroundStyle(Theme.text)
-                    .lineLimit(1)
                 Text("\(key.scopes.count) scope\(key.scopes.count == 1 ? "" : "s")")
                     .font(.subheadline)
                     .foregroundStyle(Theme.muted)
@@ -837,8 +824,7 @@ private struct ApiKeyRow: View {
                     .font(.caption)
                     .foregroundStyle(Theme.muted)
             }
-
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             StatusPill(text: key.revoked ? "Revoked" : "Active", color: key.revoked ? Theme.danger : Theme.success)
         }
@@ -1071,7 +1057,7 @@ struct ApprovalsNativeView: View {
                     Text(item.title).tag(item)
                 }
             }
-            .pickerStyle(.segmented)
+            .adaptivePickerStyle()
             .padding(Theme.Space.lg)
             .background(Theme.background)
 
@@ -1277,23 +1263,20 @@ private struct ApprovalRow: View {
     let request: ApprovalRequest
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
+        AdaptiveStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 Text(ApprovalFormat.action(request.action))
                     .font(.body)
                     .fontWeight(.semibold)
                     .foregroundStyle(Theme.text)
-                    .lineLimit(1)
                 Text(request.requestedBy.fullName)
                     .font(.subheadline)
                     .foregroundStyle(Theme.muted)
-                    .lineLimit(1)
                 Text(AppFormat.dateTime(request.requestedAt))
                     .font(.caption)
                     .foregroundStyle(Theme.muted)
             }
-
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             StatusPill(text: i18n.t("approvals.status.\(request.status)"), color: ApprovalFormat.color(request.status))
         }

@@ -121,8 +121,8 @@ struct MonthlySalesNativeView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
-                DatePicker("From", selection: $from, displayedComponents: .date)
-                DatePicker("To", selection: $to, displayedComponents: .date)
+                AdaptiveDatePicker("From", selection: $from, displayedComponents: .date)
+                AdaptiveDatePicker("To", selection: $to, displayedComponents: .date)
 
                 PrimaryButton(title: "Run report", loading: loading) {
                     Task { await load() }
@@ -135,9 +135,9 @@ struct MonthlySalesNativeView: View {
                 }
 
                 if let report {
-                    HStack {
+                    AdaptiveStack {
                         Button("Customize columns") { showingColumns = true }
-                        Spacer()
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         Menu {
                             Button("All columns") { Task { await export(.all) } }
                             Button("As shown") { Task { await export(.asShown) } }
@@ -158,9 +158,9 @@ struct MonthlySalesNativeView: View {
 
                     SectionHeader("\(report.summary.lineCount) lines")
 
-                    VStack(spacing: 0) {
-                        ForEach(Array(report.rows.enumerated()), id: \.offset) { _, row in
-                            MonthlySalesRowView(row: row, columns: selectedColumns)
+                    LazyVStack(spacing: 0) {
+                        ForEach(report.rows.indices, id: \.self) { index in
+                            MonthlySalesRowView(row: report.rows[index], columns: selectedColumns)
                             Divider()
                         }
                     }
@@ -330,12 +330,12 @@ private struct MonthlySalesRowView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            HStack {
+            AdaptiveStack {
                 Text(row.invoiceNo)
                     .font(.subheadline)
                     .fontWeight(.semibold)
                     .foregroundStyle(Theme.text)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(AppFormat.money(row.amount))
                     .font(.subheadline)
                     .fontWeight(.semibold)
@@ -344,9 +344,9 @@ private struct MonthlySalesRowView: View {
             Text("\(row.brand) \(row.size) \(row.pattern)".trimmingCharacters(in: .whitespaces))
                 .font(.footnote)
                 .foregroundStyle(Theme.muted)
-            EvenColumnGrid(minimumColumnWidth: 110, horizontalSpacing: 8, verticalSpacing: 6) {
+            EvenColumnGrid(minimumColumnWidth: 130, horizontalSpacing: Theme.Space.sm, verticalSpacing: Theme.Space.sm) {
                 ForEach(columns) { column in
-                    HStack(alignment: .top, spacing: 4) {
+                    VStack(alignment: .leading, spacing: Theme.Space.xs) {
                         Text(column == .fulfillment ? i18n.t("accounting.monthlySales.fulfillment") : column.label)
                             .font(.caption2)
                             .foregroundStyle(Theme.muted)
@@ -487,6 +487,7 @@ struct CommissionsNativeView: View {
     @State private var page = 1
     @State private var data: Paged<CommissionEntry>?
     @State private var loading = false
+    @State private var requestID = 0
     @State private var errorMessage: String?
 
     private var totalPages: Int {
@@ -495,31 +496,43 @@ struct CommissionsNativeView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        AdaptiveFilterList(page: data?.page) {
             statusFilter
-
-            Group {
-                if loading && data == nil {
-                    LoadingView(label: "Loading...")
-                } else if let errorMessage, data == nil {
-                    RetryView(message: errorMessage) { Task { await load() } }
-                } else if let data, data.items.isEmpty {
+        } rows: {
+            if loading && data == nil {
+                LoadingView(label: "Loading...")
+            } else if let errorMessage, data == nil {
+                RetryView(message: errorMessage) { Task { await load() } }
+            } else if let data {
+                if let errorMessage { InlineErrorText(message: errorMessage) }
+                if data.items.isEmpty {
                     EmptyStateView(text: "No commissions found.")
-                } else if let data {
-                    List(data.items) { entry in
-                        CommissionRow(entry: entry)
-                    }
-                    .listStyle(.plain)
-                    .refreshable { await load() }
-                } else {
-                    LoadingView(label: "Loading...")
+                }
+                ForEach(data.items) { entry in
+                    CommissionRow(entry: entry)
+                }
+            } else {
+                LoadingView(label: "Loading...")
+            }
+        } footer: {
+            if let data, data.total > 0 {
+                PagedFooter(
+                    page: data.page,
+                    totalPages: totalPages,
+                    total: data.total,
+                    label: "entries",
+                    singularLabel: "entry",
+                    loading: loading
+                ) {
+                    page = max(1, data.page - 1)
+                    Task { await load() }
+                } onNext: {
+                    page = min(totalPages, data.page + 1)
+                    Task { await load() }
                 }
             }
-
-            if let data, data.total > 0 {
-                pagination(data)
-            }
         }
+        .refreshable { await load() }
         .background(Theme.background)
         .task {
             if data == nil { await load() }
@@ -530,24 +543,11 @@ struct CommissionsNativeView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Space.sm) {
                 ForEach(statuses, id: \.0) { option in
-                    Button {
+                    CompactFilterChip(title: option.1, selected: status == option.0) {
                         guard status != option.0 else { return }
                         status = option.0
                         page = 1
                         Task { await load() }
-                    } label: {
-                        Text(option.1)
-                            .font(.caption)
-                            .fontWeight(.semibold)
-                            .padding(.horizontal, Theme.Space.md)
-                            .padding(.vertical, 7)
-                            .background(status == option.0 ? Theme.primary : Theme.card)
-                            .foregroundStyle(status == option.0 ? Theme.primaryText : Theme.text)
-                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: Theme.Radius.sm)
-                                    .stroke(status == option.0 ? Theme.primary : Theme.border)
-                            )
                     }
                 }
             }
@@ -557,53 +557,22 @@ struct CommissionsNativeView: View {
         .background(Theme.background)
     }
 
-    private func pagination(_ data: Paged<CommissionEntry>) -> some View {
-        HStack(spacing: Theme.Space.md) {
-            Button {
-                page = max(1, page - 1)
-                Task { await load() }
-            } label: {
-                Image(systemName: "chevron.left")
-                    .frame(width: 36, height: 36)
-            }
-            .disabled(page <= 1 || loading)
-
-            VStack(spacing: 2) {
-                Text("Page \(data.page) of \(totalPages)")
-                    .font(.footnote)
-                    .fontWeight(.semibold)
-                Text("\(data.total) entries")
-                    .font(.caption)
-                    .foregroundStyle(Theme.muted)
-            }
-            .frame(maxWidth: .infinity)
-
-            Button {
-                page = min(totalPages, page + 1)
-                Task { await load() }
-            } label: {
-                Image(systemName: "chevron.right")
-                    .frame(width: 36, height: 36)
-            }
-            .disabled(page >= totalPages || loading)
-        }
-        .padding(.horizontal, Theme.Space.lg)
-        .padding(.vertical, Theme.Space.sm)
-        .background(Theme.card)
-        .overlay(Rectangle().frame(height: 1).foregroundStyle(Theme.border), alignment: .top)
-    }
-
     @MainActor
     private func load() async {
+        requestID += 1
+        let request = requestID
         loading = true
         errorMessage = nil
         do {
-            data = try await CommissionsAPI().list(
+            let result = try await CommissionsAPI().list(
                 status: status.nilIfBlank,
                 page: page,
                 pageSize: pageSize
             )
+            guard request == requestID else { return }
+            data = result
         } catch {
+            guard request == requestID else { return }
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not load commissions."
         }
         loading = false
@@ -628,29 +597,29 @@ private struct CommissionRow: View {
 
     private func content(saleLabel: String) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            HStack(alignment: .firstTextBaseline) {
+            AdaptiveStack(alignment: .firstTextBaseline) {
                 Text(entry.employee?.fullName ?? "Unknown employee")
                     .font(.body)
                     .fontWeight(.semibold)
                     .foregroundStyle(Theme.text)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(AppFormat.money(entry.amount))
                     .font(.body)
                     .fontWeight(.semibold)
                     .foregroundStyle(entry.amount < 0 ? .red : Theme.text)
             }
 
-            HStack {
+            AdaptiveStack {
                 Text("\(AppFormat.shortDate(entry.createdAt)) · \(saleLabel)")
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(statusLabel(entry.status))
             }
             .font(.subheadline)
             .foregroundStyle(Theme.muted)
 
-            HStack {
+            AdaptiveStack {
                 Text(basisLabel(entry.basis))
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text("\(AppFormat.money(entry.basisAmount)) x \(String(format: "%.2f", entry.rate * 100))%")
             }
             .font(.caption)
@@ -893,12 +862,12 @@ struct TireAttributesNativeView: View {
     }
 
     private func attributeRow(_ attr: TireAttribute) -> some View {
-        HStack {
+        AdaptiveStack {
             VStack(alignment: .leading, spacing: 2) {
                 Text(attr.label).foregroundStyle(Theme.text)
                 Text(attr.value).font(.caption).foregroundStyle(Theme.muted)
             }
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
             Text("\(attr.usageCount)").font(.caption).foregroundStyle(Theme.muted)
             Button {
                 Task { await toggle(attr) }
@@ -1016,21 +985,71 @@ private struct TireAttributeEditorView: View {
 
 // MARK: - Shared small views
 
+struct ProfileInfoSection: View {
+    @Environment(\.dynamicTypeSize) private var textSize
+    let title: String
+    let rows: [(String, String)]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            SectionHeader(title)
+            VStack(spacing: 0) {
+                ForEach(rows, id: \.0) { row in
+                    AdaptiveStack(alignment: .firstTextBaseline) {
+                        Text(row.0)
+                            .font(.subheadline)
+                            .foregroundStyle(Theme.muted)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(row.1)
+                            .font(.subheadline)
+                            .fontWeight(.semibold)
+                            .foregroundStyle(Theme.text)
+                            .multilineTextAlignment(textSize.isAccessibilitySize ? .leading : .trailing)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .padding(.vertical, Theme.Space.sm)
+                    Divider()
+                }
+            }
+            .padding(.horizontal, Theme.Space.md)
+            .background(Theme.card)
+            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
+        }
+    }
+}
+
+struct ProfileEmptyRow: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.subheadline)
+            .foregroundStyle(Theme.muted)
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .padding(Theme.Space.lg)
+            .background(Theme.card)
+            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
+    }
+}
+
 struct EmptyStateView: View {
     let text: String
 
     var body: some View {
-        VStack(spacing: Theme.Space.md) {
-            Image(systemName: "tray")
-                .font(.system(size: 30, weight: .semibold))
-                .foregroundStyle(Theme.muted)
-            Text(LocalizedStringKey(text))
-                .font(.body)
-                .multilineTextAlignment(.center)
-                .foregroundStyle(Theme.muted)
-                .padding(.horizontal, Theme.Space.xl)
+        CenteredScrollContent {
+            VStack(spacing: Theme.Space.md) {
+                Image(systemName: "tray")
+                    .font(.largeTitle.weight(.semibold))
+                    .accessibilityHidden(true)
+                    .foregroundStyle(Theme.muted)
+                Text(LocalizedStringKey(text))
+                    .font(.body)
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(Theme.muted)
+                    .padding(.horizontal, Theme.Space.xl)
+            }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.background)
     }
 }
@@ -1040,15 +1059,16 @@ struct RetryView: View {
     let retry: () -> Void
 
     var body: some View {
-        VStack(spacing: Theme.Space.md) {
-            Text(message)
-                .foregroundStyle(Theme.muted)
-                .multilineTextAlignment(.center)
-            PrimaryButton(title: "Retry", action: retry)
-                .frame(maxWidth: 220)
+        CenteredScrollContent {
+            VStack(spacing: Theme.Space.md) {
+                Text(message)
+                    .foregroundStyle(Theme.muted)
+                    .multilineTextAlignment(.center)
+                PrimaryButton(title: "Retry", action: retry)
+                    .frame(maxWidth: 360)
+            }
+            .padding(Theme.Space.xl)
         }
-        .padding(Theme.Space.xl)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.background)
     }
 }

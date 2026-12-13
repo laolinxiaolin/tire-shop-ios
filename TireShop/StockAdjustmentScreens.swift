@@ -137,12 +137,8 @@ struct StockAdjustBatchNativeView: View {
                     Text(i18n.t("stockAdjust.noWarehouses"))
                         .foregroundStyle(Theme.danger)
                 } else {
-                    Picker(i18n.t("inventory.warehouse"), selection: $location) {
-                        ForEach(warehouses) { warehouse in
-                            Text("\(warehouse.code) — \(warehouse.name)")
-                                .tag(warehouse.code)
-                        }
-                    }
+                    WarehousePicker(title: i18n.t("inventory.warehouse"), selection: $location,
+                                    warehouses: warehouses)
                 }
 
                 Picker(i18n.t("inventory.reason"), selection: $reason) {
@@ -155,7 +151,7 @@ struct StockAdjustBatchNativeView: View {
                     Text(i18n.t("stockAdjust.modeDelta")).tag(StockAdjustEntryMode.delta)
                     Text(i18n.t("stockAdjust.modeCount")).tag(StockAdjustEntryMode.counted)
                 }
-                .pickerStyle(.segmented)
+                .adaptivePickerStyle()
 
                 Text(
                     mode == .delta
@@ -189,7 +185,7 @@ struct StockAdjustBatchNativeView: View {
                     Button {
                         add(sku)
                     } label: {
-                        HStack {
+                        AdaptiveStack {
                             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                                 Text("\(sku.brand) \(sku.model) · \(sku.size)")
                                     .foregroundStyle(Theme.text)
@@ -197,7 +193,7 @@ struct StockAdjustBatchNativeView: View {
                                     .font(.caption.monospaced())
                                     .foregroundStyle(Theme.muted)
                             }
-                            Spacer()
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             Text(i18n.t("stockAdjust.atWarehouse", [
                                 "n": onHand(sku, at: location),
                                 "wh": location
@@ -483,7 +479,7 @@ private struct StockAdjustDraftLineEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            HStack(alignment: .top) {
+            AdaptiveStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
                     Text("\(line.sku.brand) \(line.sku.model) · \(line.sku.size)")
                         .font(.subheadline.weight(.semibold))
@@ -491,33 +487,35 @@ private struct StockAdjustDraftLineEditor: View {
                         .font(.caption.monospaced())
                         .foregroundStyle(Theme.muted)
                 }
-
-                Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 Button(role: .destructive, action: onRemove) {
                     Image(systemName: "trash")
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
                 }
+                .accessibilityLabel(i18n.t("common.delete"))
                 .buttonStyle(.borderless)
             }
 
-            HStack {
-                LabeledContent(i18n.t("stockAdjust.onHand"), value: onHand.formatted())
+            LabeledContent(i18n.t("stockAdjust.onHand"), value: onHand.formatted())
 
-                TextField(
-                    mode == .delta
-                        ? i18n.t("stockAdjust.change")
-                        : i18n.t("stockAdjust.counted"),
-                    text: $line.value
-                )
-                .keyboardType(.numbersAndPunctuation)
-                .multilineTextAlignment(.trailing)
-                .frame(maxWidth: 130)
+            let quantityLabel = i18n.t(mode == .delta ? "stockAdjust.change" : "stockAdjust.counted")
+            AdaptiveStack {
+                Text(quantityLabel)
+                    .foregroundStyle(Theme.muted)
+                    .accessibilityHidden(true)
+                TextField(quantityLabel, text: $line.value)
+                    .keyboardType(.numbersAndPunctuation)
+                    .multilineTextAlignment(.trailing)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(minHeight: 44)
             }
 
-            HStack {
+            AdaptiveStack {
                 Text(i18n.t("stockAdjust.newQty"))
                     .foregroundStyle(Theme.muted)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(line.value.nilIfBlank == nil || line.validationError(mode: mode, location: location) != nil
                      ? "—" : "\(resulting) (\(signed(delta)))")
                     .font(.subheadline.monospacedDigit())
@@ -632,13 +630,13 @@ private struct SkuMovementRow: View {
     let reason: String
 
     var body: some View {
-        HStack(alignment: .top, spacing: Theme.Space.md) {
+        AdaptiveStack(alignment: .top, spacing: Theme.Space.md) {
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                HStack {
+                AdaptiveStack {
                     Text(reason)
                         .font(.subheadline.weight(.semibold))
                     if let reference = movement.refLabel?.nilIfBlank {
-                        Text("· \(reference)")
+                        Text(reference)
                             .font(.caption.monospaced())
                             .foregroundStyle(Theme.primary)
                     }
@@ -660,8 +658,7 @@ private struct SkuMovementRow: View {
                         .foregroundStyle(Theme.muted)
                 }
             }
-
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
             DeltaText(value: movement.delta)
         }
         .padding(.vertical, Theme.Space.xs)
@@ -731,13 +728,8 @@ struct StockAdjustmentsLogNativeView: View {
                 }
 
                 if warehouses.count > 1 {
-                    Picker(i18n.t("inventory.warehouse"), selection: $location) {
-                        Text(i18n.t("inventory.allWarehouses")).tag("")
-                        ForEach(warehouses) { warehouse in
-                            Text("\(warehouse.code) — \(warehouse.name)")
-                                .tag(warehouse.code)
-                        }
-                    }
+                    WarehousePicker(title: i18n.t("inventory.warehouse"), selection: $location,
+                                    warehouses: warehouses, placeholder: i18n.t("inventory.allWarehouses"))
                     .onChange(of: location) { _, _ in
                         Task { await load() }
                     }
@@ -772,7 +764,7 @@ struct StockAdjustmentsLogNativeView: View {
                                 NavigationLink {
                                     SkuHistoryNativeView(skuId: line.skuId)
                                 } label: {
-                                    HStack(alignment: .top) {
+                                    AdaptiveStack(alignment: .top) {
                                         VStack(alignment: .leading, spacing: Theme.Space.xs) {
                                             Text("\(line.brand) \(line.model) · \(line.size)")
                                                 .font(.subheadline.weight(.semibold))
@@ -785,7 +777,7 @@ struct StockAdjustmentsLogNativeView: View {
                                                     .foregroundStyle(Theme.muted)
                                             }
                                         }
-                                        Spacer()
+                                        .frame(maxWidth: .infinity, alignment: .leading)
                                         DeltaText(value: line.delta)
                                     }
                                 }
@@ -853,10 +845,10 @@ private struct StockAdjustBatchSummary: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            HStack {
+            AdaptiveStack {
                 Text(batch.ref)
                     .font(.subheadline.monospaced().weight(.semibold))
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 DeltaText(value: batch.totalDelta)
             }
 
@@ -864,13 +856,9 @@ private struct StockAdjustBatchSummary: View {
                 .font(.caption)
                 .foregroundStyle(Theme.muted)
 
-            HStack {
-                Text(batch.user ?? "—")
-                Text("·")
-                Text(batch.location ?? "—")
-                Text("·")
-                Text(reasonLabel(batch.reason))
-                Spacer()
+            AdaptiveStack {
+                Text([batch.user ?? "—", batch.location ?? "—", reasonLabel(batch.reason)].joined(separator: " · "))
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(i18n.t("stockAdjust.tireCount", ["n": batch.skus]))
             }
             .font(.caption)

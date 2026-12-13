@@ -33,6 +33,75 @@ final class InventoryAvailabilityTests: XCTestCase {
         XCTAssertEqual(complete.title, "Available inventory")
     }
 
+    @MainActor
+    func testInventoryPagesReplaceOverlapAndRecalculateWarehouseTotals() async throws {
+        let original = try sku("a", inventory: [stock("MAIN", onHand: 5, reserved: 1)])
+        let updated = try sku("a", inventory: [
+            stock("MAIN", onHand: 8, reserved: 3), stock("OTHER", onHand: 15, reserved: 1)
+        ])
+        let other = try sku("b", inventory: [stock("MAIN", onHand: 4, reserved: 1)])
+        let store = InventoryListStore(forQuote: false) { _, page, size in
+            XCTAssertEqual(size, 100)
+            return InventorySkuPage(items: page == 1 ? [original, original] : [updated, other],
+                                    total: 3, page: page, pageSize: 2, totals: nil)
+        }
+
+        await store.reload(scope: request(location: "MAIN"))
+        XCTAssertEqual(store.items.count, 1)
+        XCTAssertEqual(store.totals?.units, 5)
+        XCTAssertTrue(store.hasMore)
+        await store.loadMore()
+        XCTAssertEqual(store.items, [updated, other])
+        XCTAssertEqual(store.totals, InventoryTotals(skus: 2, units: 12, reserved: 4, available: 8,
+                                                   costValue: 960, retailValue: 1500, location: "MAIN"))
+        XCTAssertFalse(store.hasMore)
+    }
+
+    @MainActor
+    func testServerTotalsPersistAcrossPagesAndResetWithWarehouse() async throws {
+        let server = InventoryTotals(skus: 2, units: 15, reserved: 0, available: 15,
+                                     costValue: 1200, retailValue: 1875, location: "MAIN")
+        let row = try sku("a", inventory: [stock("OTHER", onHand: 6, reserved: 0)])
+        let store = InventoryListStore(forQuote: false) { request, page, _ in
+            let totals = request.location == "MAIN" && page == 1 ? server : nil
+            return InventorySkuPage(items: [row], total: 2, page: page, pageSize: 1, totals: totals)
+        }
+
+        await store.reload(scope: request(location: "MAIN"))
+        await store.loadMore()
+        XCTAssertEqual(store.totals, server)
+        await store.reload(scope: request(location: "OTHER"))
+        XCTAssertNil(store.serverTotals)
+        XCTAssertEqual(store.totals?.units, 6)
+        XCTAssertEqual(store.totals?.location, "OTHER")
+    }
+
+    @MainActor
+    func testQuoteCatalogUpdatesAvailabilityAndPriceCandidatesAsPagesAndCustomersChange() async throws {
+        let first = try sku("b", inventory: [stock("MAIN", onHand: 2, reserved: 6)])
+        let second = try sku("a", inventory: [stock("MAIN", onHand: 8, reserved: 2)])
+        let store = InventoryListStore(forQuote: true) { _, page, _ in
+            InventorySkuPage(items: [page == 1 ? first : second], total: 2, page: page, pageSize: 1, totals: nil)
+        }
+
+        await store.reload(scope: request(location: "MAIN"))
+        XCTAssertEqual(store.quoteAvailability?.quantity, 0)
+        XCTAssertEqual(store.priceRequest(customerID: "buyer").skuIds, ["b"])
+        await store.loadMore()
+        XCTAssertEqual(store.quoteAvailability?.quantity, 6)
+        XCTAssertEqual(store.priceRequest(customerID: "buyer").skuIds, ["a", "b"])
+        XCTAssertEqual(store.priceRequest(customerID: "next").customerId, "next")
+        XCTAssertTrue(store.priceRequest(customerID: nil).skuIds.isEmpty)
+        await store.reload(scope: request(location: "OTHER"))
+        XCTAssertEqual(store.quoteAvailability?.quantity, 0)
+        XCTAssertEqual(store.priceRequest(customerID: "next").skuIds, ["b"])
+    }
+
+    private func request(location: String) -> InventoryListRequest {
+        InventoryListRequest(q: nil, category: nil, position: nil, brand: nil, sortBy: nil,
+                             sortOrder: nil, inStock: true, location: location)
+    }
+
     private func stock(_ location: String, onHand: Int, reserved: Int) -> [String: Any] {
         ["id": location, "location": location, "qtyOnHand": onHand, "qtyReserved": reserved, "unitCost": "80.00"]
     }

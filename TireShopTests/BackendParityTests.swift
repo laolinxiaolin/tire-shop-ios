@@ -195,6 +195,7 @@ final class BackendParityTests: XCTestCase {
         ))
     }
 
+    @MainActor
     func testOverpaymentSafeguardsHaveEnglishAndChineseMessages() {
         let keys = [
             "payment.confirmOverpayment",

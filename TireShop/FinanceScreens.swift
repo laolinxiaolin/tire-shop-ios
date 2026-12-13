@@ -149,7 +149,7 @@ private struct AgingStripView: View {
     let buckets: BalanceBuckets
 
     var body: some View {
-        HStack(spacing: Theme.Space.sm) {
+        EvenColumnGrid(minimumColumnWidth: 120, maximumColumns: 4, horizontalSpacing: Theme.Space.sm, verticalSpacing: Theme.Space.sm) {
             cell("Current", buckets.current, .green)
             cell("31-60", buckets.b30, .orange)
             cell("61-90", buckets.b60, .orange)
@@ -160,14 +160,12 @@ private struct AgingStripView: View {
     private func cell(_ label: String, _ value: Double, _ color: Color) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(label.uppercased())
-                .font(.system(size: 9, weight: .semibold))
+                .font(.caption2.weight(.semibold))
                 .foregroundStyle(color.opacity(0.8))
             Text(AppFormat.money(value))
                 .font(.footnote)
                 .fontWeight(.semibold)
                 .foregroundStyle(color)
-                .lineLimit(1)
-                .minimumScaleFactor(0.6)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(Theme.Space.sm)
@@ -391,21 +389,20 @@ private struct ReceivablesTabView: View {
     }
 
     private func receivableRow(_ row: ReceivableCustomer) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
+        AdaptiveStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(row.customer.company?.nilIfBlank ?? row.customer.name)
                     .font(.body)
                     .fontWeight(.semibold)
                     .foregroundStyle(Theme.text)
-                    .lineLimit(1)
-                HStack(spacing: Theme.Space.sm) {
+                AdaptiveStack(spacing: Theme.Space.sm) {
                     Text("\(row.openCount) open invoice\(row.openCount == 1 ? "" : "s")")
                         .font(.caption)
                         .foregroundStyle(Theme.muted)
                     AgeBadge(days: row.ageDays)
                 }
             }
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
             Text(AppFormat.money(row.openBalance))
                 .font(.subheadline)
                 .fontWeight(.semibold)
@@ -878,11 +875,7 @@ struct CollectReceivableSheet: View {
             }
             if canCollect {
                 Section("Payment") {
-                    Picker("Method", selection: $paymentMethodId) {
-                        ForEach(methods) { m in
-                            Text(m.name).tag(m.id)
-                        }
-                    }
+                    FormOptionPicker(title: "Method", selection: $paymentMethodId, options: methods, id: \.id) { $0.name }
                     .onChange(of: paymentMethodId) { _, _ in
                         plannedDepositDate = ""
                     }
@@ -923,17 +916,17 @@ struct CollectReceivableSheet: View {
             Section("Open invoices — total \(AppFormat.money(adjustedTotalBalance))") {
                 ForEach(detail.openInvoices) { inv in
                     VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                        HStack {
+                        AdaptiveStack {
                             Text(inv.ref ?? inv.id)
                                 .font(.subheadline)
                                 .fontWeight(.semibold)
                             AgeBadge(days: inv.ageDays)
-                            Spacer()
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             Text(AppFormat.money(revisedBalance(inv)))
                                 .font(.subheadline)
                         }
                         if canCollect {
-                            HStack {
+                            AdaptiveStack {
                                 Text("Apply $")
                                     .font(.caption)
                                     .foregroundStyle(Theme.muted)
@@ -968,10 +961,10 @@ struct CollectReceivableSheet: View {
                 }
 
                 if canCollect {
-                    HStack {
+                    AdaptiveStack {
                         Text(i18n.t("payment.appliedToInvoices"))
                             .fontWeight(.semibold)
-                        Spacer()
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         Text(AppFormat.money(state.totalApplied))
                             .fontWeight(.semibold)
                     }
@@ -981,10 +974,10 @@ struct CollectReceivableSheet: View {
                             subtitle: overpaymentError == nil ? i18n.t("payment.creditFromOverpayment") : nil,
                             trailing: AppFormat.money(overpaymentAmount)
                         )
-                        HStack {
+                        AdaptiveStack {
                             Text(i18n.t("payment.totalReceived"))
                                 .fontWeight(.semibold)
-                            Spacer()
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             Text(AppFormat.money(state.totalApplied + overpaymentAmount))
                                 .fontWeight(.semibold)
                         }
@@ -1386,21 +1379,20 @@ private struct PayablesTabView: View {
                             Button {
                                 payTarget = row
                             } label: {
-                                HStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
+                                AdaptiveStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(row.vendor?.nilIfBlank ?? "No vendor")
                                             .font(.body)
                                             .fontWeight(.semibold)
                                             .foregroundStyle(row.vendor == nil ? Theme.muted : Theme.text)
-                                            .lineLimit(1)
-                                        HStack(spacing: Theme.Space.sm) {
+                                        AdaptiveStack(spacing: Theme.Space.sm) {
                                             Text("\(row.count) open item\(row.count == 1 ? "" : "s")")
                                                 .font(.caption)
                                                 .foregroundStyle(Theme.muted)
                                             AgeBadge(days: row.ageDays)
                                         }
                                     }
-                                    Spacer()
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                     Text(AppFormat.money(row.totalDue))
                                         .font(.subheadline)
                                         .fontWeight(.semibold)
@@ -1563,11 +1555,9 @@ private struct PayVendorSheet: View {
     private func form(_ detail: PayableVendorDetail, state: PayableState) -> some View {
         Form {
             Section("Payment") {
-                DatePicker("Paid on", selection: $paidAt, displayedComponents: .date)
-                Picker("Paid from", selection: $accountId) {
-                    ForEach(accounts) { a in
-                        Text("\(a.name) (\(a.code))").tag(a.id)
-                    }
+                AdaptiveDatePicker("Paid on", selection: $paidAt, displayedComponents: .date)
+                FormOptionPicker(title: "Paid from", selection: $accountId, options: accounts, id: \.id) {
+                    "\($0.name) (\($0.code))"
                 }
                 TextField("Reference / wire #", text: $reference)
                 TextField("Note (optional)", text: $note)
@@ -1577,12 +1567,12 @@ private struct PayVendorSheet: View {
             Section("Open costs — due \(AppFormat.money(detail.totalDue))") {
                 ForEach(detail.items) { item in
                     VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                        HStack {
+                        AdaptiveStack {
                             Text(prettyCostCategory(item.category))
                                 .font(.subheadline)
                                 .fontWeight(.semibold)
                             AgeBadge(days: item.ageDays)
-                            Spacer()
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             Text(AppFormat.money(item.remaining))
                                 .font(.subheadline)
                         }
@@ -1605,7 +1595,7 @@ private struct PayVendorSheet: View {
                                 .font(.caption)
                                 .foregroundStyle(.orange)
                         }
-                        HStack {
+                        AdaptiveStack {
                             Text("Apply $")
                                 .font(.caption)
                                 .foregroundStyle(Theme.muted)
@@ -1639,10 +1629,10 @@ private struct PayVendorSheet: View {
                     .padding(.vertical, 2)
                 }
 
-                HStack {
+                AdaptiveStack {
                     Text("Total being paid")
                         .fontWeight(.semibold)
-                    Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     Text(AppFormat.money(state.totalSelected))
                         .fontWeight(.semibold)
                 }
@@ -1789,7 +1779,7 @@ private struct MoneyDocumentsTabView: View {
                 Picker("Kind", selection: $kind) {
                     ForEach(kinds, id: \.self) { Text($0.rawValue) }
                 }
-                .pickerStyle(.segmented)
+                .adaptivePickerStyle(compact: true)
                 .padding(.horizontal, Theme.Space.lg)
                 .padding(.bottom, Theme.Space.sm)
             }
@@ -1894,22 +1884,21 @@ private struct DocumentSheetTarget: Identifiable {
 
 private func documentRow(ref: String, party: String, total: Double, lineCount: Int, date: String, status: String) -> some View {
     VStack(alignment: .leading, spacing: Theme.Space.xs) {
-        HStack {
+        AdaptiveStack {
             Text(ref)
                 .font(.subheadline)
                 .fontWeight(.semibold)
                 .monospaced()
-            Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
             Text(AppFormat.money(total))
                 .font(.subheadline)
                 .fontWeight(.semibold)
         }
-        HStack {
+        AdaptiveStack {
             Text(party)
                 .font(.caption)
                 .foregroundStyle(Theme.muted)
-                .lineLimit(1)
-            Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
             Text("\(lineCount) line\(lineCount == 1 ? "" : "s") · \(AppFormat.shortDate(date))")
                 .font(.caption)
                 .foregroundStyle(Theme.muted)
@@ -1942,9 +1931,9 @@ private struct ReceiptDetailSheet: View {
                             if let reference = doc.reference?.nilIfBlank {
                                 RowLine(title: "Reference", trailing: reference)
                             }
-                            HStack {
+                            AdaptiveStack {
                                 Text("Status").fontWeight(.semibold)
-                                Spacer()
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                 DocStatusBadge(status: doc.status)
                             }
                         }
@@ -2127,9 +2116,9 @@ struct SupplierPaymentDetailSheet: View {
                             if let reference = doc.reference?.nilIfBlank {
                                 RowLine(title: "Reference", trailing: reference)
                             }
-                            HStack {
+                            AdaptiveStack {
                                 Text("Status").fontWeight(.semibold)
-                                Spacer()
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                 DocStatusBadge(status: doc.status)
                             }
                         }
@@ -2263,7 +2252,7 @@ private struct AccountingContentView: View {
             Picker("Section", selection: selection) {
                 ForEach(tabs, id: \.self) { Text($0.rawValue) }
             }
-            .pickerStyle(.segmented)
+            .adaptivePickerStyle()
             .padding(.horizontal, Theme.Space.lg)
             .padding(.vertical, Theme.Space.sm)
 
@@ -2297,8 +2286,8 @@ private struct PnlTabView: View {
     var body: some View {
         List {
             Section {
-                DatePicker("From", selection: $from, displayedComponents: .date)
-                DatePicker("To", selection: $to, displayedComponents: .date)
+                AdaptiveDatePicker("From", selection: $from, displayedComponents: .date)
+                AdaptiveDatePicker("To", selection: $to, displayedComponents: .date)
             }
 
             if let errorMessage {
@@ -2312,10 +2301,10 @@ private struct PnlTabView: View {
                 pnlSection(title: "Expenses", rows: pnl.expenses, total: pnl.expensesTotal, positive: false)
 
                 Section {
-                    HStack {
+                    AdaptiveStack {
                         Text("Net income")
                             .fontWeight(.bold)
-                        Spacer()
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         Text(AppFormat.money(pnl.netIncome))
                             .fontWeight(.bold)
                             .foregroundStyle(pnl.netIncome >= 0 ? Color.green : Color.red)
@@ -2344,10 +2333,10 @@ private struct PnlTabView: View {
             ForEach(rows, id: \.code) { row in
                 RowLine(title: row.name, subtitle: row.code, trailing: AppFormat.money(row.total))
             }
-            HStack {
+            AdaptiveStack {
                 Text("Total \(title.lowercased())")
                     .fontWeight(.semibold)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(AppFormat.money(total))
                     .fontWeight(.semibold)
                     .foregroundStyle(positive ? Color.green : Theme.text)
@@ -2479,11 +2468,11 @@ private struct JournalEntryRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            HStack {
+            AdaptiveStack {
                 Text(AppFormat.shortDate(entry.date))
                     .font(.caption)
                     .foregroundStyle(Theme.muted)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 if isReversal {
                     Text("REVERSAL")
                         .font(.caption2)
@@ -2508,11 +2497,11 @@ private struct JournalEntryRow: View {
             }
 
             ForEach(entry.lines) { line in
-                HStack {
+                AdaptiveStack {
                     Text("\(line.account.code) \(line.account.name)")
                         .font(.caption)
                         .foregroundStyle(Theme.muted)
-                    Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     if let debit = Double(line.debit), debit > 0 {
                         Text("−\(AppFormat.money(debit))")
                             .font(.caption)
@@ -2732,10 +2721,10 @@ private struct CashAccountsContentView: View {
                         accountRow(account)
                     }
                 }
-                HStack {
+                AdaptiveStack {
                     Text("Total cash position")
                         .fontWeight(.bold)
-                    Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     Text(AppFormat.money(totalCash))
                         .fontWeight(.bold)
                 }
@@ -2747,7 +2736,7 @@ private struct CashAccountsContentView: View {
                         Text(t.rawValue).tag(t)
                     }
                 }
-                .pickerStyle(.segmented)
+                .adaptivePickerStyle(compact: true)
             }
             .listRowInsets(EdgeInsets())
             .listRowBackground(Color.clear)
@@ -2766,7 +2755,7 @@ private struct CashAccountsContentView: View {
     }
 
     private func accountRow(_ account: CashAccount) -> some View {
-        HStack {
+        AdaptiveStack {
             VStack(alignment: .leading, spacing: 2) {
                 Text(account.name)
                     .font(.body)
@@ -2777,17 +2766,38 @@ private struct CashAccountsContentView: View {
                     .foregroundStyle(Theme.muted)
                     .monospaced()
             }
-            Spacer()
-            Text(AppFormat.money(account.balance))
-                .font(.subheadline)
-                .fontWeight(.semibold)
-                .foregroundStyle(account.balance >= 0 ? Color.green : Color.red)
-            if canReadSales {
-                Image(systemName: "chevron.right")
-                    .font(.caption2)
-                    .foregroundStyle(Theme.muted)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            HStack {
+                Text(AppFormat.money(account.balance))
+                    .font(.subheadline)
+                    .fontWeight(.semibold)
+                    .foregroundStyle(account.balance >= 0 ? Color.green : Color.red)
+                if canReadSales {
+                    Image(systemName: "chevron.right")
+                        .font(.caption2)
+                        .foregroundStyle(Theme.muted)
+                }
             }
         }
+    }
+
+    private func transferDetails(_ transfer: CashTransfer) -> String {
+        var details = [AppFormat.shortDate(transfer.createdAt)]
+        let checks = transfer.counts.depositChecks
+        if checks > 0 { details.append("\(checks) check\(checks == 1 ? "" : "s")") }
+        if let fee = Double(transfer.fee), fee > 0 { details.append("fee \(AppFormat.money(fee))") }
+        if let reference = transfer.reference?.nilIfBlank { details.append(reference) }
+        if let note = transfer.note?.nilIfBlank { details.append(note) }
+        return details.joined(separator: " · ")
+    }
+
+    private func expenseDetails(_ expense: ExpensePayment) -> String {
+        var details = [AppFormat.shortDate(expense.date)]
+        if let payee = expense.payee?.nilIfBlank { details.append(payee) }
+        details.append("from \(expense.paidFromCode)")
+        let count = expense.receiptCount
+        details.append(count > 0 ? "\(count) receipt\(count == 1 ? "" : "s")" : "No receipts")
+        return details.joined(separator: " · ")
     }
 
     private var transfersSection: some View {
@@ -2799,17 +2809,16 @@ private struct CashAccountsContentView: View {
             }
             ForEach(transfers) { transfer in
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack {
+                    AdaptiveStack {
                         Text(transfer.ref)
                             .font(.subheadline)
                             .fontWeight(.semibold)
-                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         if transfer.reversedAt != nil {
                             Text("REVERSED")
                                 .font(.caption2.weight(.bold))
                                 .foregroundStyle(.red)
                         }
-                        Spacer()
                         Text(AppFormat.money(transfer.amount))
                             .font(.subheadline)
                             .fontWeight(.semibold)
@@ -2817,24 +2826,9 @@ private struct CashAccountsContentView: View {
                     Text("\(transfer.fromAccount.name) → \(transfer.toAccount.name)")
                         .font(.caption)
                         .foregroundStyle(Theme.muted)
-                    HStack {
-                        Text(AppFormat.shortDate(transfer.createdAt))
-                        if transfer.counts.depositChecks > 0 {
-                            Text("· \(transfer.counts.depositChecks) check\(transfer.counts.depositChecks == 1 ? "" : "s")")
-                        }
-                        if let fee = Double(transfer.fee), fee > 0 {
-                            Text("· fee \(AppFormat.money(fee))")
-                        }
-                        if let reference = transfer.reference?.nilIfBlank {
-                            Text("· \(reference)").lineLimit(1)
-                        }
-                        if let note = transfer.note?.nilIfBlank {
-                            Text("· \(note)").lineLimit(1)
-                        }
-                        Spacer()
-                    }
-                    .font(.caption)
-                    .foregroundStyle(Theme.muted)
+                    Text(transferDetails(transfer))
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
                 }
                 .swipeActions {
                     if canReadSales && canManage && transfer.reversedAt == nil {
@@ -2868,29 +2862,20 @@ private struct CashAccountsContentView: View {
                     receiptsExpense = expense
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack {
+                        AdaptiveStack {
                             Text("\(expense.expenseCode) \(expense.expenseName)")
                                 .font(.subheadline)
                                 .fontWeight(.semibold)
                                 .foregroundStyle(Theme.text)
-                                .lineLimit(1)
-                            Spacer()
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             Text(AppFormat.money(expense.amount))
                                 .font(.subheadline)
                                 .fontWeight(.semibold)
                                 .foregroundStyle(Theme.text)
                         }
-                        HStack {
-                            Text(AppFormat.shortDate(expense.date))
-                            if let payee = expense.payee?.nilIfBlank {
-                                Text("· \(payee)").lineLimit(1)
-                            }
-                            Text("· from \(expense.paidFromCode)")
-                            Spacer()
-                            Text(expense.receiptCount > 0 ? "\(expense.receiptCount) receipt\(expense.receiptCount == 1 ? "" : "s")" : "No receipts")
-                        }
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
+                        Text(expenseDetails(expense))
+                            .font(.caption)
+                            .foregroundStyle(Theme.muted)
                     }
                 }
                 .swipeActions {
@@ -2920,7 +2905,7 @@ private struct CashAccountsContentView: View {
                 Text("No payment methods.").foregroundStyle(Theme.muted)
             }
             ForEach(methods) { method in
-                HStack {
+                AdaptiveStack {
                     Button {
                         if canManage {
                             editingMethod = method
@@ -3203,11 +3188,11 @@ private struct AccountHistorySheet: View {
         let moneyIn = debitNormal ? item.debit : item.credit
         let moneyOut = debitNormal ? item.credit : item.debit
         return VStack(alignment: .leading, spacing: 2) {
-            HStack {
+            AdaptiveStack {
                 Text(AppFormat.shortDate(item.date))
                     .font(.caption)
                     .foregroundStyle(Theme.muted)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 if moneyOut > 0 {
                     Text("−\(AppFormat.money(moneyOut))")
                         .font(.subheadline)
@@ -3350,17 +3335,13 @@ struct TransferFundsSheet: View {
             ScrollViewReader { scroll in
                 Form {
                     Section {
-                        Picker(i18n.t("accounting.cash.fromAccount"), selection: $fromCode) {
-                            Text(i18n.t("accounting.cash.selectAccount")).tag("")
-                            ForEach(accounts) { account in
-                                Text("\(account.code) — \(account.name)").tag(account.code)
-                            }
+                        FormOptionPicker(title: i18n.t("accounting.cash.fromAccount"), selection: $fromCode,
+                                         options: accounts, id: \.code, placeholder: i18n.t("accounting.cash.selectAccount")) {
+                            "\($0.code) — \($0.name)"
                         }
-                        Picker(i18n.t("accounting.cash.toAccount"), selection: $toCode) {
-                            Text(i18n.t("accounting.cash.selectAccount")).tag("")
-                            ForEach(accounts) { account in
-                                Text("\(account.code) — \(account.name)").tag(account.code)
-                            }
+                        FormOptionPicker(title: i18n.t("accounting.cash.toAccount"), selection: $toCode,
+                                         options: accounts, id: \.code, placeholder: i18n.t("accounting.cash.selectAccount")) {
+                            "\($0.code) — \($0.name)"
                         }
                     }
 
@@ -3469,9 +3450,9 @@ struct TransferFundsSheet: View {
                     }
                     .accessibilityAddTraits(checkedIds.contains(check.id) ? .isSelected : [])
                 }
-                HStack {
+                AdaptiveStack {
                     Text(i18n.t("accounting.cash.checksSelected", ["n": checkedItems.count]))
-                    Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     Text(AppFormat.money(checkedTotal))
                 }
                 .fontWeight(.semibold)
@@ -3482,7 +3463,7 @@ struct TransferFundsSheet: View {
     }
 
     private func checkRow(_ check: UndepositedCheck) -> some View {
-        HStack(alignment: .top) {
+        AdaptiveStack(alignment: .top) {
             Image(systemName: checkedIds.contains(check.id) ? "checkmark.circle.fill" : "circle")
                 .foregroundStyle(checkedIds.contains(check.id) ? Theme.primary : Theme.muted)
                 .padding(.top, 2)
@@ -3508,7 +3489,7 @@ struct TransferFundsSheet: View {
                 }
                 .font(.caption)
             }
-            Spacer(minLength: 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
             Text(AppFormat.money(check.amount))
                 .font(.subheadline)
                 .foregroundStyle(Theme.text)
@@ -3665,30 +3646,20 @@ private struct RecordExpenseSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    Picker("Category", selection: $expenseCode) {
-                        Text("Select...").tag("")
-                        ForEach(expenseAccounts) { a in
-                            Text("\(a.code) — \(a.name)").tag(a.code)
-                        }
+                    FormOptionPicker(title: "Category", selection: $expenseCode, options: expenseAccounts, id: \.code, placeholder: "Select...") {
+                        "\($0.code) — \($0.name)"
                     }
-                    Picker("Paid from", selection: $paidFromCode) {
-                        ForEach(accounts) { a in
-                            Text("\(a.code) — \(a.name)").tag(a.code)
-                        }
+                    FormOptionPicker(title: "Paid from", selection: $paidFromCode, options: accounts, id: \.code) {
+                        "\($0.code) — \($0.name)"
                     }
                     TextField("Amount $", text: $amount)
                         .keyboardType(.decimalPad)
-                    DatePicker("Date", selection: $date, displayedComponents: .date)
+                    AdaptiveDatePicker("Date", selection: $date, displayedComponents: .date)
                 }
                 .disabled(receiptSubmission.createdExpenseId != nil)
 
                 Section("Payee (optional)") {
-                    Picker("Vendor", selection: $vendorId) {
-                        Text("None").tag("")
-                        ForEach(vendors) { v in
-                            Text(v.name).tag(v.id)
-                        }
-                    }
+                    FormOptionPicker(title: "Vendor", selection: $vendorId, options: vendors, id: \.id, placeholder: "None") { $0.name }
                     TextField("Payee name", text: $payee)
                 }
                 .disabled(receiptSubmission.createdExpenseId != nil)
@@ -3704,7 +3675,6 @@ private struct RecordExpenseSheet: View {
                         HStack {
                             Label(receipt.filename, systemImage: "doc")
                                 .font(.subheadline)
-                                .lineLimit(2)
                             Spacer()
                             Button(role: .destructive) {
                                 receiptSubmission.pendingReceipts.removeAll { $0.id == receipt.id }
@@ -3904,17 +3874,11 @@ private struct AddPaymentMethodSheet: View {
             Form {
                 Section {
                     TextField("Name (e.g. Venmo)", text: $name)
-                    Picker("Linked account", selection: $accountCode) {
-                        Text("Select...").tag("")
-                        ForEach(accounts) { a in
-                            Text("\(a.code) — \(a.name)").tag(a.code)
-                        }
+                    FormOptionPicker(title: "Linked account", selection: $accountCode, options: accounts, id: \.code, placeholder: "Select...") {
+                        "\($0.code) — \($0.name)"
                     }
-                    Picker("Pays out to", selection: $payoutAccountCode) {
-                        Text("Select...").tag("")
-                        ForEach(accounts) { a in
-                            Text("\(a.code) — \(a.name)").tag(a.code)
-                        }
+                    FormOptionPicker(title: "Pays out to", selection: $payoutAccountCode, options: accounts, id: \.code, placeholder: "Select...") {
+                        "\($0.code) — \($0.name)"
                     }
                     TextField("Fee rate % (optional)", text: $feeRatePercent)
                         .keyboardType(.decimalPad)
@@ -4247,11 +4211,11 @@ struct FetNativeView: View {
                 }
                 ForEach(status.payments) { payment in
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack {
+                        AdaptiveStack {
                             Text(AppFormat.shortDate(payment.date))
                                 .font(.caption)
                                 .foregroundStyle(Theme.muted)
-                            Spacer()
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             Text(AppFormat.money(payment.amount))
                                 .font(.subheadline)
                                 .fontWeight(.semibold)
@@ -4276,11 +4240,11 @@ struct FetNativeView: View {
         let overdue = quarter.fetDue > 0.005 && quarter.formDueDate < FinanceDay.todayString
         let paid = (status.paidPerQuarter[quarter.key] ?? 0) >= quarter.fetDue - 0.005
         return VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            HStack {
+            AdaptiveStack {
                 Text(quarter.label)
                     .font(.subheadline)
                     .fontWeight(.semibold)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(AppFormat.money(quarter.fetDue))
                     .font(.subheadline)
                     .fontWeight(.semibold)
@@ -4288,11 +4252,11 @@ struct FetNativeView: View {
             Text("\(FinanceDay.calendar(quarter.periodStart)) – \(FinanceDay.calendar(quarter.periodEnd))")
                 .font(.caption)
                 .foregroundStyle(Theme.muted)
-            HStack {
+            AdaptiveStack {
                 Text("Form 720 due \(FinanceDay.calendar(quarter.formDueDate))\(overdue ? " — OVERDUE" : "")")
                     .font(.caption)
                     .foregroundStyle(overdue ? .red : Theme.muted)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(quarter.depositRequired ? "Semimonthly EFTPS deposits" : "Pay with return")
                     .font(.caption)
                     .foregroundStyle(quarter.depositRequired ? .orange : Theme.muted)
@@ -4365,7 +4329,7 @@ private struct PayFetSheet: View {
                 Section {
                     TextField("Amount $", text: $amount)
                         .keyboardType(.decimalPad)
-                    DatePicker("Payment date", selection: $date, displayedComponents: .date)
+                    AdaptiveDatePicker("Payment date", selection: $date, displayedComponents: .date)
                     if payable > 0.005 {
                         Button("Pay full balance (\(AppFormat.money(payable)))") {
                             amount = String(format: "%.2f", payable)
@@ -4475,7 +4439,7 @@ struct EodNativeView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
-                DatePicker("Report date", selection: $date, in: ...Date(), displayedComponents: .date)
+                AdaptiveDatePicker("Report date", selection: $date, in: ...Date(), displayedComponents: .date)
 
                 if loading {
                     HStack {
@@ -4544,19 +4508,18 @@ struct EodNativeView: View {
                 VStack(spacing: 0) {
                     ForEach(Array(report.sales.items.enumerated()), id: \.offset) { _, sale in
                         VStack(alignment: .leading, spacing: 2) {
-                            HStack {
+                            AdaptiveStack {
                                 Text(sale.saleRef ?? "—")
                                     .font(.subheadline)
                                     .fontWeight(.semibold)
-                                Spacer()
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                 Text(AppFormat.money(sale.total))
                                     .font(.subheadline)
                                     .fontWeight(.semibold)
                             }
-                            HStack {
+                            AdaptiveStack {
                                 Text("\(AppFormat.dateTime(sale.at)) · \(sale.customer) · \(sale.soldBy)")
-                                    .lineLimit(1)
-                                Spacer()
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                 Text(sale.status)
                             }
                             .font(.caption)
@@ -4566,9 +4529,9 @@ struct EodNativeView: View {
                         .padding(.vertical, Theme.Space.xs)
                         Divider()
                     }
-                    HStack {
+                    AdaptiveStack {
                         Text("Total").fontWeight(.semibold)
-                        Spacer()
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         Text(AppFormat.money(report.sales.summary.total)).fontWeight(.semibold)
                     }
                     .font(.subheadline)
@@ -4600,7 +4563,7 @@ struct EodNativeView: View {
                 }
                 VStack(spacing: 0) {
                     ForEach(Array(report.payments.items.enumerated()), id: \.offset) { _, payment in
-                        HStack {
+                        AdaptiveStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(payment.method)
                                     .font(.subheadline)
@@ -4609,7 +4572,7 @@ struct EodNativeView: View {
                                     .font(.caption)
                                     .foregroundStyle(Theme.muted)
                             }
-                            Spacer()
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             VStack(alignment: .trailing, spacing: 2) {
                                 Text(AppFormat.money(payment.amount))
                                     .font(.subheadline)
@@ -4639,16 +4602,15 @@ struct EodNativeView: View {
             } else {
                 VStack(spacing: 0) {
                     ForEach(Array(report.expenses.items.enumerated()), id: \.offset) { _, expense in
-                        HStack {
+                        AdaptiveStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(expense.memo ?? "—")
                                     .font(.subheadline)
-                                    .lineLimit(2)
                                 Text(AppFormat.dateTime(expense.at))
                                     .font(.caption)
                                     .foregroundStyle(Theme.muted)
                             }
-                            Spacer()
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             Text(AppFormat.money(expense.amount))
                                 .font(.subheadline)
                                 .fontWeight(.semibold)
@@ -4666,9 +4628,9 @@ struct EodNativeView: View {
             pnlList("Revenue", rows: report.pnl.revenue, total: report.pnl.revenueTotal)
             pnlList("Expenses (incl. COGS)", rows: report.pnl.expenses, total: report.pnl.expensesTotal)
             Divider()
-            HStack {
+            AdaptiveStack {
                 Text("Net income").fontWeight(.bold)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(AppFormat.money(report.pnl.netIncome))
                     .fontWeight(.bold)
                     .foregroundStyle(report.pnl.netIncome >= 0 ? Color.green : Color.red)
@@ -4685,20 +4647,20 @@ struct EodNativeView: View {
                 Text("No activity.").font(.caption).foregroundStyle(Theme.muted)
             }
             ForEach(rows, id: \.code) { row in
-                HStack {
+                AdaptiveStack {
                     Text("\(row.code) \(row.name)")
                         .font(.caption)
                         .foregroundStyle(Theme.muted)
-                    Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     Text(AppFormat.money(row.total))
                         .font(.caption)
                 }
             }
-            HStack {
+            AdaptiveStack {
                 Text("Total \(title.lowercased())")
                     .font(.caption)
                     .fontWeight(.semibold)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(AppFormat.money(total))
                     .font(.caption)
                     .fontWeight(.semibold)
@@ -4710,7 +4672,7 @@ struct EodNativeView: View {
         panel("Cash movement") {
             VStack(spacing: 0) {
                 ForEach(report.cashMovement, id: \.code) { row in
-                    HStack {
+                    AdaptiveStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(row.name)
                                 .font(.subheadline)
@@ -4719,7 +4681,7 @@ struct EodNativeView: View {
                                 .font(.caption)
                                 .foregroundStyle(Theme.muted)
                         }
-                        Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         Text(AppFormat.money(row.net))
                             .font(.subheadline)
                             .fontWeight(.semibold)

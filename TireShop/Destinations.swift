@@ -129,6 +129,22 @@ enum DestinationRegistry {
     }
 
     @MainActor
+    static func groups(auth: AuthStore, search: String, using i18n: I18nStore) -> [(DestinationGroup, [Destination])] {
+        let query = search.nilIfBlank
+        let matches = visibleDestinations(auth: auth).filter { destination in
+            guard let query else { return true }
+            return destination.localizedTitle(using: i18n).localizedStandardContains(query)
+                || destination.title.localizedStandardContains(query)
+                || destination.group.title.localizedStandardContains(query)
+                || destination.group.localizedTitle(using: i18n).localizedStandardContains(query)
+        }
+        let grouped = Dictionary(grouping: matches, by: \.group)
+        return DestinationGroup.allCases.compactMap { group in
+            grouped[group].map { (group, $0) }
+        }
+    }
+
+    @MainActor
     static func isVisible(_ destination: Destination, auth: AuthStore) -> Bool {
         guard destination.requiredPermissions.allSatisfy(auth.has) else { return false }
         guard let permission = destination.permission else { return true }
@@ -146,27 +162,42 @@ enum DestinationRegistry {
 @MainActor
 final class TabsStore: ObservableObject {
     private let storageKey = "ts_tabs"
+    private let defaults: UserDefaults
 
-    @Published var ready = false
-    @Published var pinned = DestinationRegistry.defaultPinned
+    @Published private(set) var pinned = DestinationRegistry.defaultPinned
 
-    init() {
-        restore()
-    }
-
-    func restore() {
-        defer { ready = true }
-
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         guard
-            let data = UserDefaults.standard.data(forKey: storageKey),
+            let data = defaults.data(forKey: storageKey),
             let decoded = try? JSONDecoder().decode([String].self, from: data)
         else {
             return
         }
 
         let sanitized = sanitize(decoded)
-        if !sanitized.isEmpty {
+        if decoded.isEmpty || !sanitized.isEmpty {
             pinned = sanitized
+        }
+    }
+
+    func visiblePinned(auth: AuthStore) -> [Destination] {
+        pinned.compactMap(DestinationRegistry.destination(for:))
+            .filter { DestinationRegistry.isVisible($0, auth: auth) }
+    }
+
+    func toggle(_ destination: Destination, auth: AuthStore) {
+        guard DestinationRegistry.isVisible(destination, auth: auth) else { return }
+        if pinned.contains(destination.key) {
+            setPinned(pinned.filter { $0 != destination.key })
+        } else {
+            var next = pinned
+            if next.count == DestinationRegistry.maxPinned {
+                // A previous user's hidden tab must not block the last visible slot.
+                guard let hidden = next.lastIndex(where: { !DestinationRegistry.isVisible($0, auth: auth) }) else { return }
+                next.remove(at: hidden)
+            }
+            setPinned(next + [destination.key])
         }
     }
 
@@ -175,7 +206,7 @@ final class TabsStore: ObservableObject {
         pinned = next
 
         if let data = try? JSONEncoder().encode(next) {
-            UserDefaults.standard.set(data, forKey: storageKey)
+            defaults.set(data, forKey: storageKey)
         }
     }
 

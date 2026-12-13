@@ -23,7 +23,7 @@ struct CollectionAdjustmentEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            HStack(alignment: .firstTextBaseline, spacing: Theme.Space.sm) {
+            AdaptiveStack(alignment: .firstTextBaseline, spacing: Theme.Space.sm) {
                 Button {
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) { expanded.toggle() }
                     amountFocused = expanded
@@ -43,8 +43,8 @@ struct CollectionAdjustmentEditor: View {
                 .accessibilityLabel(invoiceRef.map { i18n.t("payment.adjustInvoiceTotalFor", ["ref": $0]) }
                     ?? i18n.t("payment.adjustInvoiceTotal"))
                 .accessibilityValue(i18n.t(expanded ? "payment.adjustmentExpanded" : "payment.adjustmentCollapsed"))
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-                Spacer(minLength: 0)
                 if let adjustment {
                     Text(signedAmount(adjustment.amount))
                         .font(.subheadline.weight(.medium)).monospacedDigit()
@@ -62,22 +62,25 @@ struct CollectionAdjustmentEditor: View {
                             Text(i18n.t(direction.localizationKey)).tag(direction)
                         }
                     }
-                    .pickerStyle(.segmented)
+                    .adaptivePickerStyle()
                     .disabled(!isEnabled)
 
                     VStack(alignment: .leading, spacing: Theme.Space.xs) {
                         Text(i18n.t("payment.adjustmentAmount"))
                             .font(.caption).foregroundStyle(Theme.muted)
-                        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.sm) {
-                            Text("$").foregroundStyle(Theme.muted)
-                            TextField("0.00", text: $draft.amountText)
-                                .font(.body).monospacedDigit()
-                                .keyboardType(.decimalPad)
-                                .focused($amountFocused)
-                                .accessibilityLabel(i18n.t("payment.adjustmentAmount"))
-                                .disabled(!isEnabled)
+                        AdaptiveStack(alignment: .firstTextBaseline, spacing: Theme.Space.sm) {
+                            HStack(alignment: .firstTextBaseline, spacing: Theme.Space.sm) {
+                                Text("$").foregroundStyle(Theme.muted)
+                                TextField("0.00", text: $draft.amountText)
+                                    .font(.body).monospacedDigit()
+                                    .keyboardType(.decimalPad)
+                                    .focused($amountFocused)
+                                    .accessibilityLabel(i18n.t("payment.adjustmentAmount"))
+                                    .disabled(!isEnabled)
+                            }
                             Button(i18n.t("payment.removeAdjustment")) { remove() }
                                 .font(.subheadline)
+                                .buttonStyle(.borderless)
                                 .disabled(!isEnabled)
                         }
                     }

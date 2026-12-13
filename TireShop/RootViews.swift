@@ -41,29 +41,35 @@ struct RootGateView: View {
     @EnvironmentObject private var i18n: I18nStore
     @EnvironmentObject private var quote: QuoteStore
     @EnvironmentObject private var shopClock: ShopClockStore
+    @State private var backupCodesRemaining: Int?
 
     var body: some View {
         Group {
             if !auth.ready {
                 if let error = auth.restoreError {
-                    VStack(spacing: Theme.Space.md) {
-                        Text(i18n.t("login.restoreTitle"))
-                            .font(.headline)
-                        Text(i18n.t(error))
-                            .foregroundStyle(Theme.muted)
-                            .multilineTextAlignment(.center)
-                        PrimaryButton(title: i18n.t("common.retry")) {
-                            if error == "login.sessionRemovalFailed" {
+                    CenteredScrollContent {
+                        VStack(spacing: Theme.Space.md) {
+                            Text(i18n.t("login.restoreTitle"))
+                                .font(.headline)
+                            Text(i18n.t(error))
+                                .foregroundStyle(Theme.muted)
+                                .multilineTextAlignment(.center)
+                            PrimaryButton(title: i18n.t("common.retry")) {
+                                if error == "login.sessionRemovalFailed" {
+                                    auth.signOut()
+                                } else {
+                                    Task { await auth.restore() }
+                                }
+                            }
+                            SecondaryButton(title: i18n.t("login.signIn")) {
                                 auth.signOut()
-                            } else {
-                                Task { await auth.restore() }
                             }
                         }
-                        SecondaryButton(title: i18n.t("login.signIn")) {
-                            auth.signOut()
-                        }
+                        .padding(Theme.Space.lg)
+                        .frame(maxWidth: 480)
+                        .multilineTextAlignment(.center)
                     }
-                    .padding(Theme.Space.lg)
+                    .background(Theme.background)
                 } else {
                     LoadingView(label: i18n.t("common.loading"))
                 }
@@ -74,8 +80,17 @@ struct RootGateView: View {
                     LoadingView(label: i18n.t("common.loading"))
                 }
             } else {
-                LoginView()
+                LoginView { backupCodesRemaining = $0 }
             }
+        }
+        // LoginView is removed as soon as MFA installs the session.
+        .alert(i18n.t("login.backupUsedTitle"), isPresented: Binding(
+            get: { backupCodesRemaining != nil },
+            set: { if !$0 { backupCodesRemaining = nil } }
+        ), presenting: backupCodesRemaining) { _ in
+            Button(i18n.t("common.ok")) { backupCodesRemaining = nil }
+        } message: { remaining in
+            Text(i18n.t("login.backupUsedBody", ["count": remaining]))
         }
         .task {
             if !auth.ready {
@@ -199,21 +214,11 @@ struct RootNavigatorView: View {
     @StateObject private var checkReminders = CheckReminderStore()
 
     private var visiblePinned: [Destination] {
-        tabs.pinned
-            .compactMap(DestinationRegistry.destination(for:))
-            .filter { DestinationRegistry.isVisible($0, auth: auth) }
+        tabs.visiblePinned(auth: auth)
     }
 
-    private var visibleDestinations: [Destination] {
-        DestinationRegistry.visibleDestinations(auth: auth)
-    }
-
-    private var groupedDestinations: [(DestinationGroup, [Destination])] {
-        let byGroup = Dictionary(grouping: visibleDestinations, by: \.group)
-        return DestinationGroup.allCases.compactMap { group in
-            guard let items = byGroup[group], !items.isEmpty else { return nil }
-            return (group, items)
-        }
+    private var visibleKeys: [String] {
+        DestinationRegistry.visibleDestinations(auth: auth).map(\.key)
     }
 
     private var canAccessChecks: Bool {
@@ -241,64 +246,60 @@ struct RootNavigatorView: View {
     }
 
     var body: some View {
-        if !tabs.ready {
-            LoadingView(label: i18n.t("common.loading"))
-        } else {
-            GeometryReader { proxy in
-                Group {
-                    if usesSidebar(availableWidth: proxy.size.width) {
-                        regularNavigation
-                    } else {
-                        compactNavigation
-                    }
-                }
-                .frame(width: proxy.size.width, height: proxy.size.height)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
-                handleKeyboardGeometry(note)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
-                handleKeyboardGeometry(note)
-            }
-            .tint(Theme.primary)
-            .environmentObject(checkReminders)
-            .task(id: auth.user?.id) {
-                checkReminders.reset(for: auth.user?.id)
-                if canAccessChecks {
-                    await checkReminders.refresh()
+        GeometryReader { proxy in
+            Group {
+                if usesSidebar(availableWidth: proxy.size.width) {
+                    regularNavigation
+                } else {
+                    compactNavigation
                 }
             }
-            .onChange(of: canAccessChecks) { _, _ in
-                checkReminders.reset(for: auth.user?.id)
-                refreshCheckReminders()
-            }
-            .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { _ in
-                refreshCheckReminders()
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .checkRegisterDidChange)) { _ in
-                refreshCheckReminders()
-            }
-            .onChange(of: scenePhase) { _, phase in
-                if phase == .active { refreshCheckReminders() }
-            }
-            .fullScreenCover(isPresented: $showTapToPayAnnouncement) {
-                TapToPayLaunchAnnouncementView(
-                    canManageSettings: auth.has("settings.manage"),
-                    onDone: markTapToPayAnnouncementSeen
-                )
-            }
-            .onAppear {
-                navigation.sanitize(visibleDestinationKeys: Set(visibleDestinations.map(\.key)))
-                maybeShowTapToPayAnnouncement()
-            }
-            .onChange(of: auth.user?.id) { _, _ in
-                maybeShowTapToPayAnnouncement()
-            }
-            .onChange(of: visibleDestinations.map(\.key)) { _, keys in
-                navigation.sanitize(visibleDestinationKeys: Set(keys))
-            }
-            .debugLayoutProbe("RootNavigator")
+            .frame(width: proxy.size.width, height: proxy.size.height)
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { note in
+            handleKeyboardGeometry(note)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+            handleKeyboardGeometry(note)
+        }
+        .tint(Theme.primary)
+        .environmentObject(checkReminders)
+        .task(id: auth.user?.id) {
+            checkReminders.reset(for: auth.user?.id)
+            if canAccessChecks {
+                await checkReminders.refresh()
+            }
+        }
+        .onChange(of: canAccessChecks) { _, _ in
+            checkReminders.reset(for: auth.user?.id)
+            refreshCheckReminders()
+        }
+        .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { _ in
+            refreshCheckReminders()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .checkRegisterDidChange)) { _ in
+            refreshCheckReminders()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { refreshCheckReminders() }
+        }
+        .fullScreenCover(isPresented: $showTapToPayAnnouncement) {
+            TapToPayLaunchAnnouncementView(
+                canManageSettings: auth.has("settings.manage"),
+                onDone: markTapToPayAnnouncementSeen
+            )
+        }
+        .onAppear(perform: maybeShowTapToPayAnnouncement)
+        .onChange(of: auth.user?.id) { _, _ in
+            maybeShowTapToPayAnnouncement()
+        }
+        .onChange(of: visibleKeys, initial: true) { _, keys in
+            navigation.sanitize(visibleDestinationKeys: Set(keys), pinnedKeys: tabs.pinned)
+        }
+        .onChange(of: tabs.pinned) { _, keys in
+            navigation.sanitize(visibleDestinationKeys: Set(visibleKeys), pinnedKeys: keys)
+        }
+        .debugLayoutProbe("RootNavigator")
     }
 
     private var compactNavigation: some View {
@@ -317,7 +318,7 @@ struct RootNavigatorView: View {
             }
 
             NavigationShell(title: i18n.t("nav.more"), pathOwner: AppNavigationModel.moreKey) {
-                MoreMenuView()
+                DestinationDirectory()
             }
             .tabItem {
                 Label(i18n.t("nav.more"), systemImage: "line.3.horizontal")
@@ -328,33 +329,21 @@ struct RootNavigatorView: View {
 
     private var regularNavigation: some View {
         NavigationSplitView(columnVisibility: $navigation.sidebarVisibility) {
-            List(selection: sidebarSelection) {
-                ForEach(groupedDestinations, id: \.0) { group, destinations in
-                    Section(group.localizedTitle(using: i18n)) {
-                        ForEach(destinations) { destination in
-                            Label(
-                                destination.localizedTitle(using: i18n),
-                                systemImage: destination.systemImage
-                            )
-                            .tag(destination.key)
-                        }
+            DestinationDirectory(selection: sidebarSelection)
+                .navigationTitle("TireShop")
+                .listStyle(.sidebar)
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    Button {
+                        navigation.append(.customizeTabs, to: navigation.selectedDestinationKey)
+                    } label: {
+                        Label(i18n.t("more.customizeTabs"), systemImage: "slider.horizontal.3")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, Theme.Space.lg)
+                            .padding(.vertical, Theme.Space.md)
                     }
+                    .buttonStyle(.plain)
+                    .background(.bar)
                 }
-            }
-            .navigationTitle("TireShop")
-            .listStyle(.sidebar)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                Button {
-                    navigation.append(.customizeTabs, to: navigation.selectedDestinationKey)
-                } label: {
-                    Label(i18n.t("more.customizeTabs"), systemImage: "slider.horizontal.3")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, Theme.Space.lg)
-                        .padding(.vertical, Theme.Space.md)
-                }
-                .buttonStyle(.plain)
-                .background(.bar)
-            }
         } detail: {
             if let destination = selectedDestination {
                 NavigationShell(
@@ -364,10 +353,9 @@ struct RootNavigatorView: View {
                     DestinationView(destination: destination)
                 }
             } else {
-                ContentUnavailableView(
-                    i18n.t("screen.fallbackTitle"),
-                    systemImage: "sidebar.left"
-                )
+                NavigationShell(title: i18n.t("nav.more"), pathOwner: AppNavigationModel.moreKey) {
+                    DestinationDirectory()
+                }
             }
         }
         .navigationSplitViewStyle(.balanced)
@@ -549,44 +537,92 @@ struct DestinationView: View {
     }
 }
 
-struct MoreMenuView: View {
+private struct DestinationLabelStyle: LabelStyle {
+    @Environment(\.dynamicTypeSize) private var textSize
+
+    func makeBody(configuration: Configuration) -> some View {
+        if textSize.isAccessibilitySize {
+            configuration.title
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            Label(configuration).labelStyle(.titleAndIcon)
+        }
+    }
+}
+
+struct DestinationDirectory: View {
+    @Environment(\.dynamicTypeSize) private var textSize
     @EnvironmentObject private var auth: AuthStore
     @EnvironmentObject private var i18n: I18nStore
     @EnvironmentObject private var navigation: AppNavigationModel
+    @EnvironmentObject private var tabs: TabsStore
+    @State private var search = ""
 
-    private var groupedDestinations: [(DestinationGroup, [Destination])] {
-        let byGroup = Dictionary(grouping: DestinationRegistry.visibleDestinations(auth: auth), by: \.group)
-        return DestinationGroup.allCases.compactMap { group in
-            guard let items = byGroup[group], !items.isEmpty else { return nil }
-            return (group, items)
-        }
-    }
+    var selection: Binding<String?>?
 
     var body: some View {
-        List {
-            Section {
-                Button {
-                    navigation.append(.customizeTabs, to: AppNavigationModel.moreKey)
-                } label: {
-                    Label(i18n.t("more.customizeTabs"), systemImage: "slider.horizontal.3")
+        let groups = DestinationRegistry.groups(auth: auth, search: search, using: i18n)
+        List(selection: selection) {
+            if selection == nil && search.nilIfBlank == nil {
+                Section {
+                    NavigationLink(value: AppRoute.customizeTabs) {
+                        Label(i18n.t("more.customizeTabs"), systemImage: "slider.horizontal.3")
+                            .labelStyle(DestinationLabelStyle())
+                    }
                 }
-                .foregroundStyle(Theme.text)
             }
-
-            ForEach(groupedDestinations, id: \.0) { group, destinations in
+            ForEach(groups, id: \.0) { group, destinations in
                 Section(group.localizedTitle(using: i18n)) {
                     ForEach(destinations) { destination in
-                        Button {
-                            navigation.selectDestination(destination.key)
-                        } label: {
-                            Label(destination.localizedTitle(using: i18n), systemImage: destination.systemImage)
+                        if selection != nil {
+                            label(destination).tag(destination.key)
+                        } else {
+                            Button {
+                                search = ""
+                                navigation.selectDestination(destination.key)
+                            } label: {
+                                AdaptiveStack {
+                                    label(destination)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    if textSize.isAccessibilitySize && tabs.pinned.contains(destination.key) {
+                                        Text(i18n.t("more.onTabBar")).font(.caption)
+                                    } else if tabs.pinned.contains(destination.key) {
+                                        Image(systemName: "pin.fill")
+                                            .accessibilityLabel(i18n.t("more.onTabBar"))
+                                    }
+                                    if !textSize.isAccessibilitySize {
+                                        Image(systemName: "chevron.forward").accessibilityHidden(true)
+                                    }
+                                }
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(minHeight: 32)
+                                .contentShape(Rectangle())
+                            }
                         }
-                        .foregroundStyle(Theme.text)
                     }
                 }
             }
         }
-        .listStyle(.insetGrouped)
+        .overlay {
+            if groups.isEmpty { ContentUnavailableView.search(text: search) }
+        }
+        .searchable(text: $search, prompt: Text(i18n.t("common.search")))
+    }
+
+    private func label(_ destination: Destination) -> some View {
+        Label {
+            Text(destination.localizedTitle(using: i18n))
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.leading)
+                .foregroundStyle(.primary)
+        } icon: {
+            Image(systemName: destination.systemImage)
+                .foregroundStyle(Theme.primary)
+        }
+        .labelStyle(DestinationLabelStyle())
+        .font(.body)
     }
 }
 
@@ -595,34 +631,32 @@ struct CustomizeTabsView: View {
     @EnvironmentObject private var tabs: TabsStore
     @EnvironmentObject private var i18n: I18nStore
 
-    private var destinations: [Destination] {
-        DestinationRegistry.visibleDestinations(auth: auth)
-    }
-
     var body: some View {
+        let pinned = tabs.visiblePinned(auth: auth)
+        let full = pinned.count >= DestinationRegistry.maxPinned
         List {
             Section {
                 Text(i18n.t("customize.intro", [
                     "max": DestinationRegistry.maxPinned,
-                    "count": tabs.pinned.count
+                    "count": pinned.count
                 ]))
-                    .font(.subheadline)
-                    .foregroundStyle(Theme.muted)
+                .font(.subheadline)
+                .foregroundStyle(Theme.muted)
+
+                ForEach(pinned) { destination in
+                    pinButton(destination, pinned: true)
+                }
+            } footer: {
+                if full {
+                    Text(i18n.t("customize.fullBody", ["max": DestinationRegistry.maxPinned]))
+                }
             }
-
-            ForEach(destinations) { destination in
-                Button {
-                    toggle(destination)
-                } label: {
-                    HStack {
-                        Label(destination.localizedTitle(using: i18n), systemImage: destination.systemImage)
-                            .foregroundStyle(Theme.text)
-
-                        Spacer()
-
-                        if tabs.pinned.contains(destination.key) {
-                            Image(systemName: "checkmark")
-                                .foregroundStyle(Theme.primary)
+            ForEach(DestinationRegistry.groups(auth: auth, search: "", using: i18n), id: \.0) { group, destinations in
+                let available = destinations.filter { !tabs.pinned.contains($0.key) }
+                if !available.isEmpty {
+                    Section(group.localizedTitle(using: i18n)) {
+                        ForEach(available) { destination in
+                            pinButton(destination, pinned: false).disabled(full)
                         }
                     }
                 }
@@ -631,14 +665,24 @@ struct CustomizeTabsView: View {
         .navigationTitle(i18n.t("screen.customizeTabs"))
     }
 
-    private func toggle(_ destination: Destination) {
-        if tabs.pinned.contains(destination.key) {
-            tabs.setPinned(tabs.pinned.filter { $0 != destination.key })
-            return
+    private func pinButton(_ destination: Destination, pinned: Bool) -> some View {
+        Button {
+            tabs.toggle(destination, auth: auth)
+        } label: {
+            HStack {
+                Label(destination.localizedTitle(using: i18n), systemImage: destination.systemImage)
+                    .labelStyle(DestinationLabelStyle())
+                    .fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.leading)
+                    .foregroundStyle(.primary)
+                Spacer()
+                Image(systemName: pinned ? "minus.circle.fill" : "plus.circle")
+                    .accessibilityHidden(true)
+            }
+            .frame(minHeight: 32)
+            .contentShape(Rectangle())
         }
-
-        guard tabs.pinned.count < DestinationRegistry.maxPinned else { return }
-        tabs.setPinned(tabs.pinned + [destination.key])
+        .accessibilityAddTraits(pinned ? .isSelected : [])
     }
 }
 
@@ -679,6 +723,7 @@ struct ProfileView: View {
                         Text(language.label).tag(language)
                     }
                 }
+                .wrappingPickerLabel(i18n.t("profile.language"), value: i18n.language.label)
             } header: {
                 Text(i18n.t("profile.language"))
             } footer: {

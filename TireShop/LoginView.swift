@@ -5,6 +5,9 @@ struct LoginView: View {
     @EnvironmentObject private var i18n: I18nStore
     @EnvironmentObject private var presentationContext: ScenePresentationContext
 
+    var onBackupCodeUsed: (Int) -> Void = { _ in }
+
+    @State private var showServer = false
     @State private var email = ""
     @State private var password = ""
     @State private var code = ""
@@ -17,59 +20,60 @@ struct LoginView: View {
     private static let serverFieldID = "serverConfig"
 
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                VStack(spacing: Theme.Space.lg) {
-                    HStack {
-                        Spacer()
-                        LanguageMenuButton()
-                    }
+        GeometryReader { bounds in
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: Theme.Space.xl) {
+                        Spacer(minLength: 0)
+                        HStack {
+                            Image("ShopMark")
+                                .resizable()
+                                .frame(width: 62, height: 62)
+                                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.lg, style: .continuous))
+                                .accessibilityHidden(true)
+                            Spacer()
+                            LanguageMenuButton()
+                        }
 
-                    VStack(spacing: Theme.Space.xs) {
-                        Text(i18n.t("app.name"))
-                            .font(.system(size: 32, weight: .heavy))
-                            .foregroundStyle(Theme.text)
+                        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                            Text(i18n.t("app.name"))
+                                .font(.largeTitle.bold())
+                                .foregroundStyle(Theme.text)
+                                .accessibilityAddTraits(.isHeader)
+                            Text(i18n.t("login.subtitle"))
+                                .foregroundStyle(Theme.muted)
+                        }
 
-                        Text(i18n.t("login.subtitle"))
-                            .font(.subheadline)
+                        if let challenge {
+                            mfaForm(challenge)
+                        } else {
+                            credentialsForm
+                            serverConfigSection
+                        }
+
+                        Spacer(minLength: 0)
+                        Text(AppVersion.compactDisplayValue)
+                            .font(.caption.monospacedDigit())
                             .foregroundStyle(Theme.muted)
+                            .frame(maxWidth: .infinity)
+                            .accessibilityLabel(i18n.t("profile.version") + " " + AppVersion.displayValue)
                     }
-                    .padding(.bottom, Theme.Space.md)
-
-                    if let challenge {
-                        mfaForm(challenge)
-                    } else {
-                        credentialsForm
-                        serverConfigSection
-                    }
+                    .padding(.horizontal, Theme.Space.xl)
+                    .padding(.vertical, Theme.Space.lg)
+                    .frame(maxWidth: 480, minHeight: bounds.size.height)
+                    .frame(maxWidth: .infinity)
                 }
-                .padding(Theme.Space.xl)
-                .frame(maxWidth: .infinity)
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .onChange(of: focusedField) { _, field in
-                guard field == .server else { return }
-                // The ScrollView's automatic keyboard avoidance handles most
-                // cases; this makes sure the bottom-most field is fully
-                // visible once the keyboard has animated in.
-                Task {
-                    try? await Task.sleep(nanoseconds: 350_000_000)
-                    withAnimation {
-                        proxy.scrollTo(Self.serverFieldID, anchor: .bottom)
-                    }
+                .scrollDismissesKeyboard(.interactively)
+                .task(id: focusedField) {
+                    guard focusedField == .server else { return }
+                    // Wait for the keyboard to settle. Moving focus cancels the scroll.
+                    try? await Task.sleep(for: .milliseconds(350))
+                    guard !Task.isCancelled else { return }
+                    withAnimation { proxy.scrollTo(Self.serverFieldID, anchor: .bottom) }
                 }
             }
         }
         .background(Theme.background)
-        .overlay(alignment: .bottomTrailing) {
-            Text(AppVersion.compactDisplayValue)
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(Theme.muted.opacity(0.72))
-                .padding(.trailing, Theme.Space.md)
-                .padding(.bottom, Theme.Space.sm)
-                .allowsHitTesting(false)
-                .accessibilityLabel("App version \(AppVersion.displayValue)")
-        }
         .alert(item: $alert) { state in
             Alert(
                 title: Text(state.title),
@@ -80,21 +84,39 @@ struct LoginView: View {
     }
 
     private var serverConfigSection: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            AppTextField(
-                label: i18n.t("login.serverField"),
-                text: $serverURL,
-                placeholder: Server.defaultBaseURLString,
-                keyboardType: .URL,
-                disabled: busy
-            )
-            .focused($focusedField, equals: .server)
+        DisclosureGroup(isExpanded: $showServer) {
+            VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                AppTextField(
+                    label: i18n.t("login.serverField"),
+                    text: $serverURL,
+                    placeholder: Server.defaultBaseURLString,
+                    keyboardType: .URL,
+                    disabled: busy,
+                    highlighted: focusedField == .server
+                )
+                .focused($focusedField, equals: .server)
+                .submitLabel(.done)
+                .onSubmit { focusedField = nil }
 
-            Text(i18n.t("login.serverNote", ["url": Server.defaultBaseURLString]))
-                .font(.caption)
-                .foregroundStyle(Theme.muted)
+                Text(i18n.t("login.serverNote", ["url": Server.defaultBaseURLString]))
+                    .font(.caption)
+                    .foregroundStyle(Theme.muted)
+            }
+            .padding(.top, Theme.Space.sm)
+        } label: {
+            Label {
+                Text(showServer ? i18n.t("login.changeServer") :
+                        i18n.t("login.server", ["url": serverURL.nilIfBlank ?? Server.defaultBaseURLString]))
+                    .fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: "server.rack")
+            }
+            .font(.footnote)
+            .foregroundStyle(Theme.muted)
+            .frame(minHeight: 44)
         }
-        .padding(.top, Theme.Space.lg)
+        .tint(Theme.muted)
+        .disabled(busy)
         .id(Self.serverFieldID)
     }
 
@@ -106,7 +128,8 @@ struct LoginView: View {
                 placeholder: "you@tireshop.local",
                 keyboardType: .emailAddress,
                 textContentType: .emailAddress,
-                disabled: busy
+                disabled: busy,
+                highlighted: focusedField == .email
             )
             .focused($focusedField, equals: .email)
             .submitLabel(.next)
@@ -120,7 +143,8 @@ struct LoginView: View {
                 placeholder: i18n.t("login.password"),
                 textContentType: .password,
                 secure: true,
-                disabled: busy
+                disabled: busy,
+                highlighted: focusedField == .password
             )
             .focused($focusedField, equals: .password)
             .submitLabel(.go)
@@ -132,24 +156,28 @@ struct LoginView: View {
                 disabled: email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty,
                 action: submitCredentials
             )
+            .padding(.top, Theme.Space.sm)
         }
     }
 
     private func mfaForm(_ challenge: Challenge) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
             Text(mfaInstructions(for: challenge))
-            .font(.subheadline)
-            .foregroundStyle(Theme.muted)
+                .font(.subheadline)
+                .foregroundStyle(Theme.muted)
 
             AppTextField(
                 label: i18n.t("login.code"),
                 text: $code,
                 placeholder: "123456",
-                keyboardType: .numberPad,
+                keyboardType: .asciiCapable,
                 textContentType: .oneTimeCode,
-                disabled: busy
+                disabled: busy,
+                highlighted: focusedField == .code
             )
             .focused($focusedField, equals: .code)
+            .submitLabel(.go)
+            .onSubmit(submitCode)
 
             PrimaryButton(
                 title: i18n.t("login.verify"),
@@ -167,9 +195,10 @@ struct LoginView: View {
 
     private func submitCredentials() {
         let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedEmail.isEmpty, !password.isEmpty else { return }
+        guard !busy, !trimmedEmail.isEmpty, !password.isEmpty else { return }
 
         guard Server.setBaseURL(serverURL) else {
+            showServer = true
             alert = AlertState(
                 title: i18n.t("login.invalidServerTitle"),
                 message: i18n.t("login.invalidServerBody", ["url": Server.defaultBaseURLString])
@@ -201,7 +230,7 @@ struct LoginView: View {
     }
 
     private func submitCode() {
-        guard let challenge else { return }
+        guard !busy, let challenge else { return }
         let trimmedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmedCode.count >= 6 else { return }
 
@@ -215,12 +244,7 @@ struct LoginView: View {
             do {
                 let result = try await auth.completeMFA(challengeToken: challenge.token, code: trimmedCode)
                 if result.usedBackupCode == true {
-                    alert = AlertState(
-                        title: i18n.t("login.backupUsedTitle"),
-                        message: i18n.t("login.backupUsedBody", [
-                            "count": result.backupCodesRemaining ?? 0
-                        ])
-                    )
+                    onBackupCodeUsed(result.backupCodesRemaining ?? 0)
                 }
             } catch {
                 showFailure(error)

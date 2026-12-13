@@ -34,23 +34,33 @@ enum ShopClock {
         return calendar
     }
 
-    static func dayString(from date: Date, in timeZone: TimeZone? = nil) -> String {
+    // Never retune a shared formatter. A shop time-zone change selects a
+    // different formatter, including while another scene is reading a date.
+    private static let dayFormatters: NSCache<NSString, DateFormatter> = {
+        let cache = NSCache<NSString, DateFormatter>()
+        cache.countLimit = 8
+        return cache
+    }()
+
+    private static func dayFormatter(in timeZone: TimeZone) -> DateFormatter {
+        let key = timeZone.identifier as NSString
+        if let cached = dayFormatters.object(forKey: key) { return cached }
         let formatter = DateFormatter()
-        formatter.calendar = calendar(in: timeZone ?? self.timeZone)
         formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = timeZone ?? self.timeZone
+        formatter.calendar = calendar(in: timeZone)
+        formatter.timeZone = timeZone
         formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: date)
+        formatter.isLenient = false
+        dayFormatters.setObject(formatter, forKey: key)
+        return formatter
+    }
+
+    static func dayString(from date: Date, in timeZone: TimeZone? = nil) -> String {
+        dayFormatter(in: timeZone ?? self.timeZone).string(from: date)
     }
 
     static func date(fromDayString value: String, in timeZone: TimeZone? = nil) -> Date? {
-        let formatter = DateFormatter()
-        formatter.calendar = calendar(in: timeZone ?? self.timeZone)
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = timeZone ?? self.timeZone
-        formatter.dateFormat = "yyyy-MM-dd"
-        formatter.isLenient = false
-        return formatter.date(from: value)
+        dayFormatter(in: timeZone ?? self.timeZone).date(from: value)
     }
 
     static func startOfDay(for date: Date = Date(), in timeZone: TimeZone? = nil) -> Date {

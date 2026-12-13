@@ -41,6 +41,7 @@ struct VendorsListNativeView: View {
     @State private var page = 1
     @State private var data: Paged<Vendor>?
     @State private var loading = false
+    @State private var requestID = 0
     @State private var errorMessage: String?
     @State private var editing: VendorEditorTarget?
 
@@ -62,33 +63,45 @@ struct VendorsListNativeView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        AdaptiveFilterList(page: data?.page) {
             filters
-
-            Group {
-                if loading && data == nil {
-                    LoadingView(label: "Loading...")
-                } else if let errorMessage, data == nil {
-                    RetryView(message: errorMessage) { Task { await load() } }
-                } else if let data, data.items.isEmpty {
+        } rows: {
+            if loading && data == nil {
+                LoadingView(label: "Loading...")
+            } else if let errorMessage, data == nil {
+                RetryView(message: errorMessage) { Task { await load() } }
+            } else if let data {
+                if let errorMessage { InlineErrorText(message: errorMessage) }
+                if data.items.isEmpty {
                     EmptyStateView(text: "No vendors found.")
-                } else if let data {
-                    List(data.items) { vendor in
-                        NavigationLink(value: AppRoute.vendorDetail(vendor.id)) {
-                            VendorListRow(vendor: vendor)
-                        }
+                }
+                ForEach(data.items) { vendor in
+                    NavigationLink(value: AppRoute.vendorDetail(vendor.id)) {
+                        VendorListRow(vendor: vendor)
                     }
-                    .listStyle(.plain)
-                    .refreshable { await load() }
-                } else {
-                    LoadingView(label: "Loading...")
+                }
+            } else {
+                LoadingView(label: "Loading...")
+            }
+        } footer: {
+            if let data, data.total > 0 {
+                PagedFooter(
+                    page: data.page,
+                    totalPages: totalPages,
+                    total: data.total,
+                    label: "vendors",
+                    singularLabel: "vendor",
+                    loading: loading
+                ) {
+                    page = max(1, data.page - 1)
+                    Task { await load() }
+                } onNext: {
+                    page = min(totalPages, data.page + 1)
+                    Task { await load() }
                 }
             }
-
-            if let data, data.total > 0 {
-                pagination(data)
-            }
         }
+        .refreshable { await load() }
         .background(Theme.background)
         .toolbar {
             if canManage {
@@ -134,7 +147,7 @@ struct VendorsListNativeView: View {
                 }
             }
 
-            HStack(spacing: Theme.Space.sm) {
+            AdaptiveStack(spacing: Theme.Space.sm) {
                 SecondaryButton(title: "Reset") {
                     q = ""
                     category = ""
@@ -154,76 +167,32 @@ struct VendorsListNativeView: View {
     }
 
     private func chip(value: String, selected: Binding<String>, label: String) -> some View {
-        Button {
+        CompactFilterChip(title: label, selected: selected.wrappedValue == value) {
             guard selected.wrappedValue != value else { return }
             selected.wrappedValue = value
             page = 1
             Task { await load() }
-        } label: {
-            Text(label)
-                .font(.caption)
-                .fontWeight(.semibold)
-                .padding(.horizontal, Theme.Space.md)
-                .padding(.vertical, 7)
-                .background(selected.wrappedValue == value ? Theme.primary : Theme.card)
-                .foregroundStyle(selected.wrappedValue == value ? Theme.primaryText : Theme.text)
-                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-                .overlay(
-                    RoundedRectangle(cornerRadius: Theme.Radius.sm)
-                        .stroke(selected.wrappedValue == value ? Theme.primary : Theme.border)
-                )
         }
-    }
-
-    private func pagination(_ data: Paged<Vendor>) -> some View {
-        HStack(spacing: Theme.Space.md) {
-            Button {
-                page = max(1, page - 1)
-                Task { await load() }
-            } label: {
-                Image(systemName: "chevron.left")
-                    .frame(width: 36, height: 36)
-            }
-            .disabled(page <= 1 || loading)
-
-            VStack(spacing: 2) {
-                Text("Page \(data.page) of \(totalPages)")
-                    .font(.footnote)
-                    .fontWeight(.semibold)
-                Text("\(data.total) vendors")
-                    .font(.caption)
-                    .foregroundStyle(Theme.muted)
-            }
-            .frame(maxWidth: .infinity)
-
-            Button {
-                page = min(totalPages, page + 1)
-                Task { await load() }
-            } label: {
-                Image(systemName: "chevron.right")
-                    .frame(width: 36, height: 36)
-            }
-            .disabled(page >= totalPages || loading)
-        }
-        .padding(.horizontal, Theme.Space.lg)
-        .padding(.vertical, Theme.Space.sm)
-        .background(Theme.card)
-        .overlay(Rectangle().frame(height: 1).foregroundStyle(Theme.border), alignment: .top)
     }
 
     @MainActor
     private func load() async {
+        requestID += 1
+        let request = requestID
         loading = true
         errorMessage = nil
         do {
-            data = try await VendorsAPI().list(
+            let result = try await VendorsAPI().list(
                 q: q.nilIfBlank,
                 category: category.nilIfBlank,
                 active: activeQuery,
                 page: page,
                 pageSize: pageSize
             )
+            guard request == requestID else { return }
+            data = result
         } catch {
+            guard request == requestID else { return }
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not load vendors."
         }
         loading = false
@@ -249,26 +218,23 @@ private struct VendorListRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            HStack(alignment: .firstTextBaseline) {
+            AdaptiveStack(alignment: .firstTextBaseline) {
                 Text(vendor.name)
                     .font(.body)
                     .fontWeight(.semibold)
                     .foregroundStyle(Theme.text)
-                    .lineLimit(1)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 VendorStatusBadge(active: vendor.active)
             }
 
             Text(VendorLabels.category(vendor.category))
                 .font(.subheadline)
                 .foregroundStyle(Theme.muted)
-                .lineLimit(1)
 
             if !contactLine.isEmpty {
                 Text(contactLine)
                     .font(.caption)
                     .foregroundStyle(Theme.muted)
-                    .lineLimit(1)
             }
 
             if let countsLine {
@@ -407,7 +373,7 @@ struct VendorDetailNativeView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                    HStack {
+                    AdaptiveStack {
                         Text(vendor.name)
                             .font(.title3)
                             .fontWeight(.bold)
@@ -461,7 +427,7 @@ struct VendorDetailNativeView: View {
                         .foregroundStyle(.red)
                 }
 
-                VendorInfoSection(rows: [
+                ProfileInfoSection(title: "Vendor info", rows: [
                     ("Contact", vendor.contactName ?? "-"),
                     ("Phone", AppFormat.phone(vendor.phone).nilIfBlank ?? "-"),
                     ("Email", vendor.email ?? "-"),
@@ -499,7 +465,7 @@ struct VendorDetailNativeView: View {
                 } else if costsLoading {
                     LoadingView(label: "Loading...")
                 } else {
-                    VendorEmptyInlineView(text: "No recent costs.")
+                    ProfileEmptyRow(text: "No recent costs.")
                     // A failed request after a previously-empty response must
                     // not masquerade as "no costs".
                     if let costsError {
@@ -532,7 +498,7 @@ struct VendorDetailNativeView: View {
                 } else if expensesLoading {
                     LoadingView(label: "Loading...")
                 } else {
-                    VendorEmptyInlineView(text: "No recent expenses.")
+                    ProfileEmptyRow(text: "No recent expenses.")
                     // A failed request after a previously-empty response must
                     // not masquerade as "no expenses".
                     if let expensesError {
@@ -567,7 +533,7 @@ struct VendorDetailNativeView: View {
                 } else if refundsLoading {
                     LoadingView(label: "Loading...")
                 } else {
-                    VendorEmptyInlineView(text: "No refunds yet.")
+                    ProfileEmptyRow(text: "No refunds yet.")
                     // A failed request after a previously-empty response must
                     // not masquerade as "no refunds".
                     if let refundsError {
@@ -729,50 +695,6 @@ struct VendorDetailNativeView: View {
     }
 }
 
-private struct VendorInfoSection: View {
-    let rows: [(String, String)]
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            SectionHeader("Vendor info")
-            VStack(spacing: 0) {
-                ForEach(rows, id: \.0) { row in
-                    HStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
-                        Text(row.0)
-                            .font(.subheadline)
-                            .foregroundStyle(Theme.muted)
-                        Spacer()
-                        Text(row.1)
-                            .font(.subheadline)
-                            .fontWeight(.semibold)
-                            .foregroundStyle(Theme.text)
-                            .multilineTextAlignment(.trailing)
-                    }
-                    .padding(.vertical, Theme.Space.sm)
-                    Divider()
-                }
-            }
-            .padding(.horizontal, Theme.Space.md)
-            .background(Theme.card)
-            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-        }
-    }
-}
-
-private struct VendorEmptyInlineView: View {
-    let text: String
-
-    var body: some View {
-        Text(text)
-            .font(.subheadline)
-            .foregroundStyle(Theme.muted)
-            .frame(maxWidth: .infinity, alignment: .center)
-            .padding(Theme.Space.lg)
-            .background(Theme.card)
-            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-    }
-}
-
 private struct VendorCostList: View {
     let costs: [VendorRecentCost]
     let showReference: Bool
@@ -811,21 +733,21 @@ private struct VendorCostRow: View {
 
     private func content(containerLabel: String) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            HStack(alignment: .firstTextBaseline) {
+            AdaptiveStack(alignment: .firstTextBaseline) {
                 Text(containerLabel)
                     .font(.subheadline)
                     .fontWeight(.semibold)
                     .foregroundStyle(Theme.text)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(AppFormat.money(cost.amount))
                     .font(.subheadline)
                     .fontWeight(.semibold)
                     .foregroundStyle(Theme.text)
             }
 
-            HStack {
+            AdaptiveStack {
                 Text("\(VendorLabels.plain(cost.category)) - \(VendorLabels.plain(cost.status))")
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text("Paid \(AppFormat.money(cost.amountPaid))")
             }
             .font(.caption)
@@ -837,9 +759,9 @@ private struct VendorCostRow: View {
                     .foregroundStyle(Theme.muted)
             }
 
-            HStack {
+            AdaptiveStack {
                 Text(cost.description ?? "No description")
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(AppFormat.shortDate(cost.createdAt))
             }
             .font(.caption)
@@ -878,7 +800,7 @@ private struct VendorRefundList: View {
     var body: some View {
         VStack(spacing: 0) {
             ForEach(refunds) { refund in
-                HStack(alignment: .center, spacing: Theme.Space.md) {
+                AdaptiveStack(alignment: .center, spacing: Theme.Space.md) {
                     VStack(alignment: .leading, spacing: Theme.Space.xs) {
                         Text(refund.ref)
                             .font(.subheadline)
@@ -899,8 +821,7 @@ private struct VendorRefundList: View {
                                 .foregroundStyle(Theme.muted)
                         }
                     }
-
-                    Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                     VStack(alignment: .trailing, spacing: Theme.Space.xs) {
                         Text(AppFormat.money(refund.amount))
@@ -1081,20 +1002,17 @@ struct VendorRefundEditorView: View {
 
                     AppTextField(label: "Amount", text: $amount, keyboardType: .decimalPad)
 
-                    Picker("Deposit to", selection: $depositToCode) {
-                        ForEach(cashAccounts) { account in
-                            Text("\(account.code) - \(account.name)").tag(account.code)
-                        }
+                    FormOptionPicker(title: "Deposit to", selection: $depositToCode,
+                                     options: cashAccounts, id: \.code) {
+                        "\($0.code) - \($0.name)"
                     }
 
-                    Picker("Offset account", selection: $creditCode) {
-                        Text("Select account").tag("")
-                        ForEach(expenseAccounts) { account in
-                            Text("\(account.code) - \(account.name)").tag(account.code)
-                        }
+                    FormOptionPicker(title: "Offset account", selection: $creditCode,
+                                     options: expenseAccounts, id: \.code, placeholder: "Select account") {
+                        "\($0.code) - \($0.name)"
                     }
 
-                    DatePicker("Refund date", selection: $date, displayedComponents: .date)
+                    AdaptiveDatePicker("Refund date", selection: $date, displayedComponents: .date)
                 }
 
                 Section("Reference") {

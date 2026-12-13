@@ -102,4 +102,62 @@ final class PagedListStoreTests: XCTestCase {
         XCTAssertEqual(store.items.map(\.id), ["1", "2"])
         XCTAssertFalse(store.hasMore)
     }
+
+    func testCancelledFirstPageDoesNotReportAnEmptyResult() async {
+        let started = expectation(description: "First page started")
+        var finish: CheckedContinuation<Paged<Row>, Never>?
+        let store = PagedListStore<Row, String> { _, _, _ in
+            await withCheckedContinuation { continuation in
+                finish = continuation
+                started.fulfill()
+            }
+        }
+        let task = Task { await store.reload(scope: "new") }
+        await fulfillment(of: [started], timeout: 2)
+        task.cancel()
+        finish?.resume(returning: Paged(items: [Row(id: "ignored")], total: 1, page: 1, pageSize: 50))
+        await task.value
+        XCTAssertFalse(store.loading)
+        XCTAssertFalse(store.loaded)
+        XCTAssertTrue(store.items.isEmpty)
+        XCTAssertNil(store.errorMessage)
+    }
+
+    func testCancelledRetryPreservesFailedPageAndRows() async {
+        var requests: [Int] = []
+        let store = PagedListStore<Row, String>(pageSize: 1) { _, page, size in
+            requests.append(page)
+            if requests.count == 2 { throw URLError(.timedOut) }
+            if requests.count == 3 { throw CancellationError() }
+            return Paged(items: [Row(id: String(page))], total: 2, page: page, pageSize: size)
+        }
+        await store.reload(scope: "all")
+        await store.loadMore()
+        let error = store.errorMessage
+        XCTAssertNotNil(error)
+        await store.retry()
+        XCTAssertEqual(store.items.map(\.id), ["1"])
+        XCTAssertEqual(store.errorMessage, error)
+        await store.retry()
+        XCTAssertEqual(requests, [1, 2, 2, 2])
+        XCTAssertEqual(store.items.map(\.id), ["1", "2"])
+        XCTAssertNil(store.errorMessage)
+    }
+
+    func testRepeatedPageIsRejectedAndCanBeRetried() async {
+        var requests: [Int] = []
+        let store = PagedListStore<Row, String>(pageSize: 1) { _, page, size in
+            requests.append(page)
+            let returnedPage = requests.count == 2 ? 1 : page
+            return Paged(items: [Row(id: String(page))], total: 2, page: returnedPage, pageSize: size)
+        }
+        await store.reload(scope: "all")
+        await store.loadMore()
+        XCTAssertNotNil(store.errorMessage)
+        XCTAssertEqual(store.items.map(\.id), ["1"])
+        await store.retry()
+        XCTAssertEqual(requests, [1, 2, 2])
+        XCTAssertEqual(store.items.map(\.id), ["1", "2"])
+        XCTAssertFalse(store.hasMore)
+    }
 }

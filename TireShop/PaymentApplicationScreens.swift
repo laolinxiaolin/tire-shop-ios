@@ -117,12 +117,12 @@ private struct PaymentApplicationStatusBadge: View {
 
     var body: some View {
         Text(paymentApplicationLabel(status).uppercased())
-            .font(.system(size: 10, weight: .bold, design: .rounded))
+            .font(.system(.caption2, design: .rounded).weight(.bold))
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .foregroundStyle(color)
             .background(color.opacity(0.12))
-            .clipShape(Capsule())
+            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
     }
 }
 
@@ -149,22 +149,23 @@ struct PaymentApplicationsNativeView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        AdaptiveFilterList(page: data?.page) {
             VStack(spacing: Theme.Space.sm) {
                 Picker("View", selection: $scope) {
                     ForEach(Scope.allCases, id: \.self) { value in
                         Text(value.rawValue).tag(value)
                     }
                 }
-                .pickerStyle(.segmented)
+                .adaptivePickerStyle()
 
-                HStack(spacing: Theme.Space.sm) {
+                AdaptiveStack(spacing: Theme.Space.sm) {
                     Picker("Status", selection: $status) {
                         Text("All statuses").tag("")
                         ForEach(paymentApplicationStatuses, id: \.self) { value in
                             Text(paymentApplicationLabel(value)).tag(value)
                         }
                     }
+                    .pickerStyle(.menu)
 
                     if auth.has("paymentapps.manage") {
                         NavigationLink(value: AppRoute.paymentApplicationEditor(id: nil, vendorId: nil)) {
@@ -178,55 +179,50 @@ struct PaymentApplicationsNativeView: View {
             .padding(.horizontal, Theme.Space.lg)
             .padding(.vertical, Theme.Space.sm)
             .background(Theme.background)
-
-            Group {
-                if loading && data == nil {
-                    LoadingView(label: "Loading payment applications...")
-                } else if let errorMessage, data == nil {
-                    RetryView(message: errorMessage) { Task { await load() } }
-                } else if let data, data.items.isEmpty, errorMessage == nil {
-                    EmptyStateView(text: "No payment applications match these filters.")
-                } else if let data {
-                    List {
-                        if let errorMessage {
-                            Text(errorMessage)
-                                .font(.subheadline)
-                                .foregroundStyle(Theme.danger)
-                            Button("Retry") { Task { await store.retry() } }
-                                .disabled(loading)
-                        }
-
-                        ForEach(data.items) { application in
-                            NavigationLink(value: AppRoute.paymentApplicationDetail(application.id)) {
-                                PaymentApplicationListRow(application: application)
-                            }
-                        }
-
-                        if data.total > data.pageSize {
-                            HStack {
-                                Button("Previous") {
-                                    Task { await load(page: max(1, data.page - 1)) }
-                                }
-                                .disabled(data.page <= 1 || loading)
-                                Spacer()
-                                Text("Page \(data.page) of \(totalPages)")
-                                    .font(.caption)
-                                    .foregroundStyle(Theme.muted)
-                                Spacer()
-                                Button("Next") {
-                                    Task { await load(page: min(totalPages, data.page + 1)) }
-                                }
-                                .disabled(data.page >= totalPages || loading)
-                            }
-                        }
-                    }
-                    .listStyle(.plain)
-                    .refreshable { await load() }
-                } else {
-                    LoadingView(label: "Loading payment applications...")
+        } rows: {
+            if loading && data == nil {
+                LoadingView(label: "Loading payment applications...")
+            } else if let errorMessage, data == nil {
+                RetryView(message: errorMessage) { Task { await load() } }
+            } else if let data, data.items.isEmpty, errorMessage == nil {
+                EmptyStateView(text: "No payment applications match these filters.")
+            } else if let data {
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.danger)
+                    Button("Retry") { Task { await store.retry() } }
+                        .disabled(loading)
                 }
+
+                ForEach(data.items) { application in
+                    NavigationLink(value: AppRoute.paymentApplicationDetail(application.id)) {
+                        PaymentApplicationListRow(application: application)
+                    }
+                }
+
+                if data.total > data.pageSize {
+                    AdaptiveStack {
+                        Button("Previous") {
+                            Task { await load(page: max(1, data.page - 1)) }
+                        }
+                        .disabled(data.page <= 1 || loading)
+                        Text("Page \(data.page) of \(totalPages)")
+                            .font(.caption)
+                            .foregroundStyle(Theme.muted)
+                            .frame(maxWidth: .infinity)
+                        Button("Next") {
+                            Task { await load(page: min(totalPages, data.page + 1)) }
+                        }
+                        .disabled(data.page >= totalPages || loading)
+                    }
+                    .buttonStyle(.borderless)
+                }
+            } else {
+                LoadingView(label: "Loading payment applications...")
             }
         }
+        .refreshable { await load() }
         .searchable(text: $q, prompt: "Reference or payee")
         .task { if data == nil { await load() } }
         .onSubmit(of: .search) {
@@ -272,12 +268,11 @@ struct PaymentApplicationApprovalCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            HStack(spacing: Theme.Space.sm) {
+            AdaptiveStack(spacing: Theme.Space.sm) {
                 Text("Approve payment application")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Theme.text)
                 PaymentApplicationStatusBadge(status: row.status)
-                Spacer(minLength: 0)
             }
 
             Text("\(row.ref) · \(row.vendor) · \(paymentApplicationMoney(row.totalAmount, currency: row.currency))")
@@ -297,7 +292,7 @@ struct PaymentApplicationApprovalCard: View {
                 }
             }
 
-            HStack(spacing: Theme.Space.sm) {
+            AdaptiveStack(spacing: Theme.Space.sm) {
                 // The bills and the bank snapshot frozen at submit are what an
                 // approver actually signs; Back returns to the queue.
                 NavigationLink(value: AppRoute.paymentApplicationDetail(row.id)) {
@@ -317,8 +312,6 @@ struct PaymentApplicationApprovalCard: View {
                     .buttonStyle(.bordered)
                 }
 
-                Spacer(minLength: 0)
-
                 if deciding { ProgressView() }
             }
             .disabled(deciding)
@@ -327,7 +320,7 @@ struct PaymentApplicationApprovalCard: View {
     }
 
     private func metaRow(_ label: String, _ value: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: Theme.Space.sm) {
+        AdaptiveStack(alignment: .firstTextBaseline, spacing: Theme.Space.sm) {
             Text(label)
                 .font(.caption)
                 .foregroundStyle(Theme.muted)
@@ -343,27 +336,26 @@ private struct PaymentApplicationListRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            HStack(alignment: .firstTextBaseline) {
+            AdaptiveStack(alignment: .firstTextBaseline) {
                 Text(application.ref)
                     .font(.system(.body, design: .monospaced).weight(.bold))
                     .foregroundStyle(Theme.text)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 PaymentApplicationStatusBadge(status: application.status)
             }
 
             Text(application.vendor)
                 .font(.headline)
                 .foregroundStyle(Theme.text)
-                .lineLimit(1)
 
-            HStack(alignment: .firstTextBaseline) {
+            AdaptiveStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(paymentApplicationLabel(application.purpose))
                     Text("Requested by \(application.requestedBy) · \(AppFormat.calendarDate(application.requestedAt))")
                 }
                 .font(.caption)
                 .foregroundStyle(Theme.muted)
-                Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
                 VStack(alignment: .trailing, spacing: 2) {
                     Text(paymentApplicationMoney(application.totalAmount, currency: application.currency))
                         .font(.subheadline.weight(.semibold))
@@ -422,30 +414,23 @@ struct PaymentApplicationEditorNativeView: View {
                 LoadingView(label: isEditing ? "Loading draft..." : "Loading open bills...")
             } else {
                 Form {
-                    Section("Application") {
+                    Section("Details") {
                         if isEditing {
                             LabeledContent("Payee", value: vendorName)
                         } else {
-                            Picker("Payee", selection: Binding(
+                            FormOptionPicker(title: "Payee", selection: Binding(
                                 get: { vendorId },
                                 set: { value in
                                     vendorId = value
                                     reloadResources()
                                 }
-                            )) {
-                                Text("Select payee").tag("")
-                                ForEach(vendorOptions) { option in
-                                    Text("\(option.vendor ?? option.vendorId) · \(paymentApplicationMoney(option.applicable, currency: currency))")
-                                        .tag(option.vendorId)
-                                }
+                            ), options: vendorOptions, id: \.vendorId, placeholder: "Select payee") { option in
+                                "\(option.vendor ?? option.vendorId) · \(paymentApplicationMoney(option.applicable, currency: currency))"
                             }
                         }
 
-                        Picker("Purpose", selection: $purpose) {
-                            ForEach(paymentApplicationPurposes, id: \.self) { value in
-                                Text(paymentApplicationLabel(value)).tag(value)
-                            }
-                        }
+                        FormOptionPicker(title: "Purpose", selection: $purpose, options: paymentApplicationPurposes,
+                                         id: \.self, label: paymentApplicationLabel)
 
                         TextField("Currency", text: Binding(
                             get: { currency },
@@ -458,21 +443,19 @@ struct PaymentApplicationEditorNativeView: View {
                         ))
                         .textInputAutocapitalization(.characters)
 
-                        DatePicker("Request date", selection: $requestedAt, displayedComponents: .date)
+                        AdaptiveDatePicker("Request date", selection: $requestedAt, displayedComponents: .date)
                         Toggle("Plan a payment date", isOn: $hasPlannedPayAt)
                         if hasPlannedPayAt {
-                            DatePicker("Planned payment", selection: $plannedPayAt, displayedComponents: .date)
+                            AdaptiveDatePicker("Planned payment", selection: $plannedPayAt, displayedComponents: .date)
                         }
 
-                        Picker("Pay to", selection: Binding(
+                        FormOptionPicker(title: "Pay to", selection: Binding(
                             get: { resources.bankAccountId },
                             set: { resources.selectBankAccount($0) }
-                        )) {
-                            Text(resources.banksLoading ? "Loading accounts..." : resources.bankOptions.isEmpty ? "No active account" : "Select account").tag("")
-                            ForEach(resources.bankOptions) { account in
-                                Text("\(account.label?.nilIfBlank ?? account.bankName) · \(account.accountMasked)")
-                                    .tag(account.id)
-                            }
+                        ), options: resources.bankOptions, id: \.id,
+                            placeholder: resources.banksLoading ? "Loading accounts..." : resources.bankOptions.isEmpty ? "No active account" : "Select account"
+                        ) { account in
+                            "\(account.label?.nilIfBlank ?? account.bankName) · \(account.accountMasked)"
                         }
                         .disabled(!resources.canSelectBank(vendorId: vendorId, currency: currency))
                     }
@@ -707,11 +690,9 @@ private struct PaymentApplicationBillDraftRow: View {
                 }
             }
 
-            HStack {
-                Text("Bill \(AppFormat.calendarDate(bill.occurredAt))")
-                Text("·")
-                Text(dueLabel(bill.dueAt))
-                Spacer()
+            AdaptiveStack {
+                Text("Bill \(AppFormat.calendarDate(bill.occurredAt)) · \(dueLabel(bill.dueAt))")
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text("Available \(paymentApplicationMoney(bill.applicable, currency: currency))")
             }
             .font(.caption2)
@@ -989,10 +970,10 @@ struct PaymentApplicationDetailNativeView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
                 VStack(alignment: .leading, spacing: Theme.Space.sm) {
-                    HStack {
+                    AdaptiveStack {
                         Text(application.ref)
                             .font(.system(.title3, design: .monospaced).weight(.bold))
-                        Spacer()
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         PaymentApplicationStatusBadge(status: application.status)
                     }
                     Text(application.vendor.name)
@@ -1076,9 +1057,9 @@ struct PaymentApplicationDetailNativeView: View {
             } else {
                 ForEach(payments, id: \.stableID) { payment in
                     VStack(alignment: .leading, spacing: 3) {
-                        HStack {
+                        AdaptiveStack {
                             Text(payment.ref).font(.system(.subheadline, design: .monospaced).weight(.semibold))
-                            Spacer()
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             Text(paymentApplicationMoney(payment.total, currency: application.currency))
                                 .font(.subheadline.weight(.semibold))
                         }
@@ -1101,9 +1082,9 @@ struct PaymentApplicationDetailNativeView: View {
 
     private func attachments(_ application: PaymentApplicationDetail) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            HStack {
+            AdaptiveStack {
                 SectionHeader("Documents")
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 if canChangeAttachments(application) {
                     DocumentUploadSourcePicker(
                         disabled: actionLoading || pendingAttachment != nil,
@@ -1135,7 +1116,7 @@ struct PaymentApplicationDetailNativeView: View {
                     if actionLoading {
                         ProgressView(i18n.t("documentUpload.uploading"))
                     } else {
-                        HStack {
+                        AdaptiveStack {
                             if canChangeAttachments(application) {
                                 Button(i18n.t("expenseReceipt.retry")) {
                                     Task { await uploadPendingAttachment() }
@@ -1168,7 +1149,6 @@ struct PaymentApplicationDetailNativeView: View {
                             Text(attachment.filename)
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Theme.text)
-                                .lineLimit(1)
                             Text("\(paymentApplicationLabel(attachment.kind)) · \(attachment.sizeBytes / 1024) KB")
                                 .font(.caption)
                                 .foregroundStyle(Theme.muted)
@@ -1232,9 +1212,9 @@ struct PaymentApplicationDetailNativeView: View {
             }
             ForEach(application.emails) { email in
                 VStack(alignment: .leading, spacing: 3) {
-                    HStack {
-                        Text(email.subject).font(.subheadline.weight(.semibold)).lineLimit(1)
-                        Spacer()
+                    AdaptiveStack {
+                        Text(email.subject).font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         Text(email.status)
                             .font(.caption2.weight(.bold))
                             .foregroundStyle(emailStatusColor(email.status))
@@ -1372,31 +1352,37 @@ private struct PaymentApplicationAmountRail: View {
     let application: PaymentApplicationDetail
 
     var body: some View {
-        HStack(spacing: 0) {
-            amount("Approved", application.totalAmount, color: Theme.text)
-            Divider().frame(height: 50)
-            amount("Paid", application.paidAmount, color: Theme.success)
-            Divider().frame(height: 50)
-            amount("Remaining", application.remaining, color: application.remaining > 0 ? .orange : Theme.success)
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: Theme.Space.sm) { amounts }
+                .fixedSize()
+            VStack(spacing: Theme.Space.sm) { amounts }
         }
-        .padding(.vertical, Theme.Space.md)
+        .frame(maxWidth: .infinity)
+        .padding(Theme.Space.md)
         .background(Theme.card)
         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
         .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm).stroke(Theme.border))
     }
 
+    @ViewBuilder
+    private var amounts: some View {
+        amount("Approved", application.totalAmount, color: Theme.text)
+        Divider()
+        amount("Paid", application.paidAmount, color: Theme.success)
+        Divider()
+        amount("Remaining", application.remaining, color: application.remaining > 0 ? .orange : Theme.success)
+    }
+
     private func amount(_ label: String, _ value: Double, color: Color) -> some View {
         VStack(spacing: 4) {
             Text(label.uppercased())
-                .font(.system(size: 9, weight: .bold))
+                .font(.caption2.weight(.bold))
                 .foregroundStyle(Theme.muted)
             Text(paymentApplicationMoney(value, currency: application.currency))
                 .font(.system(.subheadline, design: .rounded).weight(.bold))
                 .foregroundStyle(color)
-                .lineLimit(1)
-                .minimumScaleFactor(0.6)
         }
-        .frame(maxWidth: .infinity)
+        .multilineTextAlignment(.center)
     }
 }
 
@@ -1427,10 +1413,10 @@ private struct PaymentApplicationInfoCard<Content: View>: View {
 }
 
 private func paymentApplicationInfoRow(_ label: String, _ value: String) -> some View {
-    HStack(alignment: .firstTextBaseline) {
+    AdaptiveStack(alignment: .firstTextBaseline) {
         Text(label).font(.caption).foregroundStyle(Theme.muted)
-        Spacer()
-        Text(value).font(.subheadline).multilineTextAlignment(.trailing)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        Text(value).font(.subheadline)
     }
 }
 
@@ -1440,7 +1426,7 @@ private struct PaymentApplicationLineRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            HStack(alignment: .firstTextBaseline) {
+            AdaptiveStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(line.description?.nilIfBlank ?? line.cost.description?.nilIfBlank ?? paymentApplicationLabel(line.category))
                         .font(.subheadline.weight(.semibold))
@@ -1448,7 +1434,7 @@ private struct PaymentApplicationLineRow: View {
                         .font(.caption)
                         .foregroundStyle(Theme.muted)
                 }
-                Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
                 Text(paymentApplicationMoney(line.amount, currency: currency))
                     .font(.subheadline.weight(.semibold))
             }
@@ -1566,12 +1552,10 @@ private struct PaymentApplicationPaymentSheet: View {
                     LabeledContent("Remaining", value: paymentApplicationMoney(application.remaining, currency: application.currency))
                     TextField("Amount", text: $amount)
                         .keyboardType(.decimalPad)
-                    DatePicker("Paid on", selection: $paidAt, displayedComponents: .date)
-                    Picker("Paid from", selection: $accountId) {
-                        Text(loading ? "Loading accounts..." : "Select account").tag("")
-                        ForEach(accounts) { account in
-                            Text("\(account.code) · \(account.name)").tag(account.id)
-                        }
+                    AdaptiveDatePicker("Paid on", selection: $paidAt, displayedComponents: .date)
+                    FormOptionPicker(title: "Paid from", selection: $accountId, options: accounts, id: \.id,
+                                     placeholder: loading ? "Loading accounts..." : "Select account") { account in
+                        "\(account.code) · \(account.name)"
                     }
                     TextField("Method (wire, ACH, check)", text: $method)
                     TextField("Reference / confirmation #", text: $reference)
@@ -1933,9 +1917,9 @@ struct VendorBankAccountsSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            HStack {
+            AdaptiveStack {
                 SectionHeader("Pay to")
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 if canManage {
                     Button { editing = VendorBankAccountEditorTarget(account: nil) } label: {
                         Label("Add account", systemImage: "plus")
@@ -1959,23 +1943,23 @@ struct VendorBankAccountsSection: View {
 
             ForEach(accounts) { account in
                 Button { editing = VendorBankAccountEditorTarget(account: account) } label: {
-                    HStack(alignment: .top, spacing: Theme.Space.md) {
+                    AdaptiveStack(alignment: .top, spacing: Theme.Space.md) {
                         Image(systemName: "building.columns")
                             .foregroundStyle(account.active ? Theme.primary : Theme.muted)
-                            .frame(width: 24)
+                            .frame(minWidth: 24)
                         VStack(alignment: .leading, spacing: 3) {
-                            HStack {
+                            AdaptiveStack {
                                 Text(account.label?.nilIfBlank ?? account.bankName)
                                     .font(.subheadline.weight(.semibold))
                                     .foregroundStyle(Theme.text)
                                 if account.isDefault {
                                     Text("DEFAULT")
-                                        .font(.system(size: 9, weight: .bold))
+                                        .font(.caption2.weight(.bold))
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
                                         .foregroundStyle(Theme.primary)
                                         .background(Theme.primary.opacity(0.1))
-                                        .clipShape(Capsule())
+                                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
                                 }
                             }
                             Text("\(account.beneficiaryName) · \(account.accountMasked)")
@@ -1985,7 +1969,7 @@ struct VendorBankAccountsSection: View {
                                 .font(.caption2)
                                 .foregroundStyle(Theme.muted)
                         }
-                        Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         if !account.active {
                             Text("INACTIVE")
                                 .font(.caption2.weight(.bold))
@@ -2135,7 +2119,7 @@ private struct VendorBankAccountEditor: View {
                     if let account {
                         LabeledContent("Current account", value: account.accountNumber ?? account.accountMasked)
                     }
-                    HStack {
+                    AdaptiveStack {
                         TextField("Country", text: $bankCountry)
                             .textInputAutocapitalization(.characters)
                             .onChange(of: bankCountry) { _, value in bankCountry = String(value.uppercased().prefix(2)) }

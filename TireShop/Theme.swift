@@ -6,9 +6,11 @@ enum Theme {
     static let card = Color(lightHex: 0xffffff, darkHex: 0x1a1d23)
     static let border = Color(lightHex: 0xe2e5ea, darkHex: 0x303640)
     static let text = Color(lightHex: 0x1a1d22, darkHex: 0xf3f4f6)
-    static let muted = Color(lightHex: 0x6b7280, darkHex: 0x9ca3af)
+    static let muted = Color(lightHex: 0x606978, darkHex: 0xa6afbf)
+    static let navy = Color(lightHex: 0x16233e, darkHex: 0x1b3052)
+    static let warning = Color(lightHex: 0x975006, darkHex: 0xffbc65)
     static let primary = Color(lightHex: 0x1f6feb, darkHex: 0x5d9bff)
-    static let primaryText = Color.white
+    static let primaryText = Color(lightHex: 0xffffff, darkHex: 0x0f1115)
     static let danger = Color(lightHex: 0xd1242f, darkHex: 0xff6b6b)
     static let success = Color(lightHex: 0x1a7f37, darkHex: 0x63d587)
     static let salesPaidBackground = Color(lightHex: 0xdcecff, darkHex: 0x12345a)

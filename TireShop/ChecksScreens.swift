@@ -17,50 +17,26 @@ enum CheckDisplay {
 struct CheckReminderBanner: View {
     @EnvironmentObject private var store: CheckReminderStore
     @EnvironmentObject private var i18n: I18nStore
+    @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.verticalSizeClass) private var height
     let openChecks: () -> Void
 
     var body: some View {
         if store.isBannerVisible {
             HStack(alignment: .top, spacing: 0) {
-                if store.failed {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(i18n.t("checks.reminderFailed")).font(.caption)
-                        Button(i18n.t("common.retry")) { Task { await store.refresh() } }
-                            .font(.caption)
-                    }
-                    .padding(Theme.Space.md)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                } else if let summary = store.summary {
-                    Button {
-                        store.dismissForToday()
-                        openChecks()
-                    } label: {
-                        HStack(alignment: .top, spacing: Theme.Space.sm) {
-                            Image(systemName: "banknote")
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(i18n.t("checks.reminderTitle")).font(.subheadline.weight(.semibold))
-                                Text(reminderText(summary)).font(.caption)
-                                Text(i18n.t("checks.dueAmount", ["amount": AppFormat.money(summary.totalAmount)]))
-                                    .font(.caption.weight(.medium))
-                            }
-                            Spacer(minLength: 0)
-                            Image(systemName: "chevron.right").font(.caption)
-                        }
-                        .foregroundStyle(Theme.text)
-                        .padding(Theme.Space.md)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityHint(i18n.t("checks.viewChecks"))
+                ViewThatFits(in: .vertical) {
+                    reminder
+                    ScrollView { reminder }
                 }
+                .frame(maxHeight: height == .compact ? 112 : 172)
+                .fixedSize(horizontal: false, vertical: true)
 
                 Button { store.dismissForToday() } label: {
                     Label(i18n.t("checks.dismissReminder"), systemImage: "xmark")
                         .labelStyle(.iconOnly)
                         .font(.body.weight(.semibold))
                         .foregroundStyle(Theme.muted)
-                        .frame(width: 44, height: 44)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -68,6 +44,43 @@ struct CheckReminderBanner: View {
             }
             .background(Theme.card)
             .accessibilityIdentifier("checkReminderBanner")
+        }
+    }
+
+
+    @ViewBuilder
+    private var reminder: some View {
+        if store.failed {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(i18n.t("checks.reminderFailed")).font(.caption)
+                Button(i18n.t("common.retry")) { Task { await store.refresh() } }
+                    .font(.caption)
+            }
+            .padding(Theme.Space.md)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else if let summary = store.summary {
+            Button {
+                store.dismissForToday()
+                openChecks()
+            } label: {
+                HStack(alignment: .top, spacing: Theme.Space.sm) {
+                    if !textSize.isAccessibilitySize { Image(systemName: "banknote") }
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(i18n.t("checks.reminderTitle")).font(.subheadline.weight(.semibold))
+                        Text(reminderText(summary)).font(.caption)
+                        Text(i18n.t("checks.dueAmount", ["amount": AppFormat.money(summary.totalAmount)]))
+                            .font(.caption.weight(.medium))
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if !textSize.isAccessibilitySize { Image(systemName: "chevron.right").font(.caption) }
+                }
+                .foregroundStyle(Theme.text)
+                .padding(Theme.Space.md)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(i18n.t("checks.viewChecks"))
         }
     }
 
@@ -118,7 +131,7 @@ struct ChecksNativeView: View {
                             Text(i18n.t("checks.undepositedTab")).tag("undeposited")
                             Text(i18n.t("checks.depositsTab")).tag("deposits")
                         }
-                        .pickerStyle(.segmented)
+                        .adaptivePickerStyle(compact: true)
                         .padding()
                         .disabled(store.saving)
                     }
@@ -197,13 +210,13 @@ struct ChecksNativeView: View {
                 }
                 .font(.subheadline)
                 if canReport {
-                    DatePicker(i18n.t("checks.asOf"), selection: Binding(
+                    AdaptiveDatePicker(i18n.t("checks.asOf"), selection: Binding(
                         get: { CheckDates.date(cutoff) ?? Date() },
                         set: { cutoff = CheckDates.string($0) }
                     ), in: ...Date(), displayedComponents: .date)
                     .disabled(store.saving)
                 }
-                HStack {
+                AdaptiveStack {
                     if canReport {
                         Button {
                             Task { await exportReport() }
@@ -211,7 +224,7 @@ struct ChecksNativeView: View {
                             Label(i18n.t(exporting ? "common.exporting" : "checks.exportExcel"), systemImage: "square.and.arrow.up")
                         }
                         .disabled(exporting || !store.ready || store.loading || store.saving)
-                        Spacer()
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     Button(i18n.t("checks.refresh")) {
                         editing = nil
@@ -257,9 +270,9 @@ struct ChecksNativeView: View {
 
     private func checkRow(_ row: CheckRegisterItem) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            HStack(alignment: .firstTextBaseline) {
+            AdaptiveStack(alignment: .firstTextBaseline) {
                 Text(row.customerName ?? "—").font(.headline)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(AppFormat.money(row.amount)).font(.headline).monospacedDigit()
             }
             checkField("checks.checkNumber", row.reference)
@@ -267,9 +280,9 @@ struct ChecksNativeView: View {
             checkField("checks.invoice", row.invoiceRef)
             checkField("checks.received", CheckDisplay.received(row.createdAt, locale: i18n.language.locale))
             if editing == row.id {
-                DatePicker(i18n.t("checks.plannedDate"), selection: $plannedDate, displayedComponents: .date)
+                AdaptiveDatePicker(i18n.t("checks.plannedDate"), selection: $plannedDate, displayedComponents: .date)
                     .disabled(store.saving)
-                HStack {
+                AdaptiveStack {
                     Button(i18n.t("common.save")) {
                         Task {
                             if await store.saveDate(for: row, date: CheckDates.string(plannedDate)) { editing = nil }
@@ -392,11 +405,13 @@ private struct CheckDepositHistoryView: View {
                         Button {
                             selected = transfer
                         } label: {
-                            HStack {
+                            AdaptiveStack {
                                 Text(transfer.ref).font(.headline)
-                                Spacer()
-                                Text(AppFormat.money(transfer.amount)).monospacedDigit()
-                                Image(systemName: "chevron.right").font(.caption)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                HStack {
+                                    Text(AppFormat.money(transfer.amount)).monospacedDigit()
+                                    Image(systemName: "chevron.right").font(.caption)
+                                }
                             }
                         }
                         CheckTransferSummary(transfer: transfer)
@@ -405,14 +420,14 @@ private struct CheckDepositHistoryView: View {
                         }
                     }
                 }
-                HStack {
+                AdaptiveStack {
                     Button(i18n.t("common.prev")) { page -= 1 }.disabled(page <= 1 || loading)
-                    Spacer()
                     Text(i18n.t("checks.page", ["page": page, "total": max(1, (data.total + pageSize - 1) / pageSize)]))
                         .font(.caption)
-                    Spacer()
+                        .frame(maxWidth: .infinity)
                     Button(i18n.t("common.next")) { page += 1 }.disabled(page * pageSize >= data.total || loading)
                 }
+                .buttonStyle(.borderless)
             }
         }
         .listStyle(.insetGrouped)

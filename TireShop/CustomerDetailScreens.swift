@@ -78,6 +78,7 @@ struct CustomerDetailNativeView: View {
     @EnvironmentObject private var auth: AuthStore
     @EnvironmentObject private var i18n: I18nStore
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var textSize
 
     let id: String
     let fallbackName: String
@@ -174,7 +175,7 @@ struct CustomerDetailNativeView: View {
                             Text(item.title).tag(item)
                         }
                     }
-                    .pickerStyle(.segmented)
+                    .adaptivePickerStyle(compact: true)
                     .padding(Theme.Space.lg)
                     .background(Theme.background)
 
@@ -413,7 +414,11 @@ struct CustomerDetailNativeView: View {
                                 Task { await saveTags(tags.filter { $0 != tag }) }
                             } label: {
                                 Image(systemName: "xmark.circle")
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Remove \(tag)")
                             .disabled(savingTags)
                         }
                     }
@@ -421,7 +426,7 @@ struct CustomerDetailNativeView: View {
             }
 
             if canManageCustomers {
-                HStack {
+                AdaptiveStack {
                     TextField("Add tag", text: $newTag)
                         .textInputAutocapitalization(.never)
                     Button {
@@ -489,7 +494,7 @@ struct CustomerDetailNativeView: View {
                     .foregroundStyle(Theme.muted)
             } else {
                 ForEach(docs) { document in
-                    HStack(alignment: .top) {
+                    AdaptiveStack(alignment: .top) {
                         Button {
                             Task { await openDocument(document) }
                         } label: {
@@ -501,15 +506,18 @@ struct CustomerDetailNativeView: View {
                             }
                         }
                         .buttonStyle(.plain)
-
-                        Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
 
                         if canDeleteCustomers {
                             Button(role: .destructive) {
                                 deleteDocumentTarget = CustomerDocumentDeleteTarget(document: document)
                             } label: {
                                 Image(systemName: "trash")
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
                             }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Delete \(document.filename)")
                         }
                     }
                 }
@@ -549,7 +557,7 @@ struct CustomerDetailNativeView: View {
             } else {
                 ForEach(storefrontUsers) { user in
                     VStack(alignment: .leading, spacing: Theme.Space.sm) {
-                        HStack {
+                        AdaptiveStack {
                             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                                 Text(user.email)
                                     .fontWeight(.semibold)
@@ -557,14 +565,14 @@ struct CustomerDetailNativeView: View {
                                     .font(.caption)
                                     .foregroundStyle(Theme.muted)
                             }
-                            Spacer()
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             Text(user.active ? "Active" : "Inactive")
                                 .font(.caption)
                                 .fontWeight(.semibold)
                                 .foregroundStyle(user.active ? Theme.success : Theme.danger)
                         }
 
-                        HStack {
+                        AdaptiveStack {
                             if isLocked(user) {
                                 Button("Unlock") {
                                     Task { await unlockStorefrontUser(user) }
@@ -629,7 +637,7 @@ struct CustomerDetailNativeView: View {
             if let account, !account.openInvoices.isEmpty {
                 Section("Open Invoices") {
                     ForEach(account.openInvoices) { invoice in
-                        HStack {
+                        AdaptiveStack {
                             NavigationLink(value: AppRoute.saleDetail(invoice.sale.id)) {
                                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
                                     Text(invoice.ref ?? invoice.sale.ref ?? "Invoice")
@@ -638,8 +646,8 @@ struct CustomerDetailNativeView: View {
                                         .foregroundStyle(Theme.muted)
                                 }
                             }
-                            Spacer()
-                            VStack(alignment: .trailing, spacing: Theme.Space.xs) {
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            VStack(alignment: textSize.isAccessibilitySize ? .leading : .trailing, spacing: Theme.Space.xs) {
                                 Text(AppFormat.money(invoice.balance))
                                     .fontWeight(.semibold)
                                 if canCollectPayments && invoice.balance > 0 {
@@ -663,6 +671,7 @@ struct CustomerDetailNativeView: View {
                                 }
                             }
                         }
+                        .buttonStyle(.borderless)
                     }
                 }
             }
@@ -702,11 +711,9 @@ struct CustomerDetailNativeView: View {
 
     private func priceTierSection(_ customer: Customer) -> some View {
         Section {
-            Picker("Price tier", selection: $selectedTier) {
-                Text("No tier").tag("")
-                ForEach(priceTierOptions(for: customer)) { tier in
-                    Text(priceTierLabel(tier)).tag(tier.id)
-                }
+            FormOptionPicker(title: "Price tier", selection: $selectedTier,
+                             options: priceTierOptions(for: customer), id: \.id, placeholder: "No tier") {
+                priceTierLabel($0)
             }
             .disabled(!canManagePriceLevel || savingTier || priceTiers.isEmpty)
 
@@ -731,11 +738,9 @@ struct CustomerDetailNativeView: View {
 
     private func salespersonSection(_ customer: Customer) -> some View {
         Section {
-            Picker("Salesperson", selection: $selectedSalesperson) {
-                Text("Unassigned").tag("")
-                ForEach(salespersonOptionsForCustomer(customer)) { person in
-                    Text(salespersonLabel(person)).tag(person.id)
-                }
+            FormOptionPicker(title: "Salesperson", selection: $selectedSalesperson,
+                             options: salespersonOptionsForCustomer(customer), id: \.id, placeholder: "Unassigned") {
+                salespersonLabel($0)
             }
             .disabled(!canManageCustomers || savingSalesperson || salespersonOptions.isEmpty)
 
@@ -771,24 +776,26 @@ struct CustomerDetailNativeView: View {
                     ForEach(sales) { sale in
                         NavigationLink(value: AppRoute.saleDetail(sale.id)) {
                             VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                                HStack {
-                                    Text(sale.ref ?? "Sale")
-                                        .fontWeight(.semibold)
-                                    if sale.channel == "ONLINE" {
-                                        Text("online")
-                                            .font(.caption2)
+                                AdaptiveStack {
+                                    AdaptiveStack(spacing: Theme.Space.xs) {
+                                        Text(sale.ref ?? "Sale")
                                             .fontWeight(.semibold)
-                                            .padding(.horizontal, Theme.Space.xs)
-                                            .padding(.vertical, 2)
-                                            .background(Theme.primary.opacity(0.12))
-                                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
+                                        if sale.channel == "ONLINE" {
+                                            Text("online")
+                                                .font(.caption2)
+                                                .fontWeight(.semibold)
+                                                .padding(.horizontal, Theme.Space.xs)
+                                                .padding(.vertical, 2)
+                                                .background(Theme.primary.opacity(0.12))
+                                                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
+                                        }
                                     }
-                                    Spacer()
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                     Text(AppFormat.money(sale.total))
                                 }
-                                HStack {
+                                AdaptiveStack {
                                     Text(sale.status.capitalized)
-                                    Spacer()
+                                        .frame(maxWidth: .infinity, alignment: .leading)
                                     Text(AppFormat.shortDate(sale.createdAt))
                                 }
                                 .font(.caption)
@@ -858,12 +865,12 @@ struct CustomerDetailNativeView: View {
             } else {
                 ForEach(interactions) { interaction in
                     VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                        HStack {
+                        AdaptiveStack {
                             Text(CustomerCrmLabels.interaction(interaction.type))
                                 .font(.caption)
                                 .fontWeight(.semibold)
                                 .foregroundStyle(Theme.primary)
-                            Spacer()
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             Text(AppFormat.dateTime(interaction.occurredAt))
                                 .font(.caption)
                                 .foregroundStyle(Theme.muted)
@@ -902,16 +909,14 @@ struct CustomerDetailNativeView: View {
         Section {
             if canManageCrm {
                 TextField("Title", text: $followUpTitle)
-                DatePicker("Due", selection: $followUpDueAt, displayedComponents: [.date, .hourAndMinute])
+                AdaptiveDatePicker("Due", selection: $followUpDueAt, displayedComponents: [.date, .hourAndMinute])
                 TextField("Note", text: $followUpNote, axis: .vertical)
                     .lineLimit(1...3)
 
                 if !assignableUsers.isEmpty {
-                    Picker("Assignee", selection: $followUpAssignee) {
-                        Text("Unassigned").tag("")
-                        ForEach(assignableUsers) { user in
-                            Text(user.fullName).tag(user.id)
-                        }
+                    FormOptionPicker(title: "Assignee", selection: $followUpAssignee,
+                                     options: assignableUsers, id: \.id, placeholder: "Unassigned") {
+                        $0.fullName
                     }
                 }
 
@@ -929,10 +934,10 @@ struct CustomerDetailNativeView: View {
             } else {
                 ForEach(followUps) { followUp in
                     VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                        HStack {
+                        AdaptiveStack {
                             Text(followUp.title)
                                 .fontWeight(.semibold)
-                            Spacer()
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             Text(CustomerCrmLabels.status(followUp.status))
                                 .font(.caption)
                                 .foregroundStyle(followUp.status == "OPEN" ? Color.orange : Theme.muted)
@@ -951,7 +956,7 @@ struct CustomerDetailNativeView: View {
                                 .foregroundStyle(Theme.muted)
                         }
                         if canManageCrm {
-                            HStack {
+                            AdaptiveStack {
                                 if followUp.status == "OPEN" {
                                     Button("Complete") {
                                         Task { await setFollowUp(followUp, status: "DONE") }

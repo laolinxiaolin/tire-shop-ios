@@ -81,7 +81,7 @@ struct CustomerRelationsNativeView: View {
                     Text(item.title).tag(item)
                 }
             }
-            .pickerStyle(.segmented)
+            .adaptivePickerStyle()
             .padding(Theme.Space.lg)
             .background(Theme.background)
 
@@ -125,35 +125,31 @@ private struct CrmFollowUpsView: View {
     private var loading: Bool { followUpPages.loading }
 
     var body: some View {
-        VStack(spacing: 0) {
+        ScrollView {
             controls
-
-            Group {
-                if loading && items.isEmpty {
-                    LoadingView(label: "Loading...")
-                } else if let errorMessage = followUpPages.errorMessage ?? errorMessage, items.isEmpty {
-                    RetryView(message: errorMessage) { Task { await load() } }
-                } else if items.isEmpty {
-                    EmptyStateView(text: "No follow-ups found.")
-                } else {
-                    ScrollView {
-                        LazyVStack(spacing: Theme.Space.sm) {
-                            ForEach(items) { followUp in
-                                CrmFollowUpRow(followUp: followUp, canManage: canManage) { status in
-                                    Task { await setStatus(followUp.id, status: status) }
-                                }
-                            }
-                            if let errorMessage {
-                                Text(errorMessage).font(.caption).foregroundStyle(Theme.danger)
-                            }
-                            PagedListFooter(store: followUpPages)
+            if loading && items.isEmpty {
+                LoadingView(label: "Loading...")
+            } else if let errorMessage = followUpPages.errorMessage ?? errorMessage, items.isEmpty {
+                RetryView(message: errorMessage) { Task { await load() } }
+            } else if items.isEmpty {
+                EmptyStateView(text: "No follow-ups found.")
+            } else {
+                LazyVStack(spacing: Theme.Space.sm) {
+                    ForEach(items) { followUp in
+                        CrmFollowUpRow(followUp: followUp, canManage: canManage) { status in
+                            Task { await setStatus(followUp.id, status: status) }
                         }
-                        .padding(Theme.Space.lg)
                     }
-                    .refreshable { await load() }
+                    if let errorMessage {
+                        Text(errorMessage).font(.caption).foregroundStyle(Theme.danger)
+                    }
+                    PagedListFooter(store: followUpPages)
                 }
+                .padding(.horizontal, Theme.Space.lg)
+                .padding(.bottom, Theme.Space.lg)
             }
         }
+        .refreshable { await load() }
         .task {
             if items.isEmpty { await load() }
         }
@@ -164,23 +160,10 @@ private struct CrmFollowUpsView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: Theme.Space.sm) {
                     ForEach(FollowUpFilter.allCases) { option in
-                        Button {
+                        CompactFilterChip(title: option.title, selected: filter == option) {
                             guard filter != option else { return }
                             filter = option
                             Task { await load() }
-                        } label: {
-                            Text(option.title)
-                                .font(.caption)
-                                .fontWeight(.semibold)
-                                .padding(.horizontal, Theme.Space.md)
-                                .padding(.vertical, 7)
-                                .background(filter == option ? Theme.primary : Theme.card)
-                                .foregroundStyle(filter == option ? Theme.primaryText : Theme.text)
-                                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: Theme.Radius.sm)
-                                        .stroke(filter == option ? Theme.primary : Theme.border)
-                                )
                         }
                     }
                 }
@@ -235,7 +218,7 @@ private struct CrmFollowUpRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            HStack(alignment: .top, spacing: Theme.Space.md) {
+            AdaptiveStack(alignment: .top, spacing: Theme.Space.md) {
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
                     Text(followUp.title)
                         .font(.body)
@@ -248,8 +231,7 @@ private struct CrmFollowUpRow: View {
                             .foregroundStyle(Theme.muted)
                     }
                 }
-
-                Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 if overdue {
                     Text("Overdue")
@@ -272,16 +254,17 @@ private struct CrmFollowUpRow: View {
                 }
             }
 
-            HStack {
-                if let customer = followUp.customer {
-                    NavigationLink(value: AppRoute.customerDetail(id: customer.id, name: customer.name)) {
-                        Text(customer.company ?? customer.name)
+            AdaptiveStack {
+                Group {
+                    if let customer = followUp.customer {
+                        NavigationLink(value: AppRoute.customerDetail(id: customer.id, name: customer.name)) {
+                            Text(customer.company ?? customer.name)
+                        }
+                    } else {
+                        Text("No customer")
                     }
-                } else {
-                    Text("No customer")
                 }
-
-                Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
                 Text(AppFormat.dateTime(followUp.dueAt))
             }
             .font(.subheadline)
@@ -292,7 +275,7 @@ private struct CrmFollowUpRow: View {
                 .foregroundStyle(Theme.muted)
 
             if canManage && followUp.status == "OPEN" {
-                HStack(spacing: Theme.Space.sm) {
+                AdaptiveStack(spacing: Theme.Space.sm) {
                     Button("Complete") { onStatus("DONE") }
                         .buttonStyle(.borderedProminent)
                     Button("Cancel") { onStatus("CANCELLED") }
@@ -391,21 +374,21 @@ private struct AtRiskCustomerRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            HStack(alignment: .firstTextBaseline) {
+            AdaptiveStack(alignment: .firstTextBaseline) {
                 NavigationLink(value: AppRoute.customerDetail(id: customer.id, name: customer.name)) {
                     Text(customer.company ?? customer.name)
                         .font(.body)
                         .fontWeight(.semibold)
                 }
-                Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
                 Text(AppFormat.money(customer.lifetimeSpend))
                     .font(.subheadline)
                     .fontWeight(.semibold)
             }
 
-            HStack {
+            AdaptiveStack {
                 Text(customer.company == nil ? "Customer" : customer.name)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(customer.lastPurchaseAt == nil ? "Never purchased" : AppFormat.shortDate(customer.lastPurchaseAt))
             }
             .font(.subheadline)
@@ -416,7 +399,7 @@ private struct AtRiskCustomerRow: View {
                 .foregroundStyle(Theme.muted)
 
             if canManage {
-                HStack(spacing: Theme.Space.sm) {
+                AdaptiveStack(spacing: Theme.Space.sm) {
                     Button("Log call") { onLogCall() }
                         .buttonStyle(.bordered)
                     if let onEmail {
@@ -536,11 +519,11 @@ private struct CrmTemplatesView: View {
                     List {
                         ForEach(templates) { template in
                             VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                                HStack {
+                                AdaptiveStack {
                                     Text(template.name)
                                         .font(.body)
                                         .fontWeight(.semibold)
-                                    Spacer()
+                                        .frame(maxWidth: .infinity, alignment: .leading)
                                     if !template.active {
                                         Text("Inactive")
                                             .font(.caption2)
@@ -550,10 +533,9 @@ private struct CrmTemplatesView: View {
                                 Text(template.subject)
                                     .font(.subheadline)
                                     .foregroundStyle(Theme.muted)
-                                    .lineLimit(1)
 
                                 if canManage {
-                                    HStack(spacing: Theme.Space.sm) {
+                                    AdaptiveStack(spacing: Theme.Space.sm) {
                                         Button("Edit") {
                                             editing = TemplateEditorTarget(template: template, id: template.id)
                                         }

@@ -2,6 +2,67 @@ import XCTest
 @testable import TireShop
 
 final class APIClientTests: XCTestCase {
+    private func responseClient() -> APIClient {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ResponseProtocol.self]
+        return APIClient(session: URLSession(configuration: configuration))
+    }
+
+    func testCancellationDuringDecodeDiscardsReadsButKeepsConfirmedWrites() async throws {
+        let client = responseClient()
+        let read = Task<CancellingResponse, Error> { try await client.request("/fixture") }
+        do {
+            _ = try await read.value
+            XCTFail("A cancelled search must not return a stale result.")
+        } catch is CancellationError {}
+
+        let write = Task<CancellingResponse, Error> { try await client.request("/fixture", method: "POST") }
+        _ = try await write.value
+        XCTAssertTrue(write.isCancelled)
+    }
+
+    func testJSONAndRawDataPreserveValidationMessagesAndCode() async throws {
+        let client = responseClient()
+        for raw in [true, false] {
+            do {
+                if raw {
+                    _ = try await client.data("/invalid")
+                } else {
+                    let _: EmptyResponse = try await client.request("/invalid")
+                }
+                XCTFail("Validation failures must throw even for empty responses.")
+            } catch let error as APIError {
+                XCTAssertEqual(error.status, 422)
+                XCTAssertEqual(error.message, "Invalid size, Missing quantity")
+                XCTAssertEqual(error.code, "INVALID_INPUT")
+            }
+        }
+    }
+
+    func testUnauthorizedHandlingRespectsNoAuthBounceAndDownloadFailure() async throws {
+        let client = responseClient()
+        client.token = "fixture"
+        do {
+            _ = try await client.data("/expired", noAuthBounce: true)
+            XCTFail("Expected server rejection.")
+        } catch let error as APIError {
+            XCTAssertEqual(error.status, 401)
+            XCTAssertEqual(error.message, "Rejected")
+            XCTAssertEqual(error.code, "EXPIRED")
+        }
+        XCTAssertEqual(client.token, "fixture")
+
+        do {
+            _ = try await client.download("/expired", fileName: "receipt.pdf")
+            XCTFail("An error body must not become a download.")
+        } catch let error as APIError {
+            XCTAssertEqual(error.status, 401)
+            XCTAssertEqual(error.message, "Session expired. Please sign in again.")
+            XCTAssertNil(error.code)
+        }
+        XCTAssertNil(client.token)
+    }
+
     func testSaleSalespersonAssignmentUsesPostAndReturnsUpdatedSale() async throws {
         let api = makeSalespersonAPI(expectedSalesperson: "employee-2")
         let sale = try await api.assignSalesperson(
@@ -141,6 +202,44 @@ final class APIClientTests: XCTestCase {
             XCTAssertEqual(result.totalDue, 25)
         }
     }
+}
+
+/// Reproduce a task being cancelled during synchronous decoding without a timed race.
+private struct CancellingResponse: Decodable {
+    init(from decoder: Decoder) throws {
+        withUnsafeCurrentTask { $0?.cancel() }
+    }
+}
+
+private final class ResponseProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let (status, body): (Int, String)
+        switch request.url?.path {
+        case "/api/fixture":
+            (status, body) = (200, "{}")
+        case "/api/invalid":
+            (status, body) = (422, #"{"message":["Invalid size","Missing quantity"],"code":" INVALID_INPUT "}"#)
+        case "/api/expired":
+            (status, body) = (401, #"{"message":"Rejected","code":"EXPIRED"}"#)
+        default:
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        guard let url = request.url,
+              let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil,
+                                             headerFields: ["Content-Type": "application/json"]) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
 
 private final class InvoicePDFProtocol: URLProtocol {

@@ -3,6 +3,125 @@ import XCTest
 
 @MainActor
 final class AppNavigationModelTests: XCTestCase {
+    func testHiddenPinDoesNotConsumeTheLastVisibleSlot() throws {
+        let defaults = try tabDefaults()
+        let tabs = TabsStore(defaults: defaults)
+        let auth = makeAuth(permissions: ["dashboard.view", "sales.view", "inventory.view", "customers.view"])
+        tabs.setPinned(["dashboard", "sales", "employees", "inventory"])
+        XCTAssertEqual(tabs.visiblePinned(auth: auth).map(\.key), ["dashboard", "sales", "inventory"])
+
+        tabs.toggle(try XCTUnwrap(DestinationRegistry.destination(for: "users")), auth: auth)
+        XCTAssertEqual(tabs.pinned, ["dashboard", "sales", "employees", "inventory"])
+        tabs.toggle(try XCTUnwrap(DestinationRegistry.destination(for: "customers")), auth: auth)
+        let expected = ["dashboard", "sales", "inventory", "customers"]
+        XCTAssertEqual(tabs.pinned, expected)
+
+        tabs.toggle(try XCTUnwrap(DestinationRegistry.destination(for: "notifications")), auth: auth)
+        XCTAssertEqual(tabs.pinned, expected, "A full, visible tab bar must keep its existing pins.")
+        XCTAssertEqual(TabsStore(defaults: defaults).pinned, expected)
+    }
+
+    func testUnpinningLastTabPersistsAnEmptyTabBar() throws {
+        let defaults = try tabDefaults()
+        let tabs = TabsStore(defaults: defaults)
+        let auth = makeAuth(permissions: [])
+        tabs.setPinned(["notifications"])
+        tabs.toggle(try XCTUnwrap(DestinationRegistry.destination(for: "notifications")), auth: auth)
+
+        XCTAssertTrue(TabsStore(defaults: defaults).pinned.isEmpty)
+        defaults.set(try JSONEncoder().encode(["retired-module"]), forKey: "ts_tabs")
+        XCTAssertEqual(TabsStore(defaults: defaults).pinned, DestinationRegistry.defaultPinned)
+    }
+
+    func testDirectorySearchUsesLocalizedGroupsAndTitlesWithinPermissions() {
+        let savedLanguage = UserDefaults.standard.object(forKey: "ts_lang")
+        defer { UserDefaults.standard.set(savedLanguage, forKey: "ts_lang") }
+        let i18n = I18nStore()
+        i18n.setLanguage(.zh)
+        let auth = makeAuth(permissions: ["customers.view", "orders.manage", "paymentapps.view", "inventory.view"])
+        func keys(_ search: String) -> [String] {
+            DestinationRegistry.groups(auth: auth, search: search, using: i18n).flatMap { $0.1.map(\.key) }
+        }
+
+        XCTAssertEqual(keys("  客户  "), ["customers"])
+        XCTAssertEqual(keys("CuSTomER"), ["customers"])
+        XCTAssertEqual(keys("业务"), ["inventory", "stockAdjustments", "customers"])
+        XCTAssertEqual(keys("财务"), ["money"])
+        XCTAssertEqual(keys("Finance"), ["money"])
+        XCTAssertTrue(keys("Web Orders").isEmpty, "Orders also require the all-sales permission.")
+        XCTAssertEqual(keys("  "), DestinationRegistry.visibleDestinations(auth: auth).map(\.key))
+    }
+
+    func testProgrammaticJumpToCustomPinPreservesMoreDetail() {
+        let navigation = AppNavigationModel()
+        let pins = ["sales", "checks"]
+        navigation.sanitize(visibleDestinationKeys: ["sales", "checks", "employees"], pinnedKeys: pins)
+        navigation.selectDestination("employees")
+        navigation.append(.employeeDetail("employee-1"), to: AppNavigationModel.moreKey)
+
+        navigation.showChecks()
+        XCTAssertEqual(navigation.compactTab(pinnedKeys: pins), "checks")
+        navigation.selectCompactTab(AppNavigationModel.moreKey)
+        XCTAssertEqual(navigation.activeDestinationKey, "employees")
+        XCTAssertEqual(navigation.path(for: AppNavigationModel.moreKey).wrappedValue,
+                       [.module("employees"), .employeeDetail("employee-1")])
+    }
+
+    func testPinningAndUnpinningActiveMoreModuleKeepsOneDetailStack() {
+        let navigation = AppNavigationModel()
+        let visible: Set<String> = ["sales", "employees"]
+        let more = navigation.path(for: AppNavigationModel.moreKey)
+        navigation.sanitize(visibleDestinationKeys: visible, pinnedKeys: ["sales"])
+        navigation.selectDestination("employees")
+        navigation.append(.employeeDetail("employee-1"), to: "employees")
+        navigation.selectCompactTab("sales")
+        navigation.selectCompactTab(AppNavigationModel.moreKey)
+
+        navigation.sanitize(visibleDestinationKeys: visible, pinnedKeys: ["sales", "employees"])
+        XCTAssertEqual(navigation.selectedDestinationKey, "employees")
+        XCTAssertTrue(more.wrappedValue.isEmpty)
+        XCTAssertEqual(navigation.path(for: "employees").wrappedValue, [.employeeDetail("employee-1")])
+
+        navigation.sanitize(visibleDestinationKeys: visible, pinnedKeys: ["sales"])
+        XCTAssertEqual(navigation.compactTab(pinnedKeys: ["sales"]), AppNavigationModel.moreKey)
+        XCTAssertEqual(more.wrappedValue, [.module("employees"), .employeeDetail("employee-1")])
+        more.wrappedValue.removeLast()
+        XCTAssertTrue(navigation.path(for: "employees").wrappedValue.isEmpty)
+    }
+
+    func testPermissionLossSelectsFirstVisiblePinThenFirstAvailableModule() {
+        let navigation = AppNavigationModel(selectedDestinationKey: "inventory")
+        let pins = ["users", "customers", "sales"]
+        navigation.rememberInventoryItem("sku-1")
+        navigation.append(.skuDetail("sku-1"), to: "inventory")
+
+        navigation.sanitize(visibleDestinationKeys: ["dashboard", "sales", "customers"], pinnedKeys: pins)
+        XCTAssertEqual(navigation.activeDestinationKey, "customers")
+        XCTAssertNil(navigation.selectedInventoryID)
+        XCTAssertTrue(navigation.path(for: "inventory").wrappedValue.isEmpty)
+
+        navigation.sanitize(visibleDestinationKeys: ["approvals", "notifications"], pinnedKeys: pins)
+        XCTAssertEqual(navigation.activeDestinationKey, "notifications")
+        XCTAssertEqual(navigation.path(for: AppNavigationModel.moreKey).wrappedValue, [.module("notifications")])
+    }
+
+    func testPermissionLossPopsNestedModuleAndItsDetailsBackToProfile() {
+        let navigation = AppNavigationModel(selectedDestinationKey: "sales")
+        let path = navigation.path(for: "sales")
+        let original: [AppRoute] = [
+            .profile,
+            .module("customerAnalytics"),
+            .customerAnalyticsDetail(customerId: "customer-1", query: .init())
+        ]
+        path.wrappedValue = original
+        navigation.sanitize(visibleDestinationKeys: ["sales", "customerAnalytics"])
+        XCTAssertEqual(path.wrappedValue, original)
+
+        navigation.sanitize(visibleDestinationKeys: ["sales"])
+        XCTAssertEqual(path.wrappedValue, [.profile])
+        XCTAssertEqual(navigation.activeDestinationKey, "sales")
+    }
+
     func testSwitchingPinnedTabsPreservesMoreWorkflow() {
         let navigation = AppNavigationModel()
         navigation.selectDestination("employees")
@@ -132,4 +251,19 @@ final class AppNavigationModelTests: XCTestCase {
         XCTAssertFalse(BrowsingWorkspaceLayout.usesSplitView(width: 1_200, horizontalSizeClass: .compact))
     }
 
+    private func tabDefaults() throws -> UserDefaults {
+        let suite = "AppNavigationModelTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        return defaults
+    }
+
+    private func makeAuth(permissions: [String]) -> AuthStore {
+        let auth = AuthStore(api: APIClient(session: URLSession(configuration: .ephemeral)))
+        auth.user = SessionUser(
+            id: "staff", email: "staff@example.invalid", fullName: "Staff", roleId: "staff", roleName: "Staff",
+            homeWarehouse: nil, isAdmin: false, permissions: permissions, approvalPermissions: [], mfaMethod: nil
+        )
+        return auth
+    }
 }

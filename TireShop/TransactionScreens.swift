@@ -241,6 +241,7 @@ struct NewQuoteNativeView: View {
             } label: {
                 HStack {
                     Text("Select customer")
+                        .multilineTextAlignment(.leading)
                     Spacer()
                     Image(systemName: "chevron.right")
                         .font(.footnote.weight(.semibold))
@@ -319,13 +320,7 @@ struct NewQuoteNativeView: View {
             Button {
                 quote.setFulfillment(method)
             } label: {
-                HStack(spacing: 8) {
-                    SaleFulfillmentBadge(fulfillment: method)
-                    if quote.fulfillment == method {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(method.badgeForeground)
-                    }
-                }
+                fulfillmentChoice(method)
                 .padding(8)
                 .background(quote.fulfillment == method ? method.badgeBackground : Color.clear)
                 .clipShape(RoundedRectangle(cornerRadius: 12))
@@ -339,6 +334,30 @@ struct NewQuoteNativeView: View {
             .buttonStyle(.plain)
             .accessibilityLabel(i18n.t(method.titleKey))
             .accessibilityAddTraits(quote.fulfillment == method ? .isSelected : [])
+        }
+    }
+
+    @ViewBuilder
+    private func fulfillmentChoice(_ method: SaleFulfillment) -> some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                HStack {
+                    Image(systemName: method.symbol)
+                    Spacer()
+                    if quote.fulfillment == method { Image(systemName: "checkmark.circle.fill") }
+                }
+                Text(i18n.t(method.titleKey))
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(method.badgeForeground)
+        } else {
+            HStack(spacing: Theme.Space.sm) {
+                SaleFulfillmentBadge(fulfillment: method)
+                if quote.fulfillment == method {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(method.badgeForeground)
+                }
+            }
         }
     }
 
@@ -520,27 +539,33 @@ struct NewQuoteNativeView: View {
                         .font(.caption)
                     }
 
-                    HStack(spacing: Theme.Space.md) {
-                        Stepper("Qty \(line.qty)", value: Binding(
-                            get: { line.qty },
-                            set: { quote.updateQty(line.id, qty: $0) }
-                        ), in: 1...maximumQuantity(for: line))
+                    AdaptiveStack(spacing: Theme.Space.md, stacked: dynamicTypeSize >= .xxLarge) {
+                        Text("Qty \(line.qty)")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .accessibilityHidden(true)
+                        HStack(spacing: Theme.Space.md) {
+                            Stepper("Qty \(line.qty)", value: Binding(
+                                get: { line.qty },
+                                set: { quote.updateQty(line.id, qty: $0) }
+                            ), in: 1...maximumQuantity(for: line))
+                            .labelsHidden()
 
-                        Divider()
-                            .frame(height: 28)
+                            Divider()
+                                .frame(height: 28)
 
-                        Button(role: .destructive) {
-                            priceDrafts.removeValue(forKey: line.id)
-                            quote.removeLine(line.id)
-                        } label: {
-                            Image(systemName: "trash")
-                                .font(.body.weight(.semibold))
-                                .frame(width: 44, height: 44)
-                                .background(Theme.danger.opacity(0.1), in: RoundedRectangle(cornerRadius: Theme.Radius.md))
+                            Button(role: .destructive) {
+                                priceDrafts.removeValue(forKey: line.id)
+                                quote.removeLine(line.id)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.body.weight(.semibold))
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .background(Theme.danger.opacity(0.1), in: RoundedRectangle(cornerRadius: Theme.Radius.md))
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(Theme.danger)
+                            .accessibilityLabel("Remove \(line.description)")
                         }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(Theme.danger)
-                        .accessibilityLabel("Remove \(line.description)")
                     }
 
                 }
@@ -549,7 +574,7 @@ struct NewQuoteNativeView: View {
                 Divider()
             }
 
-            pickerActionsLayout {
+            AdaptiveStack(spacing: Theme.Space.md, stacked: dynamicTypeSize >= .xLarge) {
                 Button {
                     openPicker(.tire)
                 } label: {
@@ -566,12 +591,6 @@ struct NewQuoteNativeView: View {
                 }
             }
         }
-    }
-
-    private var pickerActionsLayout: AnyLayout {
-        dynamicTypeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.Space.sm))
-            : AnyLayout(HStackLayout(spacing: Theme.Space.md))
     }
 
     private func openPicker(_ destination: PickerDestination) {
@@ -617,23 +636,24 @@ struct NewQuoteNativeView: View {
             }
 
             if auth.user?.isAdmin == true {
-                HStack {
+                AdaptiveStack {
                     Text(i18n.t("newQuote.taxRateLabel"))
-                    Spacer()
-                    TextField(i18n.t("newQuote.taxRateLabel"), text: Binding(
-                        get: { taxRateDraft ?? SaleTaxPercentage.text(quote.effectiveTaxRate) },
-                        set: { text in
-                            guard let percent = SaleTaxPercentage.parseInput(text) else { return }
-                            taxRateDraft = text
-                            quote.setTaxRate(percent, isAdmin: auth.user?.isAdmin == true)
-                        }
-                    ))
-                    .keyboardType(.decimalPad)
-                    .focused($focusedField, equals: .taxRate)
-                    .multilineTextAlignment(.trailing)
-                    .frame(width: 105)
-                    .accessibilityLabel(i18n.t("newQuote.taxRateLabel"))
-                    Text("%")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    HStack(spacing: Theme.Space.xs) {
+                        TextField(i18n.t("newQuote.taxRateLabel"), text: Binding(
+                            get: { taxRateDraft ?? SaleTaxPercentage.text(quote.effectiveTaxRate) },
+                            set: { text in
+                                guard let percent = SaleTaxPercentage.parseInput(text) else { return }
+                                taxRateDraft = text
+                                quote.setTaxRate(percent, isAdmin: auth.user?.isAdmin == true)
+                            }
+                        ))
+                        .keyboardType(.decimalPad)
+                        .focused($focusedField, equals: .taxRate)
+                        .multilineTextAlignment(.trailing)
+                        .accessibilityLabel(i18n.t("newQuote.taxRateLabel"))
+                        Text("%")
+                    }
                 }
             } else {
                 RowLine(title: i18n.t("newQuote.taxRate", [
@@ -666,7 +686,7 @@ struct NewQuoteNativeView: View {
             .foregroundStyle(Theme.text)
             .accessibilityElement(children: .combine)
 
-            HStack {
+            AdaptiveStack {
                 TextField("Round total", text: $roundTarget)
                     .keyboardType(.decimalPad)
                     .focused($focusedField, equals: .roundTarget)
@@ -1672,6 +1692,17 @@ struct SkuFormNativeView: View {
     }
 }
 
+extension StockAdjustmentValue {
+    /// The single-item form takes a positive magnitude and a separate direction.
+    static func preview(quantity: String, adding: Bool, onHand: Int) -> (delta: Int, resulting: Int)? {
+        if quantity.isEmpty { return (0, onHand) }
+        guard let units = Int(quantity), units > 0 else { return nil }
+        let delta = adding ? units : -units
+        let result = onHand.addingReportingOverflow(delta)
+        return result.overflow ? nil : (delta, result.partialValue)
+    }
+}
+
 struct AdjustStockNativeView: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var auth: AuthStore
@@ -1713,25 +1744,26 @@ struct AdjustStockNativeView: View {
         currentInventory?.qtyReserved ?? 0
     }
 
-    private var delta: Int {
-        guard let raw = Int(quantity), raw > 0 else { return 0 }
-        return sign * raw
-    }
-
-    private var resulting: Int {
-        current + delta
+    private var preview: (delta: Int, resulting: Int)? {
+        StockAdjustmentValue.preview(quantity: quantity, adding: sign == 1, onHand: current)
     }
 
     var body: some View {
+        let adjustment = preview
+        let validAdjustment = adjustment.map { $0.delta != 0 && $0.resulting >= reserved } ?? false
         Form {
             Section {
                 RowLine(title: "\(sku.brand) \(sku.model)", subtitle: "\(sku.size) - \(sku.sku)")
                 RowLine(title: "On hand", trailing: "\(current)")
                 RowLine(title: "Reserved", trailing: "\(reserved)")
                 RowLine(title: "Unit cost", trailing: currentInventory.map { AppFormat.money($0.unitCost) } ?? "—")
-                RowLine(title: "Change", trailing: delta > 0 ? "+\(delta)" : "\(delta)")
-                RowLine(title: "Resulting", trailing: "\(resulting)")
-                if resulting < reserved {
+                RowLine(title: "Change", trailing: adjustment.map { $0.delta > 0 ? "+\($0.delta)" : "\($0.delta)" } ?? "—")
+                RowLine(title: "Resulting", trailing: adjustment.map { String($0.resulting) } ?? "—")
+                if adjustment == nil {
+                    Text("Enter a valid positive whole quantity.")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.danger)
+                } else if let adjustment, adjustment.resulting < reserved {
                     Text("\(reserved) reserved units must remain at this warehouse.")
                         .font(.footnote)
                         .foregroundStyle(Theme.danger)
@@ -1749,11 +1781,8 @@ struct AdjustStockNativeView: View {
                     Text(warehouseError ?? "No active warehouses are available.")
                         .foregroundStyle(Theme.danger)
                 } else {
-                    Picker("Location", selection: $location) {
-                        ForEach(warehouses) { warehouse in
-                            Text("\(warehouse.code) — \(warehouse.name)")
-                                .tag(warehouse.code)
-                        }
+                    FormOptionPicker(title: "Location", selection: $location, options: warehouses, id: \.code) {
+                        "\($0.code) — \($0.name)"
                     }
                 }
             }
@@ -1763,7 +1792,7 @@ struct AdjustStockNativeView: View {
                     Text("Add").tag(1)
                     Text("Remove").tag(-1)
                 }
-                .pickerStyle(.segmented)
+                .adaptivePickerStyle()
 
                 TextField("Quantity", text: $quantity)
                     .keyboardType(.numberPad)
@@ -1789,8 +1818,7 @@ struct AdjustStockNativeView: View {
                     Task { await apply() }
                 }
                 .disabled(
-                    delta == 0
-                        || resulting < reserved
+                    !validAdjustment
                         || !warehouses.contains(where: { $0.code == location })
                         || !auth.canActOrRequest("inventory.adjust")
                         || saving
@@ -1832,12 +1860,15 @@ struct AdjustStockNativeView: View {
             guard warehouses.contains(where: { $0.code == location }) else {
                 throw APIError(status: 0, message: "Select an active warehouse first.")
             }
-            guard resulting >= reserved else {
+            guard let adjustment = preview, adjustment.delta != 0 else {
+                throw APIError(status: 0, message: "Enter a valid positive whole quantity.")
+            }
+            guard adjustment.resulting >= reserved else {
                 throw APIError(status: 0, message: "Reserved units cannot be removed.")
             }
             let result = try await InventoryAPI().adjust(
                 id: sku.id,
-                delta: delta,
+                delta: adjustment.delta,
                 reason: reason,
                 location: location,
                 note: note.nilIfBlank
@@ -1899,13 +1930,18 @@ struct TapToPayLaunchAnnouncementView: View {
     let canManageSettings: Bool
     let onDone: () -> Void
 
+    @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.verticalSizeClass) private var height
+    private var scrollActions: Bool { textSize.isAccessibilitySize || height == .compact }
+
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: Theme.Space.xl) {
                     VStack(alignment: .leading, spacing: Theme.Space.md) {
                         Image(systemName: "wave.3.right.circle.fill")
-                            .font(.system(size: 56, weight: .semibold))
+                            .font(.largeTitle.weight(.semibold))
+                            .imageScale(.large)
                             .foregroundStyle(Theme.primary)
 
                         Text("Tap to Pay on iPhone is available for checkout")
@@ -1952,17 +1988,11 @@ struct TapToPayLaunchAnnouncementView: View {
                     }
                 }
                 .padding(Theme.Space.xl)
+                if scrollActions { acknowledgment }
             }
             .background(Theme.background)
             .safeAreaInset(edge: .bottom) {
-                VStack(spacing: Theme.Space.sm) {
-                    PrimaryButton(title: "I understand", action: onDone)
-                    Text("This message appears once for payment-enabled users.")
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
-                }
-                .padding(Theme.Space.lg)
-                .background(.ultraThinMaterial)
+                if !scrollActions { acknowledgment }
             }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -1970,6 +2000,17 @@ struct TapToPayLaunchAnnouncementView: View {
                 }
             }
         }
+    }
+
+    private var acknowledgment: some View {
+        VStack(spacing: Theme.Space.sm) {
+            PrimaryButton(title: "I understand", action: onDone)
+            Text("This message appears once for payment-enabled users.")
+                .font(.caption)
+                .foregroundStyle(Theme.muted)
+        }
+        .padding(Theme.Space.lg)
+        .background(.ultraThinMaterial)
     }
 }
 
@@ -1985,7 +2026,8 @@ struct TapToPayEducationView: View {
             Section {
                 VStack(alignment: .leading, spacing: Theme.Space.md) {
                     Image(systemName: "wave.3.right.circle.fill")
-                        .font(.system(size: 44, weight: .semibold))
+                        .font(.largeTitle.weight(.semibold))
+                        .imageScale(.large)
                         .foregroundStyle(Theme.primary)
 
                     Text("Tap to Pay on iPhone")
@@ -2096,11 +2138,11 @@ private struct TapToPayInfoRow: View {
     var tint = Theme.primary
 
     var body: some View {
-        HStack(alignment: .top, spacing: Theme.Space.md) {
+        AdaptiveStack(alignment: .top, spacing: Theme.Space.md) {
             Image(systemName: systemImage)
                 .font(.title3)
                 .foregroundStyle(tint)
-                .frame(width: 28)
+                .frame(minWidth: 28)
 
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 Text(title)
@@ -2331,6 +2373,8 @@ struct TapToPayChargeSelection {
 
 struct TapToPayNativeView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.verticalSizeClass) private var height
     @EnvironmentObject private var auth: AuthStore
     @ObservedObject private var terminal = TapToPayTerminalController.shared
     @State private var emailInvoice: SaleInvoice?
@@ -2352,6 +2396,7 @@ struct TapToPayNativeView: View {
     private var invoiceIsProcessing: Bool { terminal.isProcessing(invoiceId: invoiceId) }
     private var preflight: ChargePreflight? { chargeSelection.preflight }
     private var hasWarnings: Bool { (preflight?.warnings.isEmpty ?? true) == false }
+    private var scrollActions: Bool { textSize.isAccessibilitySize || height == .compact }
 
     var body: some View {
         AsyncContentView(load: loadIntent) { intent in
@@ -2435,7 +2480,7 @@ struct TapToPayNativeView: View {
                 }
 
                 Section("Status") {
-                    HStack(alignment: .top, spacing: Theme.Space.md) {
+                    AdaptiveStack(alignment: .top, spacing: Theme.Space.md) {
                         if invoiceIsProcessing {
                             ProgressView()
                         } else {
@@ -2513,10 +2558,25 @@ struct TapToPayNativeView: View {
                         }
                     }
                 }
+                if scrollActions {
+                    Section {
+                        chargeBar(intent: intent)
+                            .buttonStyle(.plain)
+                            .listRowInsets(EdgeInsets())
+                    }
+                }
             }
             .listStyle(.insetGrouped)
+            .scrollDismissesKeyboard(.interactively)
             .safeAreaInset(edge: .bottom) {
-                chargeBar(intent: intent)
+                if !scrollActions {
+                    chargeBar(intent: intent)
+                } else if invoiceIsProcessing {
+                    cancelPayment
+                        .padding(Theme.Space.sm)
+                        .frame(maxWidth: .infinity)
+                        .background(.ultraThinMaterial)
+                }
             }
         }
         .id(balanceReload)
@@ -2559,7 +2619,7 @@ struct TapToPayNativeView: View {
         let ceiling = intent.amount
 
         return Section("Amount charged to the card") {
-            TextField("Amount (blank = full balance)", text: Binding(
+            TextField("Amount", text: Binding(
                 get: { chargeSelection.amountText },
                 set: {
                     chargeSelection.editAmount($0)
@@ -2581,7 +2641,7 @@ struct TapToPayNativeView: View {
                 let request = chargeSelection.beginPreflight(grossAmount: (value * 100).rounded() / 100)
                 Task { await checkPreflight(request) }
             }
-            Text("This is what the card is charged, card fee included. Up to \(AppFormat.money(ceiling)).")
+            Text("Leave blank for the full balance. The amount includes the card fee. Up to \(AppFormat.money(ceiling)).")
                 .font(.caption)
                 .foregroundStyle(Theme.muted)
             if let splitMessage = splitMessage ?? chargeSelection.errorMessage {
@@ -2635,6 +2695,13 @@ struct TapToPayNativeView: View {
         }
     }
 
+    private var cancelPayment: some View {
+        Button("Cancel payment", role: .destructive) {
+            terminal.cancelActiveCharge(invoiceId: invoiceId)
+        }
+        .frame(minHeight: 44)
+    }
+
     private func chargeBar(intent: TerminalIntent) -> some View {
         VStack(spacing: Theme.Space.sm) {
             if invoiceSucceeded {
@@ -2652,6 +2719,8 @@ struct TapToPayNativeView: View {
                         }
                         Text(invoiceIsProcessing ? "Processing..." : "Charge \(AppFormat.money(chargeAmount(intent)))")
                             .fontWeight(.semibold)
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 13)
@@ -2661,11 +2730,7 @@ struct TapToPayNativeView: View {
                 }
                 .disabled(!canCharge(intent) || charging)
 
-                if invoiceIsProcessing {
-                    Button("Cancel payment", role: .destructive) {
-                        terminal.cancelActiveCharge(invoiceId: invoiceId)
-                    }
-                }
+                if invoiceIsProcessing && !scrollActions { cancelPayment }
             }
         }
         .padding(.horizontal, Theme.Space.lg)
@@ -2739,11 +2804,11 @@ private struct TapToPayOutcomeView: View {
     let outcome: TapToPayOutcome
 
     var body: some View {
-        HStack(alignment: .top, spacing: Theme.Space.md) {
+        AdaptiveStack(alignment: .top, spacing: Theme.Space.md) {
             Image(systemName: outcome.status.systemImage)
                 .font(.title2)
                 .foregroundStyle(outcome.status.tint)
-                .frame(width: 32)
+                .frame(minWidth: 32)
 
             VStack(alignment: .leading, spacing: Theme.Space.xs) {
                 Text(outcome.status.title)

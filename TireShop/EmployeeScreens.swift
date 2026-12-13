@@ -58,6 +58,7 @@ struct EmployeesListNativeView: View {
     @State private var page = 1
     @State private var data: Paged<Employee>?
     @State private var loading = false
+    @State private var requestID = 0
     @State private var errorMessage: String?
     @State private var editing: EmployeeEditorTarget?
 
@@ -71,33 +72,45 @@ struct EmployeesListNativeView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        AdaptiveFilterList(page: data?.page) {
             filters
-
-            Group {
-                if loading && data == nil {
-                    LoadingView(label: "Loading...")
-                } else if let errorMessage, data == nil {
-                    RetryView(message: errorMessage) { Task { await load() } }
-                } else if let data, data.items.isEmpty {
+        } rows: {
+            if loading && data == nil {
+                LoadingView(label: "Loading...")
+            } else if let errorMessage, data == nil {
+                RetryView(message: errorMessage) { Task { await load() } }
+            } else if let data {
+                if let errorMessage { InlineErrorText(message: errorMessage) }
+                if data.items.isEmpty {
                     EmptyStateView(text: "No employees found.")
-                } else if let data {
-                    List(data.items) { employee in
-                        NavigationLink(value: AppRoute.employeeDetail(employee.id)) {
-                            EmployeeListRow(employee: employee)
-                        }
+                }
+                ForEach(data.items) { employee in
+                    NavigationLink(value: AppRoute.employeeDetail(employee.id)) {
+                        EmployeeListRow(employee: employee)
                     }
-                    .listStyle(.plain)
-                    .refreshable { await load() }
-                } else {
-                    LoadingView(label: "Loading...")
+                }
+            } else {
+                LoadingView(label: "Loading...")
+            }
+        } footer: {
+            if let data, data.total > 0 {
+                PagedFooter(
+                    page: data.page,
+                    totalPages: totalPages,
+                    total: data.total,
+                    label: "employees",
+                    singularLabel: "employee",
+                    loading: loading
+                ) {
+                    page = max(1, data.page - 1)
+                    Task { await load() }
+                } onNext: {
+                    page = min(totalPages, data.page + 1)
+                    Task { await load() }
                 }
             }
-
-            if let data, data.total > 0 {
-                pagination(data)
-            }
         }
+        .refreshable { await load() }
         .background(Theme.background)
         .toolbar {
             if canManage {
@@ -135,7 +148,7 @@ struct EmployeesListNativeView: View {
                 }
             }
 
-            HStack(spacing: Theme.Space.sm) {
+            AdaptiveStack(spacing: Theme.Space.sm) {
                 SecondaryButton(title: "Reset") {
                     q = ""
                     status = ""
@@ -154,75 +167,31 @@ struct EmployeesListNativeView: View {
     }
 
     private func statusButton(value: String, label: String) -> some View {
-        Button {
+        CompactFilterChip(title: label, selected: status == value) {
             guard status != value else { return }
             status = value
             page = 1
             Task { await load() }
-        } label: {
-            Text(label)
-                .font(.caption)
-                .fontWeight(.semibold)
-                .padding(.horizontal, Theme.Space.md)
-                .padding(.vertical, 7)
-                .background(status == value ? Theme.primary : Theme.card)
-                .foregroundStyle(status == value ? Theme.primaryText : Theme.text)
-                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-                .overlay(
-                    RoundedRectangle(cornerRadius: Theme.Radius.sm)
-                        .stroke(status == value ? Theme.primary : Theme.border)
-                )
         }
-    }
-
-    private func pagination(_ data: Paged<Employee>) -> some View {
-        HStack(spacing: Theme.Space.md) {
-            Button {
-                page = max(1, page - 1)
-                Task { await load() }
-            } label: {
-                Image(systemName: "chevron.left")
-                    .frame(width: 36, height: 36)
-            }
-            .disabled(page <= 1 || loading)
-
-            VStack(spacing: 2) {
-                Text("Page \(data.page) of \(totalPages)")
-                    .font(.footnote)
-                    .fontWeight(.semibold)
-                Text("\(data.total) employees")
-                    .font(.caption)
-                    .foregroundStyle(Theme.muted)
-            }
-            .frame(maxWidth: .infinity)
-
-            Button {
-                page = min(totalPages, page + 1)
-                Task { await load() }
-            } label: {
-                Image(systemName: "chevron.right")
-                    .frame(width: 36, height: 36)
-            }
-            .disabled(page >= totalPages || loading)
-        }
-        .padding(.horizontal, Theme.Space.lg)
-        .padding(.vertical, Theme.Space.sm)
-        .background(Theme.card)
-        .overlay(Rectangle().frame(height: 1).foregroundStyle(Theme.border), alignment: .top)
     }
 
     @MainActor
     private func load() async {
+        requestID += 1
+        let request = requestID
         loading = true
         errorMessage = nil
         do {
-            data = try await EmployeesAPI().list(
+            let result = try await EmployeesAPI().list(
                 q: q.nilIfBlank,
                 status: status.nilIfBlank,
                 page: page,
                 pageSize: pageSize
             )
+            guard request == requestID else { return }
+            data = result
         } catch {
+            guard request == requestID else { return }
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not load employees."
         }
         loading = false
@@ -234,24 +203,22 @@ private struct EmployeeListRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            HStack(alignment: .firstTextBaseline) {
+            AdaptiveStack(alignment: .firstTextBaseline) {
                 Text(employee.fullName)
                     .font(.body)
                     .fontWeight(.semibold)
                     .foregroundStyle(Theme.text)
-                    .lineLimit(1)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 EmployeeStatusBadge(status: employee.status)
             }
 
             Text([employee.position, employee.department].compactMap { $0?.nilIfBlank }.joined(separator: " - "))
                 .font(.subheadline)
                 .foregroundStyle(Theme.muted)
-                .lineLimit(1)
 
-            HStack {
+            AdaptiveStack {
                 Text(EmployeeLabels.payType(employee.payType))
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text("\(AppFormat.money(employee.payRate)) - \(String(format: "%.2f", employee.commissionRate * 100))% commission")
             }
             .font(.caption)
@@ -462,7 +429,7 @@ struct EmployeeDetailNativeView: View {
                         .foregroundStyle(.red)
                 }
 
-                EmployeeDetailSection(title: "Profile", rows: [
+                ProfileInfoSection(title: "Profile", rows: [
                     ("Status", EmployeeLabels.status(employee.status)),
                     ("Employee no.", employee.employeeNo ?? "-"),
                     ("Position", employee.position ?? "-"),
@@ -475,7 +442,7 @@ struct EmployeeDetailNativeView: View {
                     ("Linked user", employee.user?.email ?? "No login")
                 ])
 
-                EmployeeDetailSection(title: "Compensation", rows: [
+                ProfileInfoSection(title: "Compensation", rows: [
                     ("Pay type", EmployeeLabels.payType(employee.payType)),
                     (employee.payType == "SALARY" ? "Annual pay" : "Hourly pay", AppFormat.money(employee.payRate)),
                     ("Commission rate", String(format: "%.2f%%", employee.commissionRate * 100)),
@@ -493,7 +460,7 @@ struct EmployeeDetailNativeView: View {
 
                     SectionHeader("Recent commissions")
                     if commissions.isEmpty {
-                        EmptyInlineView(text: "No commissions yet.")
+                        ProfileEmptyRow(text: "No commissions yet.")
                     } else {
                         VStack(spacing: 0) {
                             ForEach(commissions) { entry in
@@ -507,7 +474,7 @@ struct EmployeeDetailNativeView: View {
 
                     SectionHeader("Payout history")
                     if payouts.isEmpty {
-                        EmptyInlineView(text: "No payouts yet.")
+                        ProfileEmptyRow(text: "No payouts yet.")
                     } else {
                         VStack(spacing: 0) {
                             ForEach(payouts) { payout in
@@ -515,13 +482,13 @@ struct EmployeeDetailNativeView: View {
                                     openPayout = payout
                                 } label: {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: Theme.Space.sm) {
+                                        AdaptiveStack(spacing: Theme.Space.sm) {
                                             Text(payout.ref)
                                                 .font(.subheadline)
                                                 .fontWeight(.semibold)
                                                 .foregroundStyle(Theme.text)
                                             CommissionPayoutStatusBadge(status: payout.status)
-                                            Spacer()
+                                                .frame(maxWidth: .infinity, alignment: .leading)
                                             Text(AppFormat.money(payout.amount))
                                                 .font(.subheadline)
                                                 .fontWeight(.semibold)
@@ -570,51 +537,6 @@ struct EmployeeDetailNativeView: View {
     }
 }
 
-private struct EmployeeDetailSection: View {
-    let title: String
-    let rows: [(String, String)]
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            SectionHeader(title)
-            VStack(spacing: 0) {
-                ForEach(rows, id: \.0) { row in
-                    HStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
-                        Text(row.0)
-                            .font(.subheadline)
-                            .foregroundStyle(Theme.muted)
-                        Spacer()
-                        Text(row.1)
-                            .font(.subheadline)
-                            .fontWeight(.semibold)
-                            .foregroundStyle(Theme.text)
-                            .multilineTextAlignment(.trailing)
-                    }
-                    .padding(.vertical, Theme.Space.sm)
-                    Divider()
-                }
-            }
-            .padding(.horizontal, Theme.Space.md)
-            .background(Theme.card)
-            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-        }
-    }
-}
-
-private struct EmptyInlineView: View {
-    let text: String
-
-    var body: some View {
-        Text(text)
-            .font(.subheadline)
-            .foregroundStyle(Theme.muted)
-            .frame(maxWidth: .infinity, alignment: .center)
-            .padding(Theme.Space.lg)
-            .background(Theme.card)
-            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-    }
-}
-
 private struct EmployeeCommissionRow: View {
     let entry: CommissionEntry
 
@@ -634,21 +556,21 @@ private struct EmployeeCommissionRow: View {
 
     private func content(saleLabel: String) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            HStack(alignment: .firstTextBaseline) {
+            AdaptiveStack(alignment: .firstTextBaseline) {
                 Text(AppFormat.shortDate(entry.createdAt))
                     .font(.subheadline)
                     .fontWeight(.semibold)
                     .foregroundStyle(Theme.text)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(AppFormat.money(entry.amount))
                     .font(.subheadline)
                     .fontWeight(.semibold)
                     .foregroundStyle(entry.amount < 0 ? Theme.danger : Theme.text)
             }
 
-            HStack {
+            AdaptiveStack {
                 Text(saleLabel)
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(entry.status.replacingOccurrences(of: "_", with: " ").capitalized)
             }
             .font(.caption)
@@ -766,11 +688,9 @@ struct EmployeeEditorView: View {
 
                 if canSeeUsers {
                     Section("Linked login") {
-                        Picker("User", selection: $userId) {
-                            Text("No login").tag("")
-                            ForEach(users) { user in
-                                Text("\(user.fullName) (\(user.email))").tag(user.id)
-                            }
+                        FormOptionPicker(title: "User", selection: $userId,
+                                         options: users, id: \.id, placeholder: "No login") {
+                            "\($0.fullName) (\($0.email))"
                         }
                         Text("The selected user can sign in as this employee.")
                             .font(.caption)
@@ -905,7 +825,8 @@ struct CommissionPayoutStatusBadge: View {
 
     var body: some View {
         Text(status.capitalized)
-            .font(.system(size: 10, weight: .bold, design: .rounded))
+            .font(.caption2.weight(.bold))
+            .fontDesign(.rounded)
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .foregroundStyle(commissionPayoutTone(status))
@@ -977,8 +898,8 @@ private struct CommissionPayoutSheet: View {
         NavigationStack {
             Form {
                 Section("Period") {
-                    DatePicker("From", selection: $from, displayedComponents: .date)
-                    DatePicker("To", selection: $to, displayedComponents: .date)
+                    AdaptiveDatePicker("From", selection: $from, displayedComponents: .date)
+                    AdaptiveDatePicker("To", selection: $to, displayedComponents: .date)
                 }
 
                 if let errorMessage {
@@ -1001,7 +922,7 @@ private struct CommissionPayoutSheet: View {
                             Button {
                                 toggle(entry.id)
                             } label: {
-                                HStack {
+                                AdaptiveStack {
                                     Image(systemName: selected.contains(entry.id) ? "checkmark.circle.fill" : "circle")
                                         .foregroundStyle(selected.contains(entry.id) ? Theme.primary : Theme.muted)
                                     VStack(alignment: .leading, spacing: 2) {
@@ -1012,7 +933,7 @@ private struct CommissionPayoutSheet: View {
                                             .font(.caption)
                                             .foregroundStyle(Theme.muted)
                                     }
-                                    Spacer()
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                     Text(AppFormat.money(entry.amount))
                                         .font(.subheadline)
                                         .fontWeight(.semibold)
@@ -1065,12 +986,9 @@ private struct CommissionPayoutSheet: View {
                             .font(.caption)
                             .foregroundStyle(Theme.danger)
                     } else {
-                        Picker("Pay out via", selection: $methodId) {
-                            Text("Choose a method").tag("")
-                            ForEach(methods) { method in
-                                Text("\(method.name) · \(method.payoutAccount?.name ?? "—")")
-                                    .tag(method.id)
-                            }
+                        FormOptionPicker(title: "Pay out via", selection: $methodId,
+                                         options: methods, id: \.id, placeholder: "Choose a method") {
+                            "\($0.name) · \($0.payoutAccount?.name ?? "—")"
                         }
                     }
 
@@ -1287,9 +1205,9 @@ struct CommissionPayoutDetailSheet: View {
     private func content(_ payout: CommissionPayout) -> some View {
         Form {
             Section {
-                HStack {
+                AdaptiveStack {
                     Text(payout.ref).font(.headline)
-                    Spacer()
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     CommissionPayoutStatusBadge(status: payout.status)
                 }
                 RowLine(title: "Amount", trailing: AppFormat.money(payout.amount))
@@ -1327,7 +1245,7 @@ struct CommissionPayoutDetailSheet: View {
             if let entries = payout.entries, !entries.isEmpty {
                 Section("Commission lines") {
                     ForEach(entries) { entry in
-                        HStack {
+                        AdaptiveStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(entry.sale?.ref ?? entry.note?.nilIfBlank ?? "Commission")
                                     .font(.subheadline)
@@ -1335,7 +1253,7 @@ struct CommissionPayoutDetailSheet: View {
                                     .font(.caption)
                                     .foregroundStyle(Theme.muted)
                             }
-                            Spacer()
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             Text(AppFormat.money(entry.amount))
                                 .font(.subheadline)
                                 .fontWeight(.semibold)

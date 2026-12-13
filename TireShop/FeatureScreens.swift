@@ -10,88 +10,156 @@ private func isCancelledRequest(_ error: Error) -> Bool {
     return (error as? URLError)?.code == .cancelled
 }
 
+@MainActor
+final class DashboardStore: ObservableObject {
+    typealias Loader = (Int) async throws -> DashboardSummary
+    struct Snapshot: Equatable {
+        let months: Int
+        let summary: DashboardSummary
+    }
+
+    @Published private(set) var snapshot: Snapshot?
+    @Published private(set) var errorMessage: String?
+
+    private let loader: Loader
+    private var activeRequest: UUID?
+
+    init(loader: @escaping Loader) {
+        self.loader = loader
+    }
+
+    func load(months: Int, ifIdle: Bool = false) async {
+        guard !Task.isCancelled, !ifIdle || activeRequest == nil else { return }
+        let request = UUID()
+        activeRequest = request
+        defer { if activeRequest == request { activeRequest = nil } }
+
+        if errorMessage != nil { errorMessage = nil }
+        do {
+            let summary = try await loader(months)
+            guard request == activeRequest, !Task.isCancelled else { return }
+            let result = Snapshot(months: months, summary: summary)
+            if snapshot != result { snapshot = result }
+        } catch {
+            guard request == activeRequest, !Task.isCancelled else { return }
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+/// Keep monetary amounts intact where possible. Extremely long values may
+/// wrap at the smaller semantic style so every digit remains visible.
+private struct MetricValue: View {
+    let value: String
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            Text(value).fixedSize()
+            Text(value)
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .fixedSize()
+            Text(value)
+                .font(.caption2.weight(.semibold).width(.compressed))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
 struct DashboardNativeView: View {
     @EnvironmentObject private var auth: AuthStore
     @EnvironmentObject private var i18n: I18nStore
     @EnvironmentObject private var navigation: AppNavigationModel
-    @State private var summary: DashboardSummary?
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dynamicTypeSize) private var textSize
+    @StateObject private var store: DashboardStore
     @State private var months = 1
-    @State private var loadedMonths: Int?
-    @State private var isLoading = true
-    @State private var errorMessage: String?
-    @ScaledMetric(relativeTo: .body) private var metricMinimumWidth: CGFloat = 150
-    @ScaledMetric(relativeTo: .body) private var sectionMinimumWidth: CGFloat = 320
 
-    private let periods = [1, 3, 6, 12]
-
-    private var rankingsAreCurrent: Bool {
-        loadedMonths == months
+    init(loader: @escaping DashboardStore.Loader = { try await DashboardAPI().summary(months: $0) }) {
+        _store = StateObject(wrappedValue: DashboardStore(loader: loader))
     }
+
+    private var rankingsAreCurrent: Bool { store.snapshot?.months == months }
 
     var body: some View {
         Group {
-            if let summary {
+            if let snapshot = store.snapshot {
                 ScrollView {
-                    dashboard(summary)
+                    dashboard(snapshot.summary)
                 }
-                .refreshable { await load() }
-            } else if isLoading {
-                LoadingView(label: i18n.t("common.loading"))
+                .refreshable { await store.load(months: months, ifIdle: true) }
+            } else if let error = store.errorMessage {
+                ContentUnavailableView {
+                    Label(i18n.t("dashboard.loadFailed"), systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(error)
+                } actions: {
+                    Button(i18n.t("common.retry")) {
+                        Task { await store.load(months: months, ifIdle: true) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
             } else {
-                VStack(spacing: Theme.Space.md) {
-                    Text(errorMessage ?? i18n.t("dashboard.loadFailed"))
-                        .multilineTextAlignment(.center)
-                        .foregroundStyle(Theme.muted)
-                    Button(i18n.t("common.retry")) { Task { await load() } }
-                        .buttonStyle(.borderedProminent)
-                }
-                .padding(Theme.Space.xl)
+                LoadingView(label: i18n.t("common.loading"))
             }
         }
         .background(Theme.background)
-        .task(id: months) {
-            await load()
+        .task(id: scenePhase == .active ? months : nil) {
+            guard scenePhase == .active else { return }
+            await store.load(months: months)
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(60))
                 guard !Task.isCancelled else { break }
-                await load(showSpinner: false)
+                await store.load(months: months, ifIdle: true)
             }
         }
     }
 
     private func dashboard(_ summary: DashboardSummary) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.lg) {
-            if let errorMessage {
+            if let errorMessage = store.errorMessage {
                 Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
                     .font(.footnote)
                     .foregroundStyle(Theme.danger)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(Theme.Space.md)
-                    .background(Theme.danger.opacity(0.08))
-                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
+                    .background(Theme.danger.opacity(0.08), in: RoundedRectangle(cornerRadius: Theme.Radius.md))
             }
 
-            LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: metricMinimumWidth), spacing: Theme.Space.md)],
-                spacing: Theme.Space.md
-            ) {
-                metricLink("sales", label: i18n.t("dashboard.todaySales"), value: AppFormat.money(summary.today.revenue), detail: invoiceText(summary.today.saleCount))
-                metricLink("accounting", label: i18n.t("dashboard.mtd"), value: AppFormat.money(summary.month.revenue), detail: invoiceText(summary.month.saleCount))
-                metricLink("money", label: i18n.t("dashboard.openAR"), value: AppFormat.money(summary.openAR.total), detail: i18n.t("dashboard.unpaid", ["n": summary.openAR.invoiceCount]), tone: summary.openAR.total > 0 ? .warning : .normal)
-                metricLink("inventory", label: i18n.t("dashboard.lowStock"), value: "\(summary.lowStockCount)", detail: i18n.t("dashboard.reorderSub"), tone: summary.lowStockCount > 0 ? .danger : .normal)
-                metricLink("sales", label: i18n.t("dashboard.openQuotes"), value: "\(summary.openQuotes)", detail: i18n.t("dashboard.awaitingConfirm"))
-                metricLink("sales", label: i18n.t("dashboard.paidInvoices"), value: "\(summary.paidInvoiceCount)", detail: i18n.t("dashboard.lifetime"))
-                metricLink("customerRelations", label: i18n.t("dashboard.followUpsDue"), value: "\(summary.followUpsDue)", detail: i18n.t("dashboard.followUpsDueSub"), tone: summary.followUpsDue > 0 ? .warning : .normal)
-                metricLink("customerRelations", label: i18n.t("dashboard.atRisk"), value: "\(summary.atRiskCount)", detail: i18n.t("dashboard.atRiskSub"), tone: summary.atRiskCount > 0 ? .danger : .normal)
+            ViewThatFits(in: .horizontal) {
+                revenuePair(summary, stacked: false)
+                revenuePair(summary, stacked: true)
             }
+            .padding(Theme.Space.lg)
+            .foregroundStyle(.white)
+            .background(Theme.navy, in: RoundedRectangle(cornerRadius: Theme.Radius.lg))
 
-            LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: sectionMinimumWidth), spacing: Theme.Space.lg, alignment: .top)],
-                alignment: .leading,
-                spacing: Theme.Space.lg
-            ) {
-                purchaseContractsSection(summary.purchaseContracts)
+            EvenColumnGrid(minimumColumnWidth: 320, maximumColumns: 2, verticalSpacing: Theme.Space.lg) {
+                dashboardCard {
+                    metric("money", icon: "banknote", title: "dashboard.openAR",
+                           detail: i18n.t("dashboard.unpaid", ["n": summary.openAR.invoiceCount.formatted()]),
+                           value: AppFormat.money(summary.openAR.total), color: summary.openAR.total > 0 ? Theme.warning : Theme.text)
+                    Divider()
+                    metric("sales", icon: "doc.text", title: "dashboard.openQuotes",
+                           detail: i18n.t("dashboard.awaitingConfirm"), value: summary.openQuotes.formatted())
+                    Divider()
+                    metric("sales", icon: "checkmark.seal", title: "dashboard.paidInvoices",
+                           detail: i18n.t("dashboard.lifetime"), value: summary.paidInvoiceCount.formatted())
+                }
+                dashboardCard {
+                    metric("inventory", icon: "shippingbox", title: "dashboard.lowStock",
+                           detail: i18n.t("dashboard.reorderSub"), value: summary.lowStockCount.formatted(),
+                           color: summary.lowStockCount > 0 ? Theme.danger : Theme.text)
+                    Divider()
+                    metric("customerRelations", icon: "calendar.badge.clock", title: "dashboard.followUpsDue",
+                           detail: i18n.t("dashboard.followUpsDueSub"), value: summary.followUpsDue.formatted(),
+                           color: summary.followUpsDue > 0 ? Theme.warning : Theme.text)
+                    Divider()
+                    metric("customerRelations", icon: "person.2", title: "dashboard.atRisk",
+                           detail: i18n.t("dashboard.atRiskSub"), value: summary.atRiskCount.formatted(),
+                           color: summary.atRiskCount > 0 ? Theme.danger : Theme.text)
+                }
                 lowStockSection(summary.lowStock)
+                purchaseContractsSection(summary.purchaseContracts)
                 topSellerSection(summary.topSkus)
                 mostOrderedSection(summary.mostOrderedSkus)
             }
@@ -101,25 +169,99 @@ struct DashboardNativeView: View {
         .padding(.bottom, Theme.Space.xl)
     }
 
-    @ViewBuilder
-    private func metricLink(_ destination: String, label: String, value: String, detail: String, tone: DashboardMetricTone = .normal) -> some View {
-        if DestinationRegistry.isVisible(destination, auth: auth) {
-            Button {
-                navigation.selectDestination(destination)
-            } label: {
-                DashboardMetricCard(label: label, value: value, detail: detail, tone: tone)
-            }
-            .buttonStyle(.plain)
-        } else {
-            DashboardMetricCard(label: label, value: value, detail: detail, tone: tone)
+    private func revenuePair(_ summary: DashboardSummary, stacked: Bool) -> some View {
+        let layout = stacked
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.Space.md))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: Theme.Space.md))
+        return layout {
+            revenue(summary.today, title: "dashboard.todaySales", destination: "sales", stacked: stacked)
+            Color.white.opacity(0.25)
+                .frame(width: stacked ? nil : 1, height: stacked ? 1 : nil)
+                .accessibilityHidden(true)
+            revenue(summary.month, title: "dashboard.mtd", destination: "accounting", stacked: stacked)
         }
+    }
+
+    private func revenue(_ metric: DashboardSummary.Metric, title: String, destination: String, stacked: Bool) -> some View {
+        shortcut(destination) { enabled in
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                HStack(spacing: Theme.Space.xs) {
+                    Text(i18n.t(title)).font(.subheadline.weight(.medium))
+                    if enabled { chevron }
+                }
+                MetricValue(value: AppFormat.money(metric.revenue))
+                    .font(.title2.bold().monospacedDigit())
+                    .fixedSize(horizontal: !stacked, vertical: true)
+                Text(invoiceText(metric.saleCount))
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.8))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .combine)
+        }
+    }
+
+    private func metric(_ destination: String, icon: String, title: String, detail: String, value: String, color: Color = Theme.text) -> some View {
+        let stacked = textSize.isAccessibilitySize
+        let layout = stacked
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.Space.xs))
+            : AnyLayout(HStackLayout(spacing: Theme.Space.sm))
+        return shortcut(destination) { enabled in
+            HStack(spacing: Theme.Space.md) {
+                if !stacked {
+                    Image(systemName: icon)
+                        .foregroundStyle(Theme.primary)
+                        .frame(width: 24)
+                        .accessibilityHidden(true)
+                }
+                layout {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(i18n.t(title)).font(.subheadline.weight(.medium)).foregroundStyle(Theme.text)
+                        Text(detail).font(.caption).foregroundStyle(Theme.muted)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    MetricValue(value: value)
+                        .font(.headline.monospacedDigit())
+                        .foregroundStyle(color)
+                        .multilineTextAlignment(stacked ? .leading : .trailing)
+                }
+                if enabled { chevron.foregroundStyle(Theme.muted) }
+            }
+            .padding(.vertical, Theme.Space.sm)
+            .frame(minHeight: 48)
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .combine)
+        }
+    }
+
+    @ViewBuilder
+    private func shortcut<Content: View>(_ key: String, @ViewBuilder content: (Bool) -> Content) -> some View {
+        if DestinationRegistry.isVisible(key, auth: auth) {
+            Button { navigation.selectDestination(key) } label: { content(true) }
+                .buttonStyle(.plain)
+        } else {
+            content(false)
+        }
+    }
+
+    private var chevron: some View {
+        Image(systemName: "chevron.forward")
+            .font(.caption2.bold())
+            .accessibilityHidden(true)
+    }
+
+    private var sectionHeading: AnyLayout {
+        textSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.Space.xs))
+            : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: Theme.Space.sm))
     }
 
     private func purchaseContractsSection(_ contracts: DashboardSummary.PurchaseContracts) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            HStack(alignment: .firstTextBaseline) {
+            sectionHeading {
                 SectionHeader(i18n.t("dashboard.purchaseContracts"))
-                Spacer()
                 if auth.has("purchasing.view") {
                     Button {
                         navigation.selectDestination("purchasing")
@@ -134,14 +276,15 @@ struct DashboardNativeView: View {
                 if contracts.skus.isEmpty {
                     DashboardEmptyRow(text: i18n.t("dashboard.noPurchaseContracts"), embedded: true)
                 } else {
-                    HStack(spacing: Theme.Space.sm) {
-                        DashboardBadge(text: i18n.t(contracts.contractCount == 1 ? "dashboard.activeContract" : "dashboard.activeContracts", ["n": contracts.contractCount]), color: Theme.primary)
-                        DashboardBadge(text: i18n.t(contracts.totalQty == 1 ? "dashboard.tireInbound" : "dashboard.tiresInbound", ["n": contracts.totalQty]), color: Theme.muted)
+                    sectionHeading {
+                        DashboardBadge(text: i18n.t(contracts.contractCount == 1 ? "dashboard.activeContract" : "dashboard.activeContracts", ["n": contracts.contractCount.formatted()]), color: Theme.primary)
+                        DashboardBadge(text: i18n.t(contracts.totalQty == 1 ? "dashboard.tireInbound" : "dashboard.tiresInbound", ["n": contracts.totalQty.formatted()]), color: Theme.muted)
                     }
                     .padding(.vertical, Theme.Space.sm)
 
                     ForEach(contracts.skus.prefix(8)) { item in
-                        RowLine(title: "\(item.brand) \(item.model)", subtitle: "\(item.size) · \(item.sku)", trailing: i18n.t("dashboard.onOrder", ["n": item.qty]))
+                        Divider()
+                        RowLine(title: "\(item.brand) \(item.model)", subtitle: "\(item.size) · \(item.sku)", trailing: i18n.t("dashboard.onOrder", ["n": item.qty.formatted()]))
                     }
                 }
             }
@@ -150,30 +293,58 @@ struct DashboardNativeView: View {
 
     private func lowStockSection(_ items: [DashboardSummary.LowStockSku]) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            SectionHeader(i18n.t("dashboard.lowStockTitle"))
+            sectionHeading {
+                SectionHeader(i18n.t("dashboard.lowStockTitle"))
+                if !items.isEmpty {
+                    Text(i18n.t("inventory.onHandAndReorder"))
+                        .font(.caption)
+                        .foregroundStyle(Theme.muted)
+                        .fixedSize(horizontal: !textSize.isAccessibilitySize, vertical: true)
+                }
+            }
 
             if items.isEmpty {
                 DashboardEmptyRow(text: i18n.t("dashboard.aboveReorder"))
             } else {
                 dashboardCard {
                     ForEach(items) { item in
-                        Button {
-                            navigation.selectDestination("inventory")
-                        } label: {
-                            RowLine(title: "\(item.brand) \(item.model)", subtitle: "\(item.size) · \(item.sku)", trailing: "\(item.onHand) / \(item.reorderPoint)")
+                        if item.id != items.first?.id { Divider() }
+                        let row = RowLine(
+                            title: "\(item.brand) \(item.model)",
+                            subtitle: "\(item.size) · \(item.sku)",
+                            trailing: "\(item.onHand) / \(item.reorderPoint)"
+                        )
+                        .padding(.vertical, Theme.Space.xs)
+                        if auth.has("inventory.view") {
+                            NavigationLink(value: AppRoute.skuDetail(item.id)) {
+                                HStack {
+                                    row
+                                    chevron.foregroundStyle(Theme.muted)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            row
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }
         }
     }
 
+    private var periodPicker: some View {
+        Picker(i18n.t("dashboard.topSellerPeriod"), selection: $months) {
+            ForEach([1, 3, 6, 12], id: \.self) { period in
+                Text(i18n.t(period == 12 ? "dashboard.period.1y" : "dashboard.period.\(period)m")).tag(period)
+            }
+        }
+    }
+
     private func topSellerSection(_ items: [DashboardSummary.TopSku]) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            HStack(alignment: .firstTextBaseline) {
+            sectionHeading {
                 SectionHeader(i18n.t("dashboard.topSellers"))
-                Spacer()
                 if auth.has("sales.view") {
                     NavigationLink(value: AppRoute.bestSellers(months: months, warehouse: "")) {
                         Text(i18n.t("bestSellers.viewAll"))
@@ -182,14 +353,9 @@ struct DashboardNativeView: View {
                 }
             }
 
-            Picker(i18n.t("dashboard.topSellerPeriod"), selection: $months) {
-                ForEach(periods, id: \.self) { period in
-                    Text(i18n.t(period == 12 ? "dashboard.period.1y" : "dashboard.period.\(period)m")).tag(period)
-                }
-            }
-            .pickerStyle(.segmented)
+            periodPicker.adaptivePickerStyle()
 
-            if !rankingsAreCurrent && isLoading {
+            if !rankingsAreCurrent && store.errorMessage == nil {
                 DashboardLoadingRow(text: i18n.t("dashboard.loadingRankings"))
             } else if !rankingsAreCurrent {
                 DashboardEmptyRow(text: i18n.t("dashboard.rankingsUnavailable"))
@@ -198,10 +364,11 @@ struct DashboardNativeView: View {
             } else {
                 dashboardCard {
                     ForEach(items) { item in
+                        if item.id != items.first?.id { Divider() }
                         RowLine(
                             title: "\(item.brand) \(item.model)",
-                            subtitle: "\(item.size) - \(item.sku)",
-                            trailing: i18n.t("dashboard.sold", ["n": item.qty])
+                            subtitle: "\(item.size) · \(item.sku)",
+                            trailing: i18n.t("dashboard.sold", ["n": item.qty.formatted()])
                         )
                     }
                 }
@@ -213,7 +380,7 @@ struct DashboardNativeView: View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             SectionHeader(i18n.t("dashboard.mostOrdered"))
 
-            if !rankingsAreCurrent && isLoading {
+            if !rankingsAreCurrent && store.errorMessage == nil {
                 DashboardLoadingRow(text: i18n.t("dashboard.loadingRankings"))
             } else if !rankingsAreCurrent {
                 DashboardEmptyRow(text: i18n.t("dashboard.rankingsUnavailable"))
@@ -222,10 +389,11 @@ struct DashboardNativeView: View {
             } else {
                 dashboardCard {
                     ForEach(items) { item in
+                        if item.id != items.first?.id { Divider() }
                         RowLine(
                             title: "\(item.brand) \(item.model)",
                             subtitle: "\(item.size) · \(item.sku)",
-                            trailing: i18n.t("dashboard.ordered", ["n": item.qty])
+                            trailing: i18n.t("dashboard.ordered", ["n": item.qty.formatted()])
                         )
                     }
                 }
@@ -234,25 +402,7 @@ struct DashboardNativeView: View {
     }
 
     private func invoiceText(_ count: Int) -> String {
-        i18n.t(count == 1 ? "dashboard.invoice" : "dashboard.invoices", ["n": count])
-    }
-
-    @MainActor
-    private func load(showSpinner: Bool = true) async {
-        let requestedMonths = months
-        if showSpinner { isLoading = true }
-        do {
-            let response = try await DashboardAPI().summary(months: requestedMonths)
-            guard requestedMonths == months else { return }
-            summary = response
-            loadedMonths = requestedMonths
-            errorMessage = nil
-        } catch {
-            guard requestedMonths == months, !Task.isCancelled, !isCancelledRequest(error) else { return }
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-        }
-        guard requestedMonths == months, !Task.isCancelled else { return }
-        isLoading = false
+        i18n.t(count == 1 ? "dashboard.invoice" : "dashboard.invoices", ["n": count.formatted()])
     }
 
     private func dashboardCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
@@ -263,9 +413,9 @@ struct DashboardNativeView: View {
         .padding(.vertical, Theme.Space.xs)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Theme.card)
-        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
+        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.md))
         .overlay(
-            RoundedRectangle(cornerRadius: Theme.Radius.sm)
+            RoundedRectangle(cornerRadius: Theme.Radius.md)
                 .stroke(Theme.border)
         )
     }
@@ -284,8 +434,8 @@ private struct DashboardLoadingRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(Theme.Space.md)
         .background(Theme.card)
-        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm).stroke(Theme.border))
+        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.md))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.md).stroke(Theme.border))
     }
 }
 
@@ -300,49 +450,11 @@ private struct DashboardEmptyRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(Theme.Space.md)
             .background(embedded ? Color.clear : Theme.card)
-            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
+            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.md))
             .overlay(
-                RoundedRectangle(cornerRadius: Theme.Radius.sm)
+                RoundedRectangle(cornerRadius: Theme.Radius.md)
                     .stroke(embedded ? Color.clear : Theme.border)
             )
-    }
-}
-
-private enum DashboardMetricTone {
-    case normal
-    case warning
-    case danger
-
-    var color: Color {
-        switch self {
-        case .normal: Theme.primary
-        case .warning: Color.orange
-        case .danger: Theme.danger
-        }
-    }
-}
-
-private struct DashboardMetricCard: View {
-    let label: String
-    let value: String
-    let detail: String
-    let tone: DashboardMetricTone
-
-    var body: some View {
-        HStack(spacing: 0) {
-            tone.color.frame(width: 4)
-            VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                Text(label).font(.caption.weight(.semibold)).foregroundStyle(Theme.muted).lineLimit(1)
-                Text(value).font(.title2.weight(.bold)).foregroundStyle(tone == .normal ? Theme.text : tone.color).lineLimit(1).minimumScaleFactor(0.75)
-                Text(detail).font(.caption2).foregroundStyle(Theme.muted).lineLimit(1)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(Theme.Space.md)
-        }
-        .frame(minHeight: 104)
-        .background(Theme.card)
-        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.md))
-        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.md).stroke(Theme.border))
     }
 }
 
@@ -357,7 +469,7 @@ private struct DashboardBadge: View {
             .padding(.horizontal, Theme.Space.sm)
             .padding(.vertical, Theme.Space.xs)
             .background(color.opacity(0.1))
-            .clipShape(Capsule())
+            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
     }
 }
 
@@ -367,20 +479,6 @@ private struct InventorySortOption: Identifiable {
 }
 
 private enum InventoryLabels {
-    static let categoryOptions: [(String, String)] = [
-        ("", "All categories"),
-        ("SEMI", "Semi"),
-        ("LT", "Light truck")
-    ]
-
-    static let positionOptions: [(String, String)] = [
-        ("", "All positions"),
-        ("STEER", "Steer"),
-        ("DRIVE", "Drive"),
-        ("TRAILER", "Trailer"),
-        ("ALL_POSITION", "All position")
-    ]
-
     static let sortOptions: [InventorySortOption] = [
         InventorySortOption(id: "", label: "Default"),
         InventorySortOption(id: "sku", label: "SKU"),
@@ -396,12 +494,12 @@ private enum InventoryLabels {
         InventorySortOption(id: "createdAt", label: "Created")
     ]
 
-    static func category(_ value: String) -> String {
-        categoryOptions.first { $0.0 == value }?.1 ?? value.replacingOccurrences(of: "_", with: " ").capitalized
-    }
-
-    static func position(_ value: String) -> String {
-        positionOptions.first { $0.0 == value }?.1 ?? value.replacingOccurrences(of: "_", with: " ").capitalized
+    @MainActor
+    static func label(_ value: String, in options: [TireFilterOption], using i18n: I18nStore) -> String {
+        guard let match = options.first(where: { $0.value == value }) else {
+            return value.replacingOccurrences(of: "_", with: " ")
+        }
+        return i18n.t(match.labelKey)
     }
 
     static func sort(_ value: String) -> String {
@@ -580,7 +678,7 @@ private struct InventoryExportSheet: View {
     }
 }
 
-private struct InventoryListRequest: Equatable {
+struct InventoryListRequest: Equatable {
     let q: String?
     let category: String?
     let position: String?
@@ -591,84 +689,69 @@ private struct InventoryListRequest: Equatable {
     let location: String?
 }
 
-struct InventoryListNativeView: View {
-    var selectForQuote = false
-    var dismissAfterSelection = true
+extension InventorySkuPage: ListPageResponse {}
 
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @EnvironmentObject private var auth: AuthStore
-    @EnvironmentObject private var i18n: I18nStore
-    @EnvironmentObject private var navigation: AppNavigationModel
-    @EnvironmentObject private var quote: QuoteStore
+/// Derive the header when a page arrives instead of rescanning stock as the user types.
+@MainActor
+final class InventoryListStore: PaginatedListStore<InventorySkuPage, InventoryListRequest> {
+    private let forQuote: Bool
+    private var cachedPriceRequest: SalePriceRequest?
+    private(set) var serverTotals: InventoryTotals?
+    private(set) var totals: InventoryTotals?
+    private(set) var quoteAvailability: InventoryAvailability.Summary?
 
-    private let pageSize = 1000
-
-    @StateObject private var priceHistory = SalePriceHistoryStore()
-    private var priceRequest: SalePriceRequest {
-        SalePriceRequest(customerId: selectForQuote ? quote.customer?.id : nil, skuIds: selectForQuote ? items.map(\.id) : [])
-    }
-
-    @State private var q = ""
-    @State private var category = ""
-    @State private var position = ""
-    @State private var brand = ""
-    @State private var brands: [String] = []
-    @State private var sortBy = ""
-    @State private var sortOrder = "asc"
-    // Out-of-stock rows are hidden by default; this opts back into them.
-    @State private var showZeroStock = false
-    @State private var warehouses: [Warehouse] = []
-    @State private var location = ""
-    @State private var didChooseInitialLocation = false
-    @State private var loadingWarehouses = false
-    @State private var warehouseError: String?
-    @State private var items: [TireSku] = []
-    @State private var total = 0
-    @State private var inventoryTotals: InventoryTotals?
-    @State private var loadedPage = 0
-    @State private var moreInventoryAvailable = false
-    @State private var loadedInventoryRequest: InventoryListRequest?
-    @State private var hasLoaded = false
-    @State private var loading = false
-    @State private var loadingMore = false
-    @State private var errorMessage: String?
-    @State private var loadMoreError: String?
-    @State private var addingSkuID: String?
-    @State private var salePriceError: String?
-    @State private var searchTask: Task<Void, Never>?
-    @State private var loadRequestID = UUID()
-    @State private var selectingRows = false
-    @State private var selectedSkuIDs: Set<String> = []
-    @State private var showingExportOptions = false
-    @State private var scrollSkuID: String?
-    @State private var inventoryDetailRevision = 0
-
-    private var selectedLocation: String {
-        selectForQuote ? quote.location : location
-    }
-
-    private var hasMorePages: Bool {
-        hasLoaded && moreInventoryAvailable
-    }
-
-    private var quoteAvailability: InventoryAvailability.Summary {
-        InventoryAvailability.summary(
-            items: items,
-            location: selectedLocation.nilIfBlank,
-            hasMorePages: hasMorePages
-        )
-    }
-
-    private var displayedInventoryTotals: InventoryTotals {
-        if let inventoryTotals {
-            return inventoryTotals
+    convenience init(forQuote: Bool, client: APIClient) {
+        self.init(forQuote: forQuote) { request, page, pageSize in
+            try await InventoryAPI(client: client).listSkus(
+                q: request.q,
+                category: request.category,
+                position: request.position,
+                brand: request.brand,
+                sortBy: request.sortBy,
+                sortOrder: request.sortOrder,
+                inStock: request.inStock,
+                location: request.location,
+                page: page,
+                pageSize: pageSize
+            )
         }
+    }
 
+    init(forQuote: Bool, loader: @escaping Loader) {
+        self.forQuote = forQuote
+        // The quote picker refreshes history for all candidates per page.
+        // Retain its larger batch to avoid repeated price requests.
+        super.init(pageSize: forQuote ? 1000 : 100, loader: loader)
+    }
+
+    override func didAccept(_ result: InventorySkuPage, scope: InventoryListRequest) {
+        if forQuote {
+            cachedPriceRequest = nil
+            quoteAvailability = InventoryAvailability.summary(items: items, location: scope.location, hasMorePages: hasMore)
+        } else {
+            serverTotals = result.page == 1 ? result.totals : (result.totals ?? serverTotals)
+            totals = serverTotals ?? loadedTotals(location: scope.location)
+        }
+    }
+
+    /// Normalization deduplicates and sorts every loaded ID. Reuse it across
+    /// row renders, cart edits and typing while the customer and pages match.
+    func priceRequest(customerID: String?) -> SalePriceRequest {
+        guard forQuote, latestPage != nil, let customerID = customerID?.nilIfBlank else {
+            return SalePriceRequest(customerId: nil, skuIds: [])
+        }
+        if let cachedPriceRequest, cachedPriceRequest.customerId == customerID {
+            return cachedPriceRequest
+        }
+        let request = SalePriceRequest(customerId: customerID, skuIds: items.map(\.id))
+        cachedPriceRequest = request
+        return request
+    }
+
+    private func loadedTotals(location selectedWarehouse: String?) -> InventoryTotals {
         // One pass over `items`, and one pass over each SKU's inventory rows:
         // on-hand feeds three of the four totals, so it is resolved once per SKU
         // rather than recomputed for units, cost value, and retail value.
-        let selectedWarehouse = selectedLocation.nilIfBlank
         var units = 0
         var reserved = 0
         var costValue = 0.0
@@ -704,6 +787,68 @@ struct InventoryListNativeView: View {
             location: selectedWarehouse
         )
     }
+}
+
+struct InventoryListNativeView: View {
+    var selectForQuote = false
+    var dismissAfterSelection = true
+
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @EnvironmentObject private var auth: AuthStore
+    @EnvironmentObject private var i18n: I18nStore
+    @EnvironmentObject private var navigation: AppNavigationModel
+    @EnvironmentObject private var quote: QuoteStore
+
+    @StateObject private var store: InventoryListStore
+    private let client: APIClient
+    @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.scrollListControls) private var scrollControls
+
+    init(selectForQuote: Bool = false, dismissAfterSelection: Bool = true, client: APIClient = .shared) {
+        self.selectForQuote = selectForQuote
+        self.dismissAfterSelection = dismissAfterSelection
+        self.client = client
+        _store = StateObject(wrappedValue: InventoryListStore(forQuote: selectForQuote, client: client))
+    }
+
+    @StateObject private var priceHistory = SalePriceHistoryStore()
+    private var priceRequest: SalePriceRequest {
+        store.priceRequest(customerID: selectForQuote ? quote.customer?.id : nil)
+    }
+
+    @State private var q = ""
+    @State private var committedQuery: String?
+    @State private var category = ""
+    @State private var position = ""
+    @State private var brand = ""
+    @State private var brands: [String] = []
+    @State private var sortBy = ""
+    @State private var sortOrder = "asc"
+    // Out-of-stock rows are hidden by default; this opts back into them.
+    @State private var showZeroStock = false
+    @State private var warehouses: [Warehouse] = []
+    @State private var location = ""
+    @State private var didChooseInitialLocation = false
+    @State private var loadingWarehouses = false
+    @State private var warehouseLookupFinished = false
+    @State private var warehouseError: String?
+    @State private var addingSkuID: String?
+    @State private var salePriceError: String?
+    @State private var selectingRows = false
+    @State private var selectedSkuIDs: Set<String> = []
+    @State private var showingExportOptions = false
+    @State private var scrollSkuID: String?
+    @State private var inventoryDetailRevision = 0
+
+    private var selectedLocation: String {
+        selectForQuote ? quote.location : location
+    }
+
+    private var items: [TireSku] { store.items }
+    private var total: Int { store.total }
+    private var hasLoaded: Bool { store.latestPage != nil }
+    private var errorMessage: String? { store.failedPage == 1 ? store.errorMessage : nil }
 
     private var exportConfiguration: InventoryExportConfiguration {
         InventoryExportConfiguration(
@@ -735,14 +880,19 @@ struct InventoryListNativeView: View {
         )
     }
 
+    private var readyRequest: InventoryListRequest? {
+        let request = currentRequest
+        return warehouseLookupFinished && request.q == committedQuery ? request : nil
+    }
+
     private var activeFilterCount: Int {
         [category, position, brand, sortBy].filter { !$0.isEmpty }.count
     }
 
     private var activeSummary: String? {
         var parts: [String] = []
-        if !category.isEmpty { parts.append(InventoryLabels.category(category)) }
-        if !position.isEmpty { parts.append(InventoryLabels.position(position)) }
+        if !category.isEmpty { parts.append(InventoryLabels.label(category, in: TireFilterOptions.categories, using: i18n)) }
+        if !position.isEmpty { parts.append(InventoryLabels.label(position, in: TireFilterOptions.positions, using: i18n)) }
         if !brand.isEmpty { parts.append(brand) }
         if !sortBy.isEmpty {
             let label = sortBy == "priceFleet" ? i18n.t("sku.fleetPrice") : InventoryLabels.sort(sortBy)
@@ -755,7 +905,8 @@ struct InventoryListNativeView: View {
         GeometryReader { proxy in
             let usesSplit = !selectForQuote && BrowsingWorkspaceLayout.usesSplitView(
                 width: proxy.size.width,
-                horizontalSizeClass: horizontalSizeClass
+                horizontalSizeClass: horizontalSizeClass,
+                textSize: textSize
             )
 
             Group {
@@ -772,12 +923,22 @@ struct InventoryListNativeView: View {
             .frame(width: proxy.size.width, height: proxy.size.height)
         }
         .background(Theme.background)
-        .task {
-            if warehouses.isEmpty { await loadWarehouses() }
-            if brands.isEmpty { await loadBrands() }
-            if !hasLoaded || loadedInventoryRequest != currentRequest { await reload() }
+        .task { if warehouses.isEmpty { await loadWarehouses() } }
+        .task { if brands.isEmpty { await loadBrands() } }
+        .task(id: q.nilIfBlank) { [query = q.nilIfBlank] in
+            guard query != committedQuery else { return }
+            if query != nil { try? await Task.sleep(for: .milliseconds(300)) }
+            guard !Task.isCancelled else { return }
+            committedQuery = query
         }
-        .task(id: priceRequest) { await priceHistory.load(priceRequest) }
+        .task(id: readyRequest) { [request = readyRequest] in
+            guard let request, !Task.isCancelled, request == currentRequest,
+                  store.scope != request || !hasLoaded else { return }
+            await reload()
+        }
+        .task(id: priceRequest) { [request = priceRequest] in
+            if selectForQuote { await priceHistory.load(request) }
+        }
         .task {
             guard selectForQuote else { return }
             do {
@@ -785,14 +946,6 @@ struct InventoryListNativeView: View {
             } catch {
                 salePriceError = (error as? LocalizedError)?.errorDescription ?? i18n.t("salePrice.resolveError")
             }
-        }
-        .onChange(of: quote.location) { _, _ in
-            if selectForQuote {
-                Task { await reload() }
-            }
-        }
-        .onDisappear {
-            searchTask?.cancel()
         }
         .debugLayoutProbe("InventoryScreen")
         .toolbar {
@@ -815,6 +968,7 @@ struct InventoryListNativeView: View {
         .safeAreaInset(edge: .bottom) {
             if selectingRows && !selectForQuote {
                 selectionBar
+                    .disabled(store.scope != currentRequest)
             }
         }
         .sheet(isPresented: $showingExportOptions) {
@@ -823,6 +977,7 @@ struct InventoryListNativeView: View {
         .onReceive(NotificationCenter.default.publisher(for: .browsingRecordDidChange)) { note in
             guard let change = note.object as? BrowsingRecordChange, change.kind == .inventory else { return }
             if change.deleted {
+                selectedSkuIDs.remove(change.id)
                 navigation.clearInventoryItem(ifSelected: change.id)
             } else if navigation.selectedInventoryID == change.id {
                 inventoryDetailRevision &+= 1
@@ -832,26 +987,40 @@ struct InventoryListNativeView: View {
     }
 
     private func inventoryListPane(usesSplitView: Bool) -> some View {
-        VStack(spacing: 0) {
-            filters
-
-            if hasLoaded {
-                inventoryTotal
-            }
-
-            Group {
-                if loading && !hasLoaded {
-                    LoadingView(label: "Loading...")
-                } else if let errorMessage, !hasLoaded {
-                    RetryView(message: errorMessage) { Task { await reload() } }
-                } else if hasLoaded && items.isEmpty && !hasMorePages {
-                    EmptyStateView(text: emptyMessage)
-                } else if hasLoaded {
-                    inventoryList(usesSplitView: usesSplitView)
-                } else {
-                    LoadingView(label: "Loading...")
+        let request = priceRequest
+        return AdaptiveFilterList {
+            VStack(spacing: 0) {
+                filters
+                if scrollControls, hasLoaded, !items.isEmpty || store.hasMore {
+                    inventoryTotal
                 }
             }
+        } rows: {
+            if let errorMessage, items.isEmpty {
+                RetryView(message: errorMessage) { Task { await reload() } }
+            } else if hasLoaded && items.isEmpty && !store.hasMore {
+                emptyInventory
+            } else if hasLoaded {
+                if !scrollControls {
+                    inventoryTotal
+                        .listRowInsets(EdgeInsets())
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Theme.background)
+                }
+                inventoryRows(usesSplitView: usesSplitView, request: request)
+                    .disabled(store.scope != currentRequest)
+            } else {
+                LoadingView(label: i18n.t("common.loading"))
+            }
+        }
+        .scrollPosition(id: $scrollSkuID)
+        .scrollContentBackground(.hidden)
+        .background(Theme.background)
+        .refreshable {
+            guard warehouseLookupFinished, readyRequest != nil else { return }
+            await reload()
+            // A changed candidate set starts its own task.
+            if selectForQuote, request == priceRequest { await priceHistory.load(request) }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -887,6 +1056,7 @@ struct InventoryListNativeView: View {
             } label: {
                 Label(i18n.t("common.export"), systemImage: "square.and.arrow.up")
             }
+            .disabled(!hasLoaded || store.scope != currentRequest)
             Button {
                 selectingRows = true
             } label: {
@@ -897,12 +1067,11 @@ struct InventoryListNativeView: View {
 
     private var inventoryTotal: some View {
         Group {
-            if selectForQuote {
-                HStack(spacing: Theme.Space.sm) {
+            if let summary = store.quoteAvailability {
+                AdaptiveStack {
                     Image(systemName: "shippingbox.fill")
                         .foregroundStyle(Theme.primary)
 
-                    let summary = quoteAvailability
                     let quantity = summary.quantity
                     VStack(alignment: .leading, spacing: 1) {
                         Text(summary.title)
@@ -913,21 +1082,19 @@ struct InventoryListNativeView: View {
                             .font(.headline.monospacedDigit())
                             .foregroundStyle(Theme.text)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
-                    Spacer(minLength: Theme.Space.sm)
-
-                    Text("\(total.formatted()) \(total == 1 ? "SKU" : "SKUs")")
+                    Text(i18n.t(total == 1 ? "inventory.oneSku" : "inventory.skuCount", ["n": total.formatted()]))
                         .font(.caption.weight(.semibold).monospacedDigit())
                         .foregroundStyle(Theme.muted)
                 }
-            } else {
-                let totals = displayedInventoryTotals
+            } else if let totals = store.totals {
                 VStack(alignment: .leading, spacing: Theme.Space.sm) {
-                    if inventoryTotals == nil && hasMorePages {
-                        Text("Totals for loaded items")
+                    if store.serverTotals == nil && store.hasMore {
+                        Text(i18n.t("inventory.loadedTotals"))
                             .font(.caption).foregroundStyle(Theme.muted)
                     }
-                    HStack(alignment: .firstTextBaseline) {
+                    inventorySummaryLayout {
                         VStack(alignment: .leading, spacing: 2) {
                             Text((totals.location ?? i18n.t("inventory.allWarehouses")).uppercased())
                                 .font(.caption2.weight(.bold))
@@ -944,29 +1111,30 @@ struct InventoryListNativeView: View {
                             }
                         }
 
-                        Spacer(minLength: Theme.Space.md)
+                        if !textSize.isAccessibilitySize { Spacer(minLength: Theme.Space.md) }
 
-                        VStack(alignment: .trailing, spacing: 3) {
-                            Text("\(totals.skus.formatted()) SKUs")
+                        VStack(alignment: textSize.isAccessibilitySize ? .leading : .trailing, spacing: 3) {
+                            Text(i18n.t(totals.skus == 1 ? "inventory.oneSku" : "inventory.skuCount", ["n": totals.skus.formatted()]))
                                 .font(.subheadline.weight(.semibold).monospacedDigit())
                                 .foregroundStyle(Theme.text)
-                            Text("\(totals.available.formatted()) available · \(totals.reserved.formatted()) reserved")
+                            Text(i18n.t("inventory.availability", [
+                                "available": totals.available.formatted(), "reserved": totals.reserved.formatted()
+                            ]))
                                 .font(.caption2.monospacedDigit())
                                 .foregroundStyle(Theme.muted)
                         }
                     }
 
-                    HStack(spacing: 0) {
+                    inventorySummaryLayout {
                         InventoryLedgerMetric(
-                            label: "COST VALUE",
+                            label: i18n.t("inventory.costValue"),
                             value: AppFormat.money(totals.costValue)
                         )
 
                         Divider()
-                            .padding(.horizontal, Theme.Space.md)
 
                         InventoryLedgerMetric(
-                            label: "RETAIL VALUE",
+                            label: i18n.t("inventory.retailValue"),
                             value: AppFormat.money(totals.retailValue)
                         )
                     }
@@ -989,59 +1157,54 @@ struct InventoryListNativeView: View {
         .accessibilityElement(children: .combine)
     }
 
-    private func inventoryList(usesSplitView: Bool) -> some View {
-        List {
-            if let errorMessage {
-                VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                    Text(errorMessage).font(.caption).foregroundStyle(Theme.danger)
-                    Button("Retry refresh") { Task { await reload() } }
-                        .buttonStyle(.borderless)
-                }
-            }
-            if selectForQuote {
-                SalePriceHistoryStatusView(history: priceHistory, request: priceRequest)
-                if let salePriceError {
-                    Text(salePriceError)
-                        .font(.caption)
-                        .foregroundStyle(Theme.danger)
-                }
-            }
-            ForEach(items) { sku in
-                skuRow(sku, usesSplitView: usesSplitView)
-                    .listRowInsets(EdgeInsets(
-                        top: Theme.Space.xs,
-                        leading: Theme.Space.lg,
-                        bottom: Theme.Space.xs,
-                        trailing: Theme.Space.lg
-                    ))
-                    .listRowSeparator(.hidden)
-                    .listRowBackground(
-                        usesSplitView && navigation.selectedInventoryID == sku.id
-                            ? Theme.primary.opacity(0.12)
-                            : Theme.background
-                    )
-                    .onAppear {
-                        if sku.id == items.last?.id {
-                            Task { await loadMoreIfNeeded() }
-                        }
-                    }
-            }
-
-            loadMoreRow
-        }
-        .listStyle(.plain)
-        .scrollPosition(id: $scrollSkuID)
-        .scrollContentBackground(.hidden)
-        .background(Theme.background)
-        .refreshable {
-            await reload()
-            if selectForQuote { await priceHistory.load(priceRequest) }
-        }
+    private var inventorySummaryLayout: AnyLayout {
+        textSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.Space.sm))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: Theme.Space.sm))
     }
 
     @ViewBuilder
-    private func skuRow(_ sku: TireSku, usesSplitView: Bool) -> some View {
+    private func inventoryRows(usesSplitView: Bool, request: SalePriceRequest) -> some View {
+        if let errorMessage {
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                Text(errorMessage).font(.caption).foregroundStyle(Theme.danger)
+                Button(i18n.t("common.retry")) { Task { await reload() } }
+                    .buttonStyle(.borderless)
+            }
+        }
         if selectForQuote {
+            SalePriceHistoryStatusView(history: priceHistory, request: request)
+            if let salePriceError {
+                Text(salePriceError)
+                    .font(.caption)
+                    .foregroundStyle(Theme.danger)
+            }
+        }
+        ForEach(items) { sku in
+            skuRow(sku, usesSplitView: usesSplitView, priceRequest: request)
+                .listRowInsets(EdgeInsets(
+                    top: Theme.Space.xs,
+                    leading: Theme.Space.lg,
+                    bottom: Theme.Space.xs,
+                    trailing: Theme.Space.lg
+                ))
+                .listRowSeparator(.hidden)
+                .listRowBackground(
+                    usesSplitView && navigation.selectedInventoryID == sku.id
+                        ? Theme.primary.opacity(0.12)
+                        : Theme.background
+                )
+        }
+
+        loadMoreRow
+            .listRowBackground(Theme.background)
+            .listRowSeparator(.hidden)
+    }
+
+    @ViewBuilder
+    private func skuRow(_ sku: TireSku, usesSplitView: Bool, priceRequest: SalePriceRequest) -> some View {
+        if selectForQuote {
+            let canAdd = canAddToQuote(sku)
             VStack(alignment: .leading, spacing: Theme.Space.sm) {
                 InventorySkuRow(
                     sku: sku,
@@ -1055,12 +1218,12 @@ struct InventoryListNativeView: View {
                     Label(i18n.t(addingSkuID == sku.id ? "salePrice.adding" : "salePrice.addStandard"), systemImage: "plus.circle")
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!canAddToQuote(sku))
+                .disabled(!canAdd)
                 SkuSalePriceChoices(
                     sku: sku,
                     history: priceHistory,
                     request: priceRequest,
-                    disabled: !canAddToQuote(sku)
+                    disabled: !canAdd
                 ) { chosenPrice in
                     Task { await addToQuote(sku, overridePrice: chosenPrice) }
                 }
@@ -1083,6 +1246,7 @@ struct InventoryListNativeView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityAddTraits(selectedSkuIDs.contains(sku.id) ? .isSelected : [])
         } else if usesSplitView {
             Button {
                 navigation.rememberInventoryItem(sku.id)
@@ -1103,8 +1267,10 @@ struct InventoryListNativeView: View {
 
     private var selectionBar: some View {
         HStack(spacing: Theme.Space.sm) {
-            Text(i18n.t("inventory.export.scopeSelected", ["n": selectedSkuIDs.count]))
+            let selected = i18n.t("inventory.export.scopeSelected", ["n": selectedSkuIDs.count])
+            Text(textSize.isAccessibilitySize ? selectedSkuIDs.count.formatted() : selected)
                 .font(.subheadline.weight(.semibold).monospacedDigit())
+                .accessibilityLabel(selected)
 
             Spacer(minLength: Theme.Space.sm)
 
@@ -1113,7 +1279,7 @@ struct InventoryListNativeView: View {
                     selectedSkuIDs.removeAll()
                 } label: {
                     Image(systemName: "xmark")
-                        .frame(width: 40, height: 40)
+                        .frame(minWidth: 44, minHeight: 44)
                 }
                 .buttonStyle(.plain)
                 .background(Theme.card)
@@ -1133,7 +1299,7 @@ struct InventoryListNativeView: View {
                     )
                 } label: {
                     Image(systemName: "plus.forwardslash.minus")
-                        .frame(width: 40, height: 40)
+                        .frame(minWidth: 44, minHeight: 44)
                         .background(Theme.card)
                         .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
                         .overlay {
@@ -1150,7 +1316,7 @@ struct InventoryListNativeView: View {
                 showingExportOptions = true
             } label: {
                 Image(systemName: "square.and.arrow.up")
-                    .frame(width: 42, height: 42)
+                    .frame(minWidth: 44, minHeight: 44)
                     .background(Theme.primary)
                     .foregroundStyle(Theme.primaryText)
                     .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
@@ -1167,17 +1333,7 @@ struct InventoryListNativeView: View {
 
     @ViewBuilder
     private var loadMoreRow: some View {
-        if loadingMore {
-            HStack(spacing: Theme.Space.sm) {
-                Spacer()
-                ProgressView()
-                Text("Loading more...")
-                    .font(.caption)
-                    .foregroundStyle(Theme.muted)
-                Spacer()
-            }
-            .padding(.vertical, Theme.Space.md)
-        } else if let loadMoreError {
+        if let loadMoreError = store.errorMessage, store.failedPage != 1 {
             Button {
                 Task { await loadMoreIfNeeded() }
             } label: {
@@ -1188,12 +1344,11 @@ struct InventoryListNativeView: View {
                     Text(loadMoreError)
                         .font(.caption2)
                         .foregroundStyle(Theme.muted)
-                        .lineLimit(1)
                 }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, Theme.Space.sm)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, Theme.Space.sm)
             }
-        } else if hasMorePages && errorMessage == nil {
+        } else if store.hasMore && errorMessage == nil {
             HStack(spacing: Theme.Space.sm) {
                 Spacer()
                 ProgressView()
@@ -1203,11 +1358,9 @@ struct InventoryListNativeView: View {
                 Spacer()
             }
             .padding(.vertical, Theme.Space.md)
-            .onAppear {
-                Task { await loadMoreIfNeeded() }
-            }
+            .task(id: store.latestPage?.page) { await loadMoreIfNeeded() }
         } else if hasLoaded && !items.isEmpty {
-            Text("\(items.count) shown")
+            Text(i18n.t("inventory.rowsShown", ["n": items.count.formatted()]))
                 .font(.caption)
                 .foregroundStyle(Theme.muted)
                 .frame(maxWidth: .infinity)
@@ -1225,23 +1378,9 @@ struct InventoryListNativeView: View {
             warehouseFilter
 
             if let activeSummary {
-                HStack(spacing: Theme.Space.sm) {
-                    Text(activeSummary)
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    Spacer(minLength: Theme.Space.sm)
-
-                    Button("Reset") {
-                        resetFilters(includeSearch: false)
-                    }
-                    .font(.caption)
-                    .fontWeight(.semibold)
-                    .foregroundStyle(Theme.primary)
+                BrowsingActiveFilters(summary: activeSummary) {
+                    resetFilters(includeSearch: false)
                 }
-                .frame(height: 22)
             }
         }
         .padding(.horizontal, Theme.Space.lg)
@@ -1252,7 +1391,7 @@ struct InventoryListNativeView: View {
 
     @ViewBuilder
     private var warehouseFilter: some View {
-        if loadingWarehouses {
+        if !warehouseLookupFinished || loadingWarehouses {
             HStack(spacing: Theme.Space.sm) {
                 ProgressView()
                     .tint(Theme.primary)
@@ -1260,15 +1399,56 @@ struct InventoryListNativeView: View {
                     .font(.caption)
                     .foregroundStyle(Theme.muted)
             }
-            .frame(height: 32)
+            .frame(minHeight: 32)
         } else if warehouses.isEmpty {
-            Label(
-                warehouseError ?? "No active warehouses are available.",
-                systemImage: "exclamationmark.triangle.fill"
-            )
-            .font(.caption)
-            .foregroundStyle(warehouseError == nil ? Theme.muted : Theme.danger)
-            .frame(height: 32)
+            AdaptiveStack {
+                Label(
+                    warehouseError ?? i18n.t("stockAdjust.noWarehouses"),
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.caption)
+                .foregroundStyle(warehouseError == nil ? Theme.muted : Theme.danger)
+                if warehouseError != nil {
+                    Button(i18n.t("common.retry")) { Task { await loadWarehouses() } }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+            }
+            .frame(minHeight: 32)
+        } else if textSize.isAccessibilitySize && !selectForQuote {
+            Menu {
+                Toggle(i18n.t("inventory.hideOutOfStock"), isOn: Binding(
+                    get: { !showZeroStock }, set: { showZeroStock = !$0 }
+                ))
+                Picker(i18n.t("inventory.warehouse"), selection: $location) {
+                    Text(i18n.t("inventory.allWarehouses")).tag("")
+                    ForEach(warehouses) { warehouse in
+                        Text(warehouseLabel(warehouse.code)).tag(warehouse.code)
+                    }
+                }
+            } label: {
+                let stock = i18n.t(showZeroStock ? "inventory.allStock" : "inventory.inStock")
+                let warehouse = location.nilIfBlank ?? i18n.t("inventory.allWarehouses")
+                HStack(alignment: .firstTextBaseline, spacing: Theme.Space.sm) {
+                    Image(systemName: "building.2")
+                    ViewThatFits(in: .horizontal) {
+                        Text("\(warehouse) · \(stock)").fixedSize()
+                        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                            Text(warehouse)
+                            Text(stock)
+                        }
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.primary)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .contentShape(Rectangle())
+                .accessibilityLabel("\(warehouse) · \(stock)")
+            }
+            .buttonStyle(.plain)
         } else if selectForQuote {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: Theme.Space.sm) {
@@ -1282,13 +1462,14 @@ struct InventoryListNativeView: View {
                         .foregroundStyle(Theme.muted)
 
                     CompactFilterChip(
-                        title: selectedLocation.isEmpty ? "All warehouses" : selectedLocation,
+                        title: selectedLocation.isEmpty ? i18n.t("inventory.allWarehouses") : selectedLocation,
                         selected: true,
-                        accessibilityLabel: warehouseLabel(selectedLocation)
+                        accessibilityLabel: warehouseLabel(selectedLocation),
+                        minimumHeight: 44
                     )
                 }
             }
-            .frame(height: 32)
+            .fixedSize(horizontal: false, vertical: true)
         } else {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: Theme.Space.sm) {
@@ -1302,9 +1483,10 @@ struct InventoryListNativeView: View {
                         .foregroundStyle(Theme.muted)
 
                     CompactFilterChip(
-                        title: "All warehouses",
+                        title: i18n.t("inventory.allWarehouses"),
                         selected: location.isEmpty,
-                        accessibilityLabel: "All warehouses"
+                        accessibilityLabel: i18n.t("inventory.allWarehouses"),
+                        minimumHeight: 44
                     ) {
                         selectWarehouse("")
                     }
@@ -1313,29 +1495,29 @@ struct InventoryListNativeView: View {
                         CompactFilterChip(
                             title: warehouse.code,
                             selected: location == warehouse.code,
-                            accessibilityLabel: "\(warehouse.code) — \(warehouse.name)"
+                            accessibilityLabel: "\(warehouse.code) — \(warehouse.name)",
+                            minimumHeight: 44
                         ) {
                             selectWarehouse(warehouse.code)
                         }
                     }
                 }
             }
-            .frame(height: 32)
+            .fixedSize(horizontal: false, vertical: true)
         }
     }
 
     private var stockScopeChip: some View {
         Button {
             showZeroStock.toggle()
-            Task { await reload() }
         } label: {
             Label(
-                showZeroStock ? "All stock" : "In stock",
+                i18n.t(showZeroStock ? "inventory.allStock" : "inventory.inStock"),
                 systemImage: showZeroStock ? "shippingbox" : "shippingbox.fill"
             )
             .font(.caption.weight(.semibold))
             .padding(.horizontal, Theme.Space.md)
-            .frame(height: 30)
+            .frame(minHeight: 44)
             .background(showZeroStock ? Theme.card : Theme.primary.opacity(0.12))
             .foregroundStyle(showZeroStock ? Theme.text : Theme.primary)
             .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
@@ -1350,63 +1532,29 @@ struct InventoryListNativeView: View {
     }
 
     private var compactSearchField: some View {
-        HStack(spacing: Theme.Space.sm) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(Theme.muted)
-
-            TextField(i18n.t("inventory.search"), text: $q)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.search)
-                .onSubmit {
-                    searchTask?.cancel()
-                    Task { await reload() }
-                }
-                .onChange(of: q) { _, _ in
-                    scheduleSearch()
-                }
-
-            if !q.isEmpty {
-                Button {
-                    q = ""
-                    searchTask?.cancel()
-                    Task { await reload() }
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(Theme.muted)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Clear search")
-            }
+        BrowsingSearchField(prompt: i18n.t("inventory.search"), query: $q) {
+            committedQuery = q.nilIfBlank
         }
-        .padding(.horizontal, Theme.Space.md)
-        .frame(height: 42)
-        .background(Theme.card)
-        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.Radius.sm)
-                .stroke(Theme.border)
-        )
     }
 
     private var filterMenu: some View {
         Menu {
             Section("Category") {
-                ForEach(InventoryLabels.categoryOptions, id: \.0) { option in
+                ForEach(TireFilterOptions.categories) { option in
                     Button {
-                        updateFilter($category, option.0)
+                        updateFilter($category, option.value)
                     } label: {
-                        menuLabel(option.1, selected: category == option.0)
+                        menuLabel(i18n.t(option.labelKey), selected: category == option.value)
                     }
                 }
             }
 
             Section("Position") {
-                ForEach(InventoryLabels.positionOptions, id: \.0) { option in
+                ForEach(TireFilterOptions.positions) { option in
                     Button {
-                        updateFilter($position, option.0)
+                        updateFilter($position, option.value)
                     } label: {
-                        menuLabel(option.1, selected: position == option.0)
+                        menuLabel(i18n.t(option.labelKey), selected: position == option.value)
                     }
                 }
             }
@@ -1460,30 +1608,10 @@ struct InventoryListNativeView: View {
             }
             .disabled(!hasActiveFilters && !showZeroStock)
         } label: {
-            ZStack(alignment: .topTrailing) {
-                Image(systemName: activeFilterCount > 0 ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-                    .font(.title3)
-                    .frame(width: 42, height: 42)
-                    .background(Theme.card)
-                    .foregroundStyle(activeFilterCount > 0 ? Theme.primary : Theme.text)
-                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: Theme.Radius.sm)
-                            .stroke(Theme.border)
-                    )
-
-                if activeFilterCount > 0 {
-                    Text("\(activeFilterCount)")
-                        .font(.system(size: 10, weight: .bold))
-                        .frame(width: 16, height: 16)
-                        .background(Theme.primary)
-                        .foregroundStyle(Theme.primaryText)
-                        .clipShape(Circle())
-                        .offset(x: 4, y: -4)
-                }
-            }
+            BrowsingFilterIcon(count: activeFilterCount)
         }
         .accessibilityLabel("Inventory filters")
+        .accessibilityValue(activeSummary ?? "")
     }
 
     private func menuLabel(_ title: String, selected: Bool) -> some View {
@@ -1496,23 +1624,29 @@ struct InventoryListNativeView: View {
         }
     }
 
-    private var emptyMessage: String {
-        if !showZeroStock {
-            return "No in-stock items found. Turn on Show 0 to include them."
+    private var emptyInventory: some View {
+        ContentUnavailableView {
+            Label(i18n.t("inventory.empty"), systemImage: "magnifyingglass")
+        } actions: {
+            if !showZeroStock {
+                Button(i18n.t("inventory.allStock")) { showZeroStock = true }
+                    .buttonStyle(.borderedProminent)
+            }
+            if q.nilIfBlank != nil || hasActiveFilters {
+                Button("Reset filters") { resetFilters(includeSearch: true) }
+                    .buttonStyle(.bordered)
+            }
         }
-        return "No inventory found."
     }
 
     private func updateFilter(_ selected: Binding<String>, _ value: String) {
         guard selected.wrappedValue != value else { return }
         selected.wrappedValue = value
-        Task { await reload() }
     }
 
     private func selectWarehouse(_ code: String) {
         guard location != code else { return }
         location = code
-        Task { await reload() }
     }
 
     private func updateSort(_ value: String) {
@@ -1521,13 +1655,11 @@ struct InventoryListNativeView: View {
         if value.isEmpty {
             sortOrder = "asc"
         }
-        Task { await reload() }
     }
 
     private func updateSortOrder(_ value: String) {
         guard sortOrder != value else { return }
         sortOrder = value
-        Task { await reload() }
     }
 
     private func resetFilters(includeSearch: Bool) {
@@ -1540,20 +1672,12 @@ struct InventoryListNativeView: View {
         sortBy = ""
         sortOrder = "asc"
         showZeroStock = false
-        Task { await reload() }
-    }
-
-    private func scheduleSearch() {
-        searchTask?.cancel()
-        searchTask = Task {
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            guard !Task.isCancelled else { return }
-            await reload()
-        }
     }
 
     private func availableToAdd(_ sku: TireSku) -> Int {
-        let inCart = quote.lines.filter { $0.itemType == "SKU" && $0.itemId == sku.id }.reduce(0) { $0 + $1.qty }
+        let inCart = quote.lines.reduce(into: 0) { count, line in
+            if line.itemType == "SKU" && line.itemId == sku.id { count += line.qty }
+        }
         return max(0, InventoryAvailability.quantity(for: sku, location: selectedLocation.nilIfBlank) - inCart)
     }
 
@@ -1590,100 +1714,29 @@ struct InventoryListNativeView: View {
 
     @MainActor
     private func reload() async {
-        let request = currentRequest
-        if loadedInventoryRequest != request {
-            selectedSkuIDs = PagedSelection.reconciled(selectedSkuIDs, loadedIDs: [], complete: false, scopeChanged: true)
-            items = []
-            total = 0
-            inventoryTotals = nil
-            loadedPage = 0
-            moreInventoryAvailable = false
-            hasLoaded = false
-        }
-        loadedInventoryRequest = request
-        loadingMore = false
-        await loadPage(1, reset: true, request: request)
+        guard let request = readyRequest, !Task.isCancelled else { return }
+        if store.scope != request { selectedSkuIDs.removeAll() }
+        await store.reload(scope: request)
+        reconcileSelection()
     }
 
     @MainActor
     private func loadMoreIfNeeded() async {
-        guard hasMorePages, !loading, !loadingMore, errorMessage == nil,
-              let request = loadedInventoryRequest, request == currentRequest else { return }
-        await loadPage(loadedPage + 1, reset: false, request: request)
+        guard store.hasMore, !store.loading, store.scope == readyRequest else { return }
+        await store.loadMore()
+        reconcileSelection()
     }
 
-    @MainActor
-    private func loadPage(_ page: Int, reset: Bool, request: InventoryListRequest) async {
-        let requestID = UUID()
-        loadRequestID = requestID
-        if reset {
-            loading = true
-            errorMessage = nil
-            loadMoreError = nil
-        } else {
-            loadingMore = true
-            loadMoreError = nil
-        }
-        defer {
-            if loadRequestID == requestID {
-                if reset {
-                    loading = false
-                } else {
-                    loadingMore = false
-                }
-            }
-        }
-
-        do {
-            let pageData = try await requestInventoryPage(page, request: request)
-            guard loadRequestID == requestID, request == currentRequest, !Task.isCancelled else { return }
-
-            total = pageData.total
-            inventoryTotals = reset ? pageData.totals : (pageData.totals ?? inventoryTotals)
-            loadedPage = pageData.page
-            moreInventoryAvailable = !pageData.items.isEmpty
-                && pageData.page * max(1, pageData.pageSize) < pageData.total
-            hasLoaded = true
-
-            if reset {
-                items = pageData.items
-            } else {
-                var existingIds = Set(items.map(\.id))
-                items.append(contentsOf: pageData.items.filter { existingIds.insert($0.id).inserted })
-            }
-            selectedSkuIDs = PagedSelection.reconciled(selectedSkuIDs, loadedIDs: Set(items.map(\.id)), complete: !moreInventoryAvailable)
-        } catch {
-            guard loadRequestID == requestID, request == currentRequest, !isCancellation(error) else { return }
-
-            let message = (error as? LocalizedError)?.errorDescription ?? "Could not load inventory."
-            if reset {
-                errorMessage = message
-                hasLoaded = !items.isEmpty
-            } else {
-                loadMoreError = message
-            }
-        }
-    }
-
-    private func requestInventoryPage(_ page: Int, request: InventoryListRequest) async throws -> InventorySkuPage {
-        try await InventoryAPI().listSkus(
-            q: request.q,
-            category: request.category,
-            position: request.position,
-            brand: request.brand,
-            sortBy: request.sortBy,
-            sortOrder: request.sortOrder,
-            inStock: request.inStock,
-            location: request.location,
-            page: page,
-            pageSize: pageSize
-        )
+    private func reconcileSelection() {
+        guard !selectedSkuIDs.isEmpty, !store.loading, store.errorMessage == nil,
+              hasLoaded, !store.hasMore else { return }
+        selectedSkuIDs = PagedSelection.reconciled(selectedSkuIDs, loadedIDs: Set(items.map(\.id)), complete: true)
     }
 
     @MainActor
     private func loadBrands() async {
         do {
-            brands = try await InventoryAPI().listBrands()
+            brands = try await InventoryAPI(client: client).listBrands()
         } catch {
             brands = []
         }
@@ -1696,8 +1749,9 @@ struct InventoryListNativeView: View {
         defer { loadingWarehouses = false }
 
         do {
-            warehouses = try await WarehousesAPI().list(activeOnly: true)
-
+            let active = try await WarehousesAPI(client: client).list(activeOnly: true)
+            guard !Task.isCancelled else { return }
+            warehouses = active
             if selectForQuote {
                 if quote.location.nilIfBlank == nil {
                     quote.setLocation(defaultSaleLocation())
@@ -1707,9 +1761,11 @@ struct InventoryListNativeView: View {
                 didChooseInitialLocation = true
             }
         } catch {
+            guard !Task.isCancelled else { return }
             warehouses = []
             warehouseError = (error as? LocalizedError)?.errorDescription ?? "Could not load warehouses."
         }
+        warehouseLookupFinished = true
     }
 
     private func defaultInventoryLocation() -> String {
@@ -1730,21 +1786,9 @@ struct InventoryListNativeView: View {
 
     private func warehouseLabel(_ code: String) -> String {
         guard let warehouse = warehouses.first(where: { $0.code == code }) else {
-            return code.isEmpty ? "All warehouses" : code
+            return code.isEmpty ? i18n.t("inventory.allWarehouses") : code
         }
         return "\(warehouse.code) — \(warehouse.name)"
-    }
-
-    private func isCancellation(_ error: Error) -> Bool {
-        if error is CancellationError {
-            return true
-        }
-
-        if let urlError = error as? URLError, urlError.code == .cancelled {
-            return true
-        }
-
-        return false
     }
 }
 
@@ -1755,15 +1799,12 @@ private struct InventoryLedgerMetric: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(label)
-                .font(.system(size: 9, weight: .bold))
-                .tracking(0.7)
+                .font(.caption2.weight(.medium))
                 .foregroundStyle(Theme.muted)
 
-            Text(value)
-                .font(.caption.weight(.semibold).monospacedDigit())
+            MetricValue(value: value)
+                .font(.subheadline.weight(.semibold).monospacedDigit())
                 .foregroundStyle(Theme.text)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -1776,6 +1817,7 @@ private struct InventorySkuRow: View {
     var showsAvailableQuantity = false
 
     @EnvironmentObject private var i18n: I18nStore
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     private var selectedInventory: TireSkuInventory? {
         guard let location else { return nil }
@@ -1810,35 +1852,35 @@ private struct InventorySkuRow: View {
         return "\(brand) \(model)"
     }
 
-    private var stockColor: Color {
-        if displayedQuantity == 0 {
+    private func stockColor(_ quantity: Int) -> Color {
+        if quantity == 0 {
             return Theme.muted
         }
-        if displayedQuantity <= sku.reorderPoint {
+        if quantity <= sku.reorderPoint {
             return Theme.danger
         }
         return Theme.success
     }
 
     private var quantityLabel: String {
-        showsAvailableQuantity ? "AVAILABLE" : i18n.t("inventory.onHand").uppercased()
+        i18n.t(showsAvailableQuantity ? "inventory.available" : "inventory.onHand")
     }
 
     private var inventoryDetail: String {
         if showsAvailableQuantity {
             if let location {
                 let reserved = selectedInventory?.qtyReserved ?? 0
-                return "\(location) · \(reserved) reserved"
+                return "\(location) · \(i18n.t("inventory.reserved", ["n": reserved]))"
             }
             return sku.inventory.isEmpty
-                ? "No warehouse stock"
+                ? i18n.t("inventory.noStock")
                 : "\(sku.inventory.count) \(sku.inventory.count == 1 ? "warehouse" : "warehouses")"
         }
 
         if let location {
             let cost = selectedInventory.map { AppFormat.money($0.unitCost) } ?? "—"
             return showsUnitCost
-                ? "\(location) · Unit cost \(cost)"
+                ? "\(location) · \(i18n.t("inventory.unitCost", ["cost": cost]))"
                 : location
         }
 
@@ -1849,85 +1891,86 @@ private struct InventorySkuRow: View {
                     ? "\(row.location) \(row.qtyOnHand) · \(AppFormat.money(row.unitCost)) cost"
                     : "\(row.location) \(row.qtyOnHand)"
             }
-        return rows.isEmpty ? "No warehouse stock" : rows.joined(separator: "  |  ")
+        return rows.isEmpty ? i18n.t("inventory.noStock") : rows.joined(separator: "  |  ")
+    }
+
+    private var stockBadge: some View {
+        let quantity = displayedQuantity
+        let color = stockColor(quantity)
+        return HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
+            Text(quantity.formatted())
+                .font(.subheadline.weight(.bold).monospacedDigit())
+            Text(quantityLabel)
+                .font(.caption2.weight(.semibold))
+        }
+        .foregroundStyle(color)
+        .padding(.horizontal, Theme.Space.sm)
+        .padding(.vertical, Theme.Space.xs)
+        .background(color.opacity(0.1), in: RoundedRectangle(cornerRadius: Theme.Radius.sm))
+        .layoutPriority(1)
+    }
+
+    private func price(_ label: String, amount: String?, unset: String? = nil) -> some View {
+        let formatted = amount.map { AppFormat.money($0) }
+        return VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(Theme.muted)
+            Text(formatted ?? "—")
+                .font(.subheadline.weight(.semibold).monospacedDigit())
+                .foregroundStyle(Theme.text)
+                .accessibilityLabel(formatted ?? unset ?? "—")
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var prices: some View {
+        Group {
+            price(i18n.t("sku.retail"), amount: sku.priceRetail)
+            price(i18n.t("sku.wholesale"), amount: sku.priceWholesale, unset: i18n.t("salePrice.wholesaleUnset"))
+            price(i18n.t("sku.fleet"), amount: sku.priceFleet, unset: i18n.t("salePrice.fleetUnset"))
+        }
     }
 
     var body: some View {
+        let heading = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.Space.xs))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: Theme.Space.sm))
+        let priceViews = prices
         VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .top, spacing: Theme.Space.md) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(displayName)
-                        .font(.headline)
-                        .foregroundStyle(Theme.text)
-                        .lineLimit(2)
-
-                    Text("\(sku.size)  ·  \(sku.sku)")
-                        .font(.subheadline.monospaced())
-                        .foregroundStyle(Theme.muted)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                }
-
-                Spacer(minLength: 0)
-
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text(AppFormat.money(sku.priceRetail))
-                        .font(.subheadline.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(Theme.text)
-                    Text(i18n.t("sku.retail").uppercased())
-                        .font(.system(size: 9, weight: .bold))
-                        .tracking(0.6)
-                        .foregroundStyle(Theme.muted)
-                    Text(sku.priceWholesale.map { AppFormat.money($0) } ?? "—")
-                        .font(.subheadline.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(Theme.text)
-                    Text(i18n.t("sku.wholesale").uppercased())
-                        .font(.system(size: 9, weight: .bold))
-                        .tracking(0.6)
-                        .foregroundStyle(Theme.muted)
-                    Text(sku.priceFleet.map { AppFormat.money($0) } ?? i18n.t("salePrice.fleetUnset"))
-                        .font(.subheadline.weight(.semibold).monospacedDigit())
-                        .foregroundStyle(Theme.text)
-                    Text(i18n.t("sku.fleet").uppercased())
-                        .font(.system(size: 9, weight: .bold))
-                        .tracking(0.6)
-                        .foregroundStyle(Theme.muted)
-                }
+            heading {
+                Text(displayName)
+                    .font(.headline)
+                    .foregroundStyle(Theme.text)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                stockBadge
             }
 
-            HStack(spacing: Theme.Space.sm) {
-                Text(InventoryLabels.category(sku.category).uppercased())
-                Text("·")
-                Text(InventoryLabels.position(sku.position).uppercased())
-
-                Spacer()
-
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    Circle()
-                        .fill(stockColor)
-                        .frame(width: 6, height: 6)
-
-                    Text(displayedQuantity.formatted())
-                        .font(.subheadline.weight(.bold).monospacedDigit())
-
-                    Text(quantityLabel)
-                        .font(.system(size: 9, weight: .bold))
-                        .tracking(0.5)
+            ViewThatFits(in: .horizontal) {
+                Text("\(sku.size) · \(sku.sku)")
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(sku.size)
+                    Text(sku.sku)
                 }
-                .foregroundStyle(stockColor)
-                .padding(.horizontal, Theme.Space.sm)
-                .frame(height: 24)
-                .background(stockColor.opacity(0.1))
-                .clipShape(Capsule())
             }
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(Theme.muted)
+            .font(.subheadline.monospaced())
+            .foregroundStyle(Theme.text)
+            .fixedSize(horizontal: false, vertical: true)
+
+            Text("\(InventoryLabels.label(sku.category, in: TireFilterOptions.categories, using: i18n)) · \(InventoryLabels.label(sku.position, in: TireFilterOptions.positions, using: i18n))")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Theme.muted)
+
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: Theme.Space.md) { priceViews }
+                VStack(alignment: .leading, spacing: Theme.Space.sm) { priceViews }
+            }
 
             HStack(spacing: 6) {
                 Image(systemName: "building.2")
                     .font(.caption2)
                 Text(inventoryDetail)
-                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .font(.caption2)
             .foregroundStyle(Theme.muted)
@@ -2133,8 +2176,8 @@ struct SalesStatusBadge: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
             .background(background)
-            .clipShape(Capsule())
-            .overlay(Capsule().stroke(border, lineWidth: status == "INVOICED" ? 2 : 1))
+            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
+            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm).stroke(border, lineWidth: status == "INVOICED" ? 2 : 1))
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Status: \(label)")
     }
@@ -2160,13 +2203,12 @@ struct SalesPaymentMethodBadge: View {
             Text(label)
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(Theme.primary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5)
                 .background(Theme.primary.opacity(0.1))
-                .clipShape(Capsule())
-                .overlay(Capsule().stroke(Theme.primary.opacity(0.35)))
+                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
+                .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm).stroke(Theme.primary.opacity(0.35)))
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Payment method: \(label)")
         }
@@ -2282,26 +2324,39 @@ private struct BestSellersNativeView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        List {
             controls
+                .buttonStyle(.borderless)
+                .listRowInsets(EdgeInsets())
+                .listRowSeparator(.hidden)
+                .listRowBackground(Theme.background)
 
-            Group {
-                if invalidRange {
-                    EmptyStateView(text: i18n.t("bestSellers.rangeInvalid"))
-                } else if loading && data == nil {
-                    LoadingView(label: i18n.t("common.loading"))
-                } else if let errorMessage, data == nil {
-                    RetryView(message: errorMessage) { Task { await load() } }
-                } else if let data, data.items.isEmpty {
+            if invalidRange {
+                EmptyStateView(text: i18n.t("bestSellers.rangeInvalid"))
+            } else if let data {
+                if data.items.isEmpty {
                     EmptyStateView(text: i18n.t("bestSellers.empty"))
-                } else if let data {
-                    report(data)
                 } else {
-                    LoadingView(label: i18n.t("common.loading"))
+                    BestSellersSummaryFooter(summary: data.summary)
+                        .listRowInsets(EdgeInsets())
+                    ForEach(Array(data.items.enumerated()), id: \.element.id) { index, row in
+                        NavigationLink(value: AppRoute.skuDetail(row.id)) {
+                            BestSellerNativeRow(rank: index + 1, row: row)
+                        }
+                    }
                 }
+            } else if let errorMessage, !loading {
+                RetryView(message: errorMessage) { Task { await load() } }
+            } else {
+                LoadingView(label: i18n.t("common.loading"))
             }
         }
+        .listStyle(.plain)
         .background(Theme.background)
+        .refreshable {
+            guard !invalidRange, warehousesResolved || userPickedWarehouse else { return }
+            await load()
+        }
         .task(id: BestSellersLoadGate(request: requestKey, warehousesResolved: warehousesResolved)) {
             guard !invalidRange else { return }
             // Wait for the warehouse fetch to resolve the default scope (the
@@ -2326,7 +2381,7 @@ private struct BestSellersNativeView: View {
                             .tag(period)
                     }
                 }
-                .pickerStyle(.segmented)
+                .adaptivePickerStyle()
                 .disabled(usesCustomRange)
 
                 Button {
@@ -2349,14 +2404,14 @@ private struct BestSellersNativeView: View {
                 .font(.subheadline)
 
             if usesCustomRange {
-                HStack(spacing: Theme.Space.md) {
-                    DatePicker(
+                VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                    AdaptiveDatePicker(
                         i18n.t("bestSellers.from"),
                         selection: $fromDate,
                         in: ...toDate,
                         displayedComponents: .date
                     )
-                    DatePicker(
+                    AdaptiveDatePicker(
                         i18n.t("bestSellers.to"),
                         selection: $toDate,
                         in: fromDate...Date(),
@@ -2366,7 +2421,7 @@ private struct BestSellersNativeView: View {
                 .font(.caption)
             }
 
-            HStack(spacing: Theme.Space.sm) {
+            AdaptiveStack {
                 if let period = data?.period, !invalidRange {
                     Text(i18n.t("bestSellers.window", [
                         "warehouse": warehouseLabel,
@@ -2375,10 +2430,8 @@ private struct BestSellersNativeView: View {
                     ]))
                     .font(.caption)
                     .foregroundStyle(Theme.muted)
-                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-
-                Spacer(minLength: Theme.Space.sm)
                 sortMenu
             }
 
@@ -2457,7 +2510,7 @@ private struct BestSellersNativeView: View {
         } label: {
             Label(warehouseLabel, systemImage: "building.2")
                 .font(.caption.weight(.semibold))
-                .lineLimit(1)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .buttonStyle(.bordered)
     }
@@ -2504,24 +2557,6 @@ private struct BestSellersNativeView: View {
                 .font(.caption.weight(.semibold))
         }
         .buttonStyle(.bordered)
-    }
-
-    private func report(_ response: BestSellersResponse) -> some View {
-        VStack(spacing: 0) {
-            List {
-                ForEach(Array(response.items.enumerated()), id: \.element.id) { index, row in
-                    NavigationLink(value: AppRoute.skuDetail(row.id)) {
-                        BestSellerNativeRow(rank: index + 1, row: row)
-                    }
-                }
-            }
-            .listStyle(.plain)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .refreshable { await load() }
-
-            BestSellersSummaryFooter(summary: response.summary)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     @MainActor
@@ -2636,7 +2671,7 @@ private struct BestSellerNativeRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            HStack(alignment: .firstTextBaseline, spacing: Theme.Space.sm) {
+            AdaptiveStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
                 Text("#\(rank)")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(Theme.muted)
@@ -2644,32 +2679,29 @@ private struct BestSellerNativeRow: View {
                 Text([row.size, row.model, row.position, row.brand].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Theme.text)
-                    .lineLimit(2)
-
-                Spacer(minLength: Theme.Space.sm)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                 Text(i18n.t("bestSellers.soldCount", ["n": row.qty]))
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(Theme.primary)
             }
 
-            HStack(alignment: .firstTextBaseline, spacing: Theme.Space.sm) {
+            AdaptiveStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
                 Text(row.sku)
                     .font(.caption.monospaced())
                     .foregroundStyle(Theme.muted)
 
-                Text("· \(i18n.t("bestSellers.salesCount", ["n": row.saleCount]))")
+                Text(i18n.t("bestSellers.salesCount", ["n": row.saleCount]))
                     .font(.caption)
                     .foregroundStyle(Theme.muted)
-
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                 Text(i18n.t("bestSellers.stockCount", ["n": row.onHand]))
                     .font(.caption.weight(row.onHand == 0 ? .bold : .regular))
                     .foregroundStyle(row.onHand == 0 ? Theme.danger : Theme.muted)
             }
 
-            HStack(spacing: Theme.Space.md) {
+            EvenColumnGrid(minimumColumnWidth: 120, maximumColumns: 4, verticalSpacing: Theme.Space.sm) {
                 BestSellerMetric(
                     label: i18n.t("bestSellers.col.revenue"),
                     value: AppFormat.money(row.revenue)
@@ -2683,7 +2715,6 @@ private struct BestSellerNativeRow: View {
                     label: i18n.t("bestSellers.col.margin"),
                     value: row.margin.map { "\($0.formatted())%" } ?? "—"
                 )
-                Spacer(minLength: 0)
                 BestSellerMetric(
                     label: i18n.t("bestSellers.col.lastSold"),
                     value: AppFormat.shortDate(row.lastSoldAt)
@@ -2730,6 +2761,7 @@ private struct BestSellersSummaryFooter: View {
             .padding(.horizontal, Theme.Space.lg)
             .padding(.vertical, Theme.Space.sm)
         }
+        .fixedSize(horizontal: false, vertical: true)
         .background(.bar)
         .overlay(Rectangle().frame(height: 1).foregroundStyle(Theme.border), alignment: .top)
     }
@@ -2752,6 +2784,8 @@ struct SalesListNativeView: View {
     @EnvironmentObject private var navigation: AppNavigationModel
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.dynamicTypeSize) private var textSize
+    @Environment(\.scrollListControls) private var scrollControls
 
     private let pageSize = 50
 
@@ -2854,7 +2888,7 @@ struct SalesListNativeView: View {
                 Text(i18n.t("salesList.tab.sales")).tag(SalesViewTab.sales)
                 Text(i18n.t("salesList.tab.bestSellers")).tag(SalesViewTab.bestSellers)
             }
-            .pickerStyle(.segmented)
+            .adaptivePickerStyle()
             .padding(.horizontal, Theme.Space.lg)
             .padding(.vertical, Theme.Space.sm)
             .background(Theme.background)
@@ -2865,7 +2899,8 @@ struct SalesListNativeView: View {
                 GeometryReader { proxy in
                     let usesSplit = BrowsingWorkspaceLayout.usesSplitView(
                         width: proxy.size.width,
-                        horizontalSizeClass: horizontalSizeClass
+                        horizontalSizeClass: horizontalSizeClass,
+                        textSize: textSize
                     )
 
                     Group {
@@ -2946,25 +2981,36 @@ struct SalesListNativeView: View {
     }
 
     private func salesListPane(usesSplitView: Bool) -> some View {
-        VStack(spacing: 0) {
-            salesHeader
-
-            Group {
-                if items.isEmpty {
-                    if loading || !hasLoaded {
-                        LoadingView(label: "Loading...")
-                    } else if let errorMessage {
-                        RetryView(message: errorMessage) { Task { await load() } }
-                    } else {
-                        EmptyStateView(text: emptyMessage)
-                    }
-                } else {
-                    salesContent(items, summary, usesSplitView: usesSplitView)
+        AdaptiveFilterList {
+            VStack(spacing: 0) {
+                salesHeader
+                // Keep totals within reach even on long, paginated lists.
+                if scrollControls, let summary, !items.isEmpty {
+                    summaryFooter(summary)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } rows: {
+            if items.isEmpty {
+                if loading || !hasLoaded {
+                    LoadingView(label: "Loading...")
+                } else if let errorMessage {
+                    RetryView(message: errorMessage) { Task { await load() } }
+                } else {
+                    EmptyStateView(text: emptyMessage)
+                }
+            } else {
+                salesRows(usesSplitView: usesSplitView)
+            }
+        } footer: {
+            if !scrollControls, let summary, !items.isEmpty {
+                summaryFooter(summary)
+                    .debugLayoutProbe("SalesFooter")
+            }
         }
+        .scrollPosition(id: $scrollSaleID)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .refreshable { await load() }
+        .debugLayoutProbe("SalesContent")
     }
 
     @ViewBuilder
@@ -2981,146 +3027,109 @@ struct SalesListNativeView: View {
         }
     }
 
-    private func salesContent(
-        _ items: [SaleListItem],
-        _ summary: SalesSummary?,
-        usesSplitView: Bool
-    ) -> some View {
-        VStack(spacing: 0) {
-            // A failed pull-to-refresh keeps the loaded rows; surface it
-            // non-blockingly instead of letting stale data look current.
-            if let errorMessage {
-                HStack(spacing: Theme.Space.sm) {
-                    Text(errorMessage)
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
-                        .lineLimit(2)
-                    Spacer(minLength: 0)
-                    Button("Retry") { Task { await load() } }
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Theme.primary)
-                }
-                .padding(.horizontal, Theme.Space.lg)
-                .padding(.vertical, Theme.Space.xs)
-                .background(Theme.card)
-                .overlay(Rectangle().frame(height: 1).foregroundStyle(Theme.border), alignment: .bottom)
-            }
-
-            List {
-                ForEach(items) { sale in
-                    if usesSplitView {
-                        Button {
-                            navigation.rememberSale(sale.id)
-                        } label: {
-                            saleRow(sale)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .listRowBackground(
-                            navigation.selectedSaleID == sale.id
-                                ? Theme.primary.opacity(0.12)
-                                : Theme.background
-                        )
-                        .accessibilityAddTraits(navigation.selectedSaleID == sale.id ? .isSelected : [])
-                    } else {
-                        NavigationLink(value: AppRoute.saleDetail(sale.id)) {
-                            saleRow(sale)
-                        }
-                    }
-                }
-
-                if hasMore {
-                    VStack(spacing: Theme.Space.xs) {
-                        if let loadMoreError {
-                            Text(loadMoreError)
-                                .font(.caption)
-                                .foregroundStyle(Theme.danger)
-                                .multilineTextAlignment(.center)
-                        }
-                        HStack {
-                            Spacer()
-                            if loadingMore {
-                                ProgressView()
-                            } else if loadMoreError != nil {
-                                Button("Retry") { Task { await loadMore() } }
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(Theme.primary)
-                            } else {
-                                ProgressView()
-                            }
-                            Spacer()
-                        }
-                    }
-                    .padding(.vertical, Theme.Space.lg)
-                    .onAppear {
-                        // Auto-load only when healthy: an error state must
-                        // wait for the explicit Retry, not loop on re-appear.
-                        if !loadingMore, !loading, loadMoreError == nil {
-                            Task { await loadMore() }
-                        }
-                    }
-                }
-            }
-            .listStyle(.plain)
-            .scrollPosition(id: $scrollSaleID)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .refreshable { await load() }
-            .debugLayoutProbe("SalesList")
-
-            if let summary, !items.isEmpty {
-                summaryFooter(summary)
-                    .debugLayoutProbe("SalesFooter")
+    @ViewBuilder
+    private func salesRows(usesSplitView: Bool) -> some View {
+        if let errorMessage {
+            AdaptiveStack {
+                Text(errorMessage)
+                    .font(.caption)
+                    .foregroundStyle(Theme.danger)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button("Retry") { Task { await load() } }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.primary)
+                    .buttonStyle(.borderless)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .debugLayoutProbe("SalesContent")
+        ForEach(items) { sale in
+            if usesSplitView {
+                Button {
+                    navigation.rememberSale(sale.id)
+                } label: {
+                    saleRow(sale)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .listRowBackground(
+                    navigation.selectedSaleID == sale.id
+                        ? Theme.primary.opacity(0.12)
+                        : Theme.background
+                )
+                .accessibilityAddTraits(navigation.selectedSaleID == sale.id ? .isSelected : [])
+            } else {
+                NavigationLink(value: AppRoute.saleDetail(sale.id)) {
+                    saleRow(sale)
+                }
+            }
+        }
+
+        if hasMore {
+            VStack(spacing: Theme.Space.xs) {
+                if let loadMoreError {
+                    Text(loadMoreError)
+                        .font(.caption)
+                        .foregroundStyle(Theme.danger)
+                        .multilineTextAlignment(.center)
+                }
+                HStack {
+                    Spacer()
+                    if loadingMore {
+                        ProgressView()
+                    } else if loadMoreError != nil {
+                        Button("Retry") { Task { await loadMore() } }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Theme.primary)
+                    } else {
+                        ProgressView()
+                    }
+                    Spacer()
+                }
+            }
+            .padding(.vertical, Theme.Space.lg)
+            .onAppear {
+                // Auto-load only when healthy: an error state must
+                // wait for the explicit Retry, not loop on re-appear.
+                if !loadingMore, !loading, loadMoreError == nil {
+                    Task { await loadMore() }
+                }
+            }
+        }
     }
 
     private func saleRow(_ sale: SaleListItem) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            HStack(alignment: .firstTextBaseline, spacing: Theme.Space.sm) {
+            AdaptiveStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
                 Text(invoiceLabel(sale))
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(Theme.text)
-                    .lineLimit(1)
-
-                Spacer(minLength: Theme.Space.sm)
-
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(AppFormat.dateTime(sale.createdAt))
                     .font(.caption)
                     .foregroundStyle(Theme.muted)
-                    .lineLimit(1)
             }
 
-            HStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
+            AdaptiveStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
                 Text(sale.customer.name)
                     .font(.body.weight(.semibold))
                     .foregroundStyle(Theme.text)
-                    .lineLimit(1)
-
-                Spacer(minLength: Theme.Space.sm)
-
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Text(AppFormat.money(sale.total))
                     .font(.subheadline.weight(.bold).monospacedDigit())
                     .foregroundStyle(Theme.text)
-                    .lineLimit(1)
-            }
-
-            HStack(spacing: Theme.Space.sm) {
-                SalesStatusBadge(status: sale.status)
-
-                SalesPaymentMethodBadge(methods: displayedPaymentMethods(sale))
-
-                Spacer(minLength: Theme.Space.xs)
-
-                Label(tireSummaryLabel(sale), systemImage: "tire")
-                    .font(.caption.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(Theme.muted)
-                    .lineLimit(1)
                     .layoutPriority(1)
             }
 
-            SaleFulfillmentBadge(fulfillment: sale.fulfillment)
+            AdaptiveStack {
+                SalesStatusBadge(status: sale.status)
+                SalesPaymentMethodBadge(methods: displayedPaymentMethods(sale))
+            }
+            AdaptiveStack {
+                SaleFulfillmentBadge(fulfillment: sale.fulfillment)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Label(tireSummaryLabel(sale), systemImage: "tire")
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(Theme.muted)
+            }
         }
         .padding(.vertical, Theme.Space.xs)
     }
@@ -3171,7 +3180,7 @@ struct SalesListNativeView: View {
                         Image(systemName: "square.and.arrow.up")
                     }
                 }
-                .frame(minWidth: 36, minHeight: 36)
+                .frame(minWidth: 44, minHeight: 44)
                 .disabled(exporting || loading || !hasLoaded)
                 .accessibilityLabel(i18n.t("common.export"))
             }
@@ -3181,23 +3190,9 @@ struct SalesListNativeView: View {
             }
 
             if let activeSummary {
-                HStack(spacing: Theme.Space.sm) {
-                    Text(activeSummary)
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    Spacer(minLength: Theme.Space.sm)
-
-                    Button("Reset") {
-                        resetFilters(includeSearch: false)
-                    }
-                    .font(.caption)
-                    .fontWeight(.semibold)
-                    .foregroundStyle(Theme.primary)
+                BrowsingActiveFilters(summary: activeSummary) {
+                    resetFilters(includeSearch: false)
                 }
-                .frame(height: 22)
             }
         }
         .padding(.horizontal, Theme.Space.lg)
@@ -3232,7 +3227,37 @@ struct SalesListNativeView: View {
         }
     }
 
+    @ViewBuilder
     private var fulfillmentChips: some View {
+        if textSize.isAccessibilitySize {
+            Menu {
+                ForEach([nil, SaleFulfillment.pickup, .delivery, .freight], id: \.self) { method in
+                    Button {
+                        updateFulfillment(method)
+                    } label: {
+                        Text(i18n.t("sales.fulfillment.\(method?.rawValue ?? "ALL")"))
+                        if fulfillment == method { Image(systemName: "checkmark") }
+                    }
+                }
+            } label: {
+                HStack {
+                    Text(i18n.t("sales.fulfillment.\(fulfillment?.rawValue ?? "ALL")"))
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Image(systemName: "chevron.down")
+                }
+                .font(.caption.weight(.semibold))
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Theme.primary)
+        } else {
+            fulfillmentOptions
+        }
+    }
+
+    private var fulfillmentOptions: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Space.xs) {
                 ForEach([nil, SaleFulfillment.pickup, .delivery, .freight], id: \.self) { method in
@@ -3248,6 +3273,8 @@ struct SalesListNativeView: View {
                             .foregroundStyle(active ? (method == nil ? Theme.primaryText : Theme.card) : (method?.badgeForeground ?? Theme.text))
                             .clipShape(Capsule())
                             .overlay(Capsule().stroke(active ? (method?.badgeForeground ?? Theme.primary) : (method?.badgeBorder ?? Theme.border)))
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityAddTraits(active ? .isSelected : [])
@@ -3255,6 +3282,7 @@ struct SalesListNativeView: View {
             }
             .padding(.vertical, 2)
         }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var customDatesSheet: some View {
@@ -3262,8 +3290,8 @@ struct SalesListNativeView: View {
         let invalid = !window.isValid
         return NavigationStack {
             Form {
-                DatePicker(i18n.t("salesList.from"), selection: $customFrom, displayedComponents: .date)
-                DatePicker(i18n.t("salesList.to"), selection: $customTo, displayedComponents: .date)
+                AdaptiveDatePicker(i18n.t("salesList.from"), selection: $customFrom, displayedComponents: .date)
+                AdaptiveDatePicker(i18n.t("salesList.to"), selection: $customTo, displayedComponents: .date)
                 if invalid {
                     Text(i18n.t("salesList.rangeInvalid"))
                         .font(.subheadline)
@@ -3295,44 +3323,11 @@ struct SalesListNativeView: View {
     }
 
     private var searchBar: some View {
-        HStack(spacing: Theme.Space.sm) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(Theme.muted)
-
-            TextField(i18n.t("salesList.search"), text: $q)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.search)
-                .onSubmit {
-                    searchTask?.cancel()
-                    Task { await load() }
-                }
-                .onChange(of: q) { _, _ in
-                    scheduleSearch()
-                }
-
-            if !q.isEmpty {
-                Button {
-                    q = ""
-                    searchTask?.cancel()
-                    Task { await load() }
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(Theme.muted)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Clear search")
-            }
+        BrowsingSearchField(prompt: i18n.t("salesList.search"), query: $q) {
+            searchTask?.cancel()
+            Task { await load() }
         }
-        .padding(.horizontal, Theme.Space.md)
-        .frame(height: 42)
-        .background(Theme.card)
-        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.Radius.sm)
-                .stroke(Theme.border)
-        )
-        .frame(maxWidth: .infinity)
+        .onChange(of: q) { _, _ in scheduleSearch() }
     }
 
     private var filterMenu: some View {
@@ -3412,32 +3407,10 @@ struct SalesListNativeView: View {
             }
             .disabled(!hasActiveFilters)
         } label: {
-            ZStack(alignment: .topTrailing) {
-                Label("Filters", systemImage: activeFilterCount > 0 ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-                    .font(.caption)
-                    .fontWeight(.semibold)
-                    .labelStyle(.titleAndIcon)
-                    .frame(width: 94, height: 42)
-                    .background(activeFilterCount > 0 ? Theme.primary : Theme.card)
-                    .foregroundStyle(activeFilterCount > 0 ? Theme.primaryText : Theme.text)
-                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: Theme.Radius.sm)
-                            .stroke(activeFilterCount > 0 ? Theme.primary : Theme.border)
-                    )
-
-                if activeFilterCount > 0 {
-                    Text("\(activeFilterCount)")
-                        .font(.system(size: 10, weight: .bold))
-                        .frame(width: 16, height: 16)
-                        .background(Theme.primary)
-                        .foregroundStyle(Theme.primaryText)
-                        .clipShape(Circle())
-                        .offset(x: 4, y: -4)
-                }
-            }
+            BrowsingFilterIcon(count: activeFilterCount)
         }
         .accessibilityLabel("Sales filters")
+        .accessibilityValue(activeSummary ?? "")
     }
 
     private func menuLabel(_ title: String, selected: Bool) -> some View {
@@ -3466,6 +3439,7 @@ struct SalesListNativeView: View {
             .padding(.horizontal, Theme.Space.lg)
             .padding(.vertical, Theme.Space.sm)
         }
+        .fixedSize(horizontal: false, vertical: true)
         .background(Theme.card)
         .overlay(Rectangle().frame(height: 1).foregroundStyle(Theme.border), alignment: .top)
     }
@@ -3475,14 +3449,11 @@ struct SalesListNativeView: View {
             Text(title)
                 .font(.caption2)
                 .foregroundStyle(Theme.muted)
-                .lineLimit(1)
 
             Text(value)
                 .font(.caption)
                 .fontWeight(.semibold)
                 .foregroundStyle(valueColor)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
         }
         .frame(minWidth: 86, alignment: .leading)
         .padding(.horizontal, Theme.Space.md)
@@ -3585,7 +3556,7 @@ struct SalesListNativeView: View {
         searchTask?.cancel()
         invalidateFilteredResults()
         searchTask = Task {
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            if !q.isEmpty { try? await Task.sleep(for: .milliseconds(300)) }
             guard !Task.isCancelled else { return }
             await load()
         }
@@ -3746,6 +3717,7 @@ struct CustomersListNativeView: View {
     @EnvironmentObject private var i18n: I18nStore
     @EnvironmentObject private var navigation: AppNavigationModel
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.dynamicTypeSize) private var textSize
 
     @State private var q = ""
     @StateObject private var customerPages = PagedListStore<Customer, String> { query, page, size in
@@ -3765,7 +3737,8 @@ struct CustomersListNativeView: View {
         GeometryReader { proxy in
             let usesSplit = BrowsingWorkspaceLayout.usesSplitView(
                 width: proxy.size.width,
-                horizontalSizeClass: horizontalSizeClass
+                horizontalSizeClass: horizontalSizeClass,
+                textSize: textSize
             )
 
             Group {
@@ -3810,85 +3783,47 @@ struct CustomersListNativeView: View {
         }
     }
 
-    @ViewBuilder
     private func customerListPane(usesSplitView: Bool) -> some View {
-        VStack(spacing: 0) {
-            customerSearchField
+        AdaptiveFilterList {
+            BrowsingSearchField(prompt: "Search name, company, phone…", query: $q)
                 .padding(.horizontal, Theme.Space.lg)
                 .padding(.vertical, Theme.Space.sm)
-
-            Group {
-                if loading && customers.isEmpty {
-                    LoadingView(label: "Loading...")
-                } else if let errorMessage, customers.isEmpty {
-                    RetryView(message: errorMessage) { Task { await load() } }
-                } else if customers.isEmpty {
-                    customerEmptyState
-                } else {
-                    List {
-                        ForEach(customers) { customer in
-                            if usesSplitView {
-                                Button {
-                                    navigation.rememberCustomer(customer.id)
-                                } label: {
-                                    customerRow(customer)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .listRowBackground(
-                                    navigation.selectedCustomerID == customer.id
-                                        ? Theme.primary.opacity(0.12)
-                                        : Theme.background
-                                )
-                                .accessibilityAddTraits(navigation.selectedCustomerID == customer.id ? .isSelected : [])
-                            } else {
-                                NavigationLink(value: AppRoute.customerDetail(id: customer.id, name: customer.name)) {
-                                    customerRow(customer)
-                                }
-                            }
+        } rows: {
+            if loading && customers.isEmpty {
+                LoadingView(label: "Loading...")
+            } else if let errorMessage, customers.isEmpty {
+                RetryView(message: errorMessage) { Task { await load() } }
+            } else if customers.isEmpty {
+                customerEmptyState
+            } else {
+                ForEach(customers) { customer in
+                    if usesSplitView {
+                        Button {
+                            navigation.rememberCustomer(customer.id)
+                        } label: {
+                            customerRow(customer)
+                                .contentShape(Rectangle())
                         }
-                        PagedListFooter(store: customerPages)
+                        .buttonStyle(.plain)
+                        .listRowBackground(
+                            navigation.selectedCustomerID == customer.id
+                                ? Theme.primary.opacity(0.12)
+                                : Theme.background
+                        )
+                        .accessibilityAddTraits(navigation.selectedCustomerID == customer.id ? .isSelected : [])
+                    } else {
+                        NavigationLink(value: AppRoute.customerDetail(id: customer.id, name: customer.name)) {
+                            customerRow(customer)
+                        }
                     }
-                    .listStyle(.plain)
-                    .scrollPosition(id: $scrollCustomerID)
-                    .refreshable { await load() }
                 }
+                PagedListFooter(store: customerPages)
             }
         }
+        .scrollPosition(id: $scrollCustomerID)
+        .refreshable { await load() }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.background)
-    }
-
-    private var customerSearchField: some View {
-        HStack(spacing: Theme.Space.sm) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(Theme.muted)
-
-            TextField("Search name, company, phone…", text: $q)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.search)
-                .accessibilityLabel("Search customers")
-
-            if !q.isEmpty {
-                Button {
-                    q = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(Theme.muted)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Clear search")
-            }
-        }
-        .padding(.horizontal, Theme.Space.md)
-        .frame(height: 42)
-        .background(Theme.card)
-        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-        .overlay {
-            RoundedRectangle(cornerRadius: Theme.Radius.sm)
-                .stroke(Theme.border)
-        }
     }
 
     private func customerRow(_ customer: Customer) -> some View {
@@ -3908,7 +3843,7 @@ struct CustomersListNativeView: View {
                 systemImage: "tag"
             )
             .font(.caption)
-            .foregroundStyle(customer.priceLevel == nil ? Color.orange : Theme.muted)
+            .foregroundStyle(customer.priceLevel == nil ? Theme.warning : Theme.muted)
         }
     }
 
@@ -3931,7 +3866,7 @@ struct CustomersListNativeView: View {
     private var customerEmptyState: some View {
         VStack(spacing: Theme.Space.md) {
             Image(systemName: "person.crop.circle.badge.plus")
-                .font(.system(size: 32, weight: .semibold))
+                .font(.largeTitle.weight(.semibold))
                 .foregroundStyle(Theme.muted)
             Text(q.nilIfBlank == nil ? "No customers found." : "No customers match that search.")
                 .font(.body)
@@ -3981,34 +3916,33 @@ struct WorkOrdersListNativeView: View {
     @State private var status = ""
     @State private var items: [WorkOrder] = []
     @State private var loading = false
+    @State private var requestID = UUID()
     @State private var errorMessage: String?
 
     var body: some View {
-        VStack(spacing: 0) {
+        AdaptiveFilterList {
             FilterChips(value: $status, options: WorkOrderLabels.filterOptions)
-
-            Group {
-                if loading && items.isEmpty {
-                    LoadingView(label: "Loading...")
-                } else if let errorMessage, items.isEmpty {
-                    RetryView(message: errorMessage) { Task { await load() } }
-                } else if items.isEmpty {
-                    EmptyStateView(text: "No work orders have been started yet.")
-                } else {
-                    List(items) { order in
-                        NavigationLink(value: AppRoute.workOrderDetail(order.id)) {
-                            RowLine(
-                                title: "\(order.sale.customer.name) - \(order.sale.ref ?? "Sale")",
-                                subtitle: "\(WorkOrderLabels.title(order.status)) - \(order.tasks.filter(\.done).count)/\(order.tasks.count) tasks",
-                                trailing: order.bay
-                            )
-                        }
+        } rows: {
+            if loading && items.isEmpty {
+                LoadingView(label: "Loading...")
+            } else if let errorMessage, items.isEmpty {
+                RetryView(message: errorMessage) { Task { await load() } }
+            } else if items.isEmpty {
+                EmptyStateView(text: "No work orders have been started yet.")
+            } else {
+                ForEach(items) { order in
+                    NavigationLink(value: AppRoute.workOrderDetail(order.id)) {
+                        RowLine(
+                            title: "\(order.sale.customer.name) - \(order.sale.ref ?? "Sale")",
+                            subtitle: "\(WorkOrderLabels.title(order.status)) - \(order.tasks.filter(\.done).count)/\(order.tasks.count) tasks",
+                            trailing: order.bay
+                        )
                     }
-                    .listStyle(.plain)
-                    .refreshable { await load() }
                 }
             }
         }
+        .background(Theme.background)
+        .refreshable { await load() }
         .task(id: status) {
             await load()
         }
@@ -4016,16 +3950,20 @@ struct WorkOrdersListNativeView: View {
 
     @MainActor
     private func load() async {
+        let id = UUID()
+        requestID = id
         loading = true
         errorMessage = nil
+        defer { if requestID == id { loading = false } }
         do {
-            items = try await WorkOrdersAPI().list(status: status.nilIfBlank)
-                .filter(\.hasVisibleWorkContent)
+            let result = try await WorkOrdersAPI().list(status: status.nilIfBlank)
+            guard requestID == id, !Task.isCancelled else { return }
+            items = result.filter(\.hasVisibleWorkContent)
         } catch {
+            guard requestID == id, !Task.isCancelled else { return }
             items = []
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not load work orders."
         }
-        loading = false
     }
 }
 
@@ -4078,37 +4016,32 @@ struct ReturnsListNativeView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        AdaptiveFilterList {
             statusFilter
-
-            Group {
-                if returnPages.loading && returnPages.items.isEmpty {
-                    LoadingView(label: "Loading...")
-                } else if let errorMessage = returnPages.errorMessage, returnPages.items.isEmpty {
-                    RetryView(message: errorMessage) { Task { await load() } }
-                } else if returnPages.loaded && returnPages.items.isEmpty {
-                    EmptyStateView(text: status.isEmpty ? "No returns found." : "No returns match this status.")
-                } else if returnPages.loaded {
-                    List {
-                        ForEach(returnPages.items) { record in
-                            NavigationLink(value: AppRoute.returnDetail(record.id)) {
-                                RowLine(
-                                    title: "\(record.ref ?? "Return") - \(ReturnLabels.type(record.type))",
-                                    subtitle: returnSubtitle(record),
-                                    trailing: AppFormat.money(record.refundTotal)
-                                )
-                            }
-                        }
-                        PagedListFooter(store: returnPages)
+        } rows: {
+            if returnPages.loading && returnPages.items.isEmpty {
+                LoadingView(label: "Loading...")
+            } else if let errorMessage = returnPages.errorMessage, returnPages.items.isEmpty {
+                RetryView(message: errorMessage) { Task { await load() } }
+            } else if returnPages.loaded && returnPages.items.isEmpty {
+                EmptyStateView(text: status.isEmpty ? "No returns found." : "No returns match this status.")
+            } else if returnPages.loaded {
+                ForEach(returnPages.items) { record in
+                    NavigationLink(value: AppRoute.returnDetail(record.id)) {
+                        RowLine(
+                            title: "\(record.ref ?? "Return") - \(ReturnLabels.type(record.type))",
+                            subtitle: returnSubtitle(record),
+                            trailing: AppFormat.money(record.refundTotal)
+                        )
                     }
-                    .listStyle(.plain)
-                    .refreshable { await load() }
-                } else {
-                    LoadingView(label: "Loading...")
                 }
+                PagedListFooter(store: returnPages)
+            } else {
+                LoadingView(label: "Loading...")
             }
         }
         .background(Theme.background)
+        .refreshable { await load() }
         .task(id: status) {
             await load()
         }
@@ -4118,27 +4051,15 @@ struct ReturnsListNativeView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Space.sm) {
                 ForEach(ReturnLabels.statuses, id: \.0) { option in
-                    Button {
+                    CompactFilterChip(title: option.1, selected: status == option.0) {
                         status = option.0
-                    } label: {
-                        Text(option.1)
-                            .font(.caption)
-                            .fontWeight(.semibold)
-                            .padding(.horizontal, Theme.Space.md)
-                            .padding(.vertical, 6)
-                            .background(status == option.0 ? Theme.primary : Theme.card)
-                            .foregroundStyle(status == option.0 ? Theme.primaryText : Theme.text)
-                            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: Theme.Radius.sm)
-                                    .stroke(status == option.0 ? Theme.primary : Theme.border)
-                            )
                     }
                 }
             }
             .padding(.horizontal, Theme.Space.lg)
             .padding(.vertical, Theme.Space.xs)
         }
+        .fixedSize(horizontal: false, vertical: true)
         .background(Theme.background)
         .overlay(Rectangle().frame(height: 1).foregroundStyle(Theme.border), alignment: .bottom)
     }
@@ -4333,6 +4254,8 @@ struct ReturnDetailNativeView: View {
 }
 
 struct InventoryCountsListNativeView: View {
+    @EnvironmentObject private var i18n: I18nStore
+
     var body: some View {
         AsyncContentView(load: { try await InventoryCountsAPI().list(pageSize: 50) }) { page in
             List(page.items) { count in
@@ -4345,6 +4268,12 @@ struct InventoryCountsListNativeView: View {
                 }
             }
             .listStyle(.plain)
+            .overlay {
+                if page.items.isEmpty {
+                    EmptyStateView(text: i18n.t("inventoryCount.empty"))
+                        .allowsHitTesting(false)
+                }
+            }
         }
     }
 }
@@ -4394,6 +4323,7 @@ private struct SupplierEditorTarget: Identifiable {
 
 struct PurchasingNativeView: View {
     @EnvironmentObject private var i18n: I18nStore
+    @Environment(\.verticalSizeClass) private var height
     @State private var tab: PurchasingTab = .purchaseOrders
 
     var body: some View {
@@ -4403,9 +4333,11 @@ struct PurchasingNativeView: View {
                     Text(tabTitle(tab)).tag(tab)
                 }
             }
-            .pickerStyle(.segmented)
+            .adaptivePickerStyle(compact: true)
+            .font(.subheadline.weight(.semibold))
+            .frame(maxWidth: .infinity)
             .padding(.horizontal, Theme.Space.lg)
-            .padding(.vertical, Theme.Space.sm)
+            .padding(.vertical, height == .compact ? 0 : Theme.Space.sm)
             .background(Theme.background)
 
             switch tab {
@@ -4441,6 +4373,7 @@ private enum IncomingInventoryViewMode: String, CaseIterable, Identifiable {
 
 private struct PurchasingIncomingInventoryView: View {
     @EnvironmentObject private var i18n: I18nStore
+    @Environment(\.dynamicTypeSize) private var textSize
 
     private let pageSize = 100
 
@@ -4463,45 +4396,44 @@ private struct PurchasingIncomingInventoryView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        AdaptiveFilterList {
             Picker(i18n.t("purchasing.incomingView"), selection: $mode) {
                 Text(i18n.t("purchasing.po.byContainer")).tag(IncomingInventoryViewMode.purchaseOrder)
                 Text(i18n.t("purchasing.viewCombined")).tag(IncomingInventoryViewMode.combined)
             }
-            .pickerStyle(.segmented)
+            .adaptivePickerStyle()
             .padding(.horizontal, Theme.Space.lg)
             .padding(.bottom, Theme.Space.sm)
             .background(Theme.background)
-
-            Group {
-                if loading && itemCount == 0 {
-                    LoadingView(label: i18n.t("common.loading"))
-                } else if let errorMessage, itemCount == 0 {
-                    RetryView(message: errorMessage) { Task { await reload() } }
-                } else if itemCount == 0 {
-                    EmptyStateView(text: i18n.t("purchasing.noIncoming"))
-                } else if mode == .purchaseOrder {
-                    purchaseOrderList
-                } else {
-                    combinedList
-                }
+        } rows: {
+            if loading && itemCount == 0 {
+                LoadingView(label: i18n.t("common.loading"))
+            } else if let errorMessage, itemCount == 0 {
+                RetryView(message: errorMessage) { Task { await reload() } }
+            } else if itemCount == 0 {
+                EmptyStateView(text: i18n.t("purchasing.noIncoming"))
+            } else if mode == .purchaseOrder {
+                purchaseOrderList
+            } else {
+                combinedList
             }
+            loadMoreFooter
         }
+        .refreshable { await reload() }
         .task(id: mode) {
             await reload()
         }
     }
 
     private var purchaseOrderList: some View {
-        List(purchaseOrderItems) { item in
+        ForEach(purchaseOrderItems) { item in
             NavigationLink(value: AppRoute.containerDetail(item.container.id)) {
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                    HStack(alignment: .firstTextBaseline) {
+                    AdaptiveStack(alignment: .firstTextBaseline) {
                         Text("\(item.sku.brand) \(item.sku.model) · \(item.sku.size)")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Theme.text)
-                            .lineLimit(1)
-                        Spacer(minLength: Theme.Space.sm)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         Text(i18n.t("purchasing.incomingQty", ["n": item.qty]))
                             .font(.caption.weight(.bold))
                             .foregroundStyle(Theme.primary)
@@ -4510,11 +4442,10 @@ private struct PurchasingIncomingInventoryView: View {
                     Text(purchaseOrderSubtitle(item))
                         .font(.caption)
                         .foregroundStyle(Theme.muted)
-                        .lineLimit(2)
 
-                    HStack {
+                    AdaptiveStack {
                         DashboardBadge(text: i18n.t("container.status.\(item.container.status)"), color: incomingStatusColor(item.container.status))
-                        Spacer()
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         Text(item.container.etaAt.map { i18n.t("purchasing.etaValue", ["date": AppFormat.shortDate($0)]) } ?? i18n.t("purchasing.etaUnknown"))
                             .font(.caption2)
                             .foregroundStyle(Theme.muted)
@@ -4530,26 +4461,22 @@ private struct PurchasingIncomingInventoryView: View {
                 .font(.caption)
             }
         }
-        .listStyle(.plain)
-        .refreshable { await reload() }
-        .safeAreaInset(edge: .bottom) { loadMoreFooter }
     }
 
     private var combinedList: some View {
-        List(combinedItems) { item in
+        ForEach(combinedItems) { item in
             VStack(alignment: .leading, spacing: Theme.Space.sm) {
-                HStack(alignment: .firstTextBaseline) {
+                AdaptiveStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("\(item.sku.brand) \(item.sku.model) · \(item.sku.size)")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Theme.text)
-                            .lineLimit(1)
                         Text(item.sku.sku)
                             .font(.caption.monospaced())
                             .foregroundStyle(Theme.muted)
                     }
-                    Spacer(minLength: Theme.Space.sm)
-                    VStack(alignment: .trailing, spacing: 2) {
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    VStack(alignment: textSize.isAccessibilitySize ? .leading : .trailing, spacing: 2) {
                         Text(i18n.t("purchasing.totalIncomingQty", ["n": item.totalQty]))
                             .font(.caption.weight(.bold))
                             .foregroundStyle(Theme.primary)
@@ -4562,7 +4489,7 @@ private struct PurchasingIncomingInventoryView: View {
                     }
                 }
 
-                HStack(spacing: Theme.Space.sm) {
+                AdaptiveStack(spacing: Theme.Space.xs) {
                     incomingCountBadge("ORDERED", count: item.orderedQty)
                     incomingCountBadge("IN_TRANSIT", count: item.inTransitQty)
                     incomingCountBadge("ARRIVED", count: item.arrivedQty)
@@ -4571,9 +4498,6 @@ private struct PurchasingIncomingInventoryView: View {
             .padding(.vertical, Theme.Space.xs)
             .onAppear { loadMoreIfNeeded(currentId: item.id) }
         }
-        .listStyle(.plain)
-        .refreshable { await reload() }
-        .safeAreaInset(edge: .bottom) { loadMoreFooter }
     }
 
     @ViewBuilder
@@ -4589,12 +4513,11 @@ private struct PurchasingIncomingInventoryView: View {
             .padding(Theme.Space.sm)
             .background(.bar)
         } else if let errorMessage, itemCount > 0 {
-            HStack(spacing: Theme.Space.sm) {
+            AdaptiveStack {
                 Text(errorMessage)
                     .font(.caption)
                     .foregroundStyle(Theme.danger)
-                    .lineLimit(2)
-                Spacer(minLength: Theme.Space.sm)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Button(i18n.t("common.retry")) {
                     Task { await loadNextPage() }
                 }
@@ -4614,7 +4537,7 @@ private struct PurchasingIncomingInventoryView: View {
             .padding(.horizontal, Theme.Space.sm)
             .padding(.vertical, Theme.Space.xs)
             .background(incomingStatusColor(status).opacity(0.1))
-            .clipShape(Capsule())
+            .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
     }
 
     private func purchaseOrderSubtitle(_ item: IncomingInventoryLine) -> String {
@@ -4625,8 +4548,7 @@ private struct PurchasingIncomingInventoryView: View {
     private func incomingStatusColor(_ status: ContainerStatus) -> Color {
         switch status {
         case "ORDERED": return Theme.primary
-        case "IN_TRANSIT": return Color.orange
-        case "ARRIVED": return Color.orange
+        case "IN_TRANSIT", "ARRIVED": return Theme.warning
         default: return Theme.muted
         }
     }
@@ -4714,6 +4636,7 @@ private struct PurchasingContainersListView: View {
     @State private var showingNewContainer = false
     @State private var cancelTarget: ContainerListItem?
     @State private var searchTask: Task<Void, Never>?
+    @State private var loadID = UUID()
 
     private var canManage: Bool {
         auth.has("purchasing.manage")
@@ -4735,50 +4658,42 @@ private struct PurchasingContainersListView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        AdaptiveFilterList {
             filters
-
+        } rows: {
             if let actionError {
                 Text(actionError)
                     .font(.caption)
                     .foregroundStyle(Theme.danger)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, Theme.Space.lg)
-                    .padding(.vertical, Theme.Space.sm)
-                    .background(Theme.background)
             }
-
-            Group {
-                if loading && page == nil {
-                    LoadingView(label: "Loading...")
-                } else if let errorMessage, page == nil {
-                    RetryView(message: errorMessage) { Task { await load() } }
-                } else if let page, page.items.isEmpty {
-                    EmptyStateView(text: hasFilters ? "No containers match the current filters." : "No containers found.")
-                } else if let page {
-                    List(page.items) { container in
-                        NavigationLink(value: AppRoute.containerDetail(container.id)) {
-                            RowLine(
-                                title: container.ref ?? container.reference ?? "Container",
-                                subtitle: subtitle(container),
-                                trailing: "\(container.totalTires ?? 0) tires"
-                            )
-                        }
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            if canManage && container.status != "RECEIVED" && container.status != "CANCELLED" {
-                                Button("Cancel", role: .destructive) {
-                                    cancelTarget = container
-                                }
+            if loading && page == nil {
+                LoadingView(label: "Loading...")
+            } else if let errorMessage, page == nil {
+                RetryView(message: errorMessage) { Task { await load() } }
+            } else if let page, page.items.isEmpty {
+                EmptyStateView(text: hasFilters ? "No containers match the current filters." : "No containers found.")
+            } else if let page {
+                ForEach(page.items) { container in
+                    NavigationLink(value: AppRoute.containerDetail(container.id)) {
+                        RowLine(
+                            title: container.ref ?? container.reference ?? "Container",
+                            subtitle: subtitle(container),
+                            trailing: "\(container.totalTires ?? 0) tires"
+                        )
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        if canManage && container.status != "RECEIVED" && container.status != "CANCELLED" {
+                            Button("Cancel", role: .destructive) {
+                                cancelTarget = container
                             }
                         }
                     }
-                    .listStyle(.plain)
-                    .refreshable { await load() }
-                } else {
-                    LoadingView(label: "Loading...")
                 }
+            } else {
+                LoadingView(label: "Loading...")
             }
         }
+        .refreshable { await load() }
         .task {
             if page == nil { await load() }
         }
@@ -4824,22 +4739,7 @@ private struct PurchasingContainersListView: View {
             }
 
             if let activeFilterSummary {
-                HStack(spacing: Theme.Space.sm) {
-                    Text(activeFilterSummary)
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
-                        .lineLimit(1)
-
-                    Spacer()
-
-                    Button("Reset") {
-                        resetFilters()
-                    }
-                    .font(.caption)
-                    .fontWeight(.semibold)
-                    .foregroundStyle(Theme.primary)
-                }
-                .frame(height: 22)
+                BrowsingActiveFilters(summary: activeFilterSummary, reset: resetFilters)
             }
         }
         .padding(.horizontal, Theme.Space.lg)
@@ -4849,44 +4749,11 @@ private struct PurchasingContainersListView: View {
     }
 
     private var searchBar: some View {
-        HStack(spacing: Theme.Space.sm) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(Theme.muted)
-
-            TextField(i18n.t("purchasing.searchOrders"), text: $q)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.search)
-                .onSubmit {
-                    searchTask?.cancel()
-                    Task { await load() }
-                }
-                .onChange(of: q) { _, _ in
-                    scheduleSearch()
-                }
-
-            if !q.isEmpty {
-                Button {
-                    q = ""
-                    searchTask?.cancel()
-                    Task { await load() }
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(Theme.muted)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Clear search")
-            }
+        BrowsingSearchField(prompt: i18n.t("purchasing.searchOrders"), query: $q) {
+            searchTask?.cancel()
+            Task { await load() }
         }
-        .padding(.horizontal, Theme.Space.md)
-        .frame(height: 42)
-        .background(Theme.card)
-        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.Radius.sm)
-                .stroke(Theme.border)
-        )
-        .frame(maxWidth: .infinity)
+        .onChange(of: q) { _, _ in scheduleSearch() }
     }
 
     private var filterMenu: some View {
@@ -4952,23 +4819,10 @@ private struct PurchasingContainersListView: View {
             }
             .disabled(!hasFilters)
         } label: {
-            Label(
-                i18n.t("purchasing.filters"),
-                systemImage: hasFilters ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle"
-            )
-                .font(.caption)
-                .fontWeight(.semibold)
-                .labelStyle(.titleAndIcon)
-                .frame(width: 94, height: 42)
-                .background(hasFilters ? Theme.primary : Theme.card)
-                .foregroundStyle(hasFilters ? Theme.primaryText : Theme.text)
-                .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-                .overlay(
-                    RoundedRectangle(cornerRadius: Theme.Radius.sm)
-                        .stroke(hasFilters ? Theme.primary : Theme.border)
-                )
+            BrowsingFilterIcon(count: [status, sortBy].filter { !$0.isEmpty }.count)
         }
         .accessibilityLabel(i18n.t("purchasing.filters"))
+        .accessibilityValue(activeFilterSummary ?? "")
     }
 
     private func subtitle(_ container: ContainerListItem) -> String {
@@ -4987,38 +4841,44 @@ private struct PurchasingContainersListView: View {
     private func scheduleSearch() {
         searchTask?.cancel()
         searchTask = Task {
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            if !q.isEmpty { try? await Task.sleep(for: .milliseconds(300)) }
             guard !Task.isCancelled else { return }
             await load()
         }
     }
 
     private func resetFilters() {
+        let hadQuery = !q.isEmpty
         q = ""
         searchTask?.cancel()
         status = ""
         sortBy = ""
         sortOrder = "asc"
-        Task { await load() }
+        if !hadQuery { Task { await load() } }
     }
 
     @MainActor
     private func load() async {
+        let id = UUID()
+        loadID = id
         loading = true
         errorMessage = nil
+        defer { if loadID == id { loading = false } }
         do {
-            page = try await ContainersAPI().list(
+            let result = try await ContainersAPI().list(
                 status: status.nilIfBlank,
                 q: q.nilIfBlank,
                 sortBy: sortBy.nilIfBlank,
                 sortOrder: sortBy.isEmpty ? nil : sortOrder,
                 pageSize: pageSize
             )
+            guard loadID == id, !Task.isCancelled else { return }
+            page = result
         } catch {
+            guard loadID == id, !Task.isCancelled else { return }
             page = nil
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not load containers."
         }
-        loading = false
     }
 
     @MainActor
@@ -5048,56 +4908,49 @@ private struct PurchasingSuppliersListView: View {
     @State private var editing: SupplierEditorTarget?
     @State private var deleteTarget: Supplier?
     @State private var searchTask: Task<Void, Never>?
+    @State private var loadID = UUID()
 
     private var canManage: Bool {
         auth.has("purchasing.manage")
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        AdaptiveFilterList {
             searchBar
-
+        } rows: {
             if let actionError {
                 Text(actionError)
                     .font(.caption)
                     .foregroundStyle(Theme.danger)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, Theme.Space.lg)
-                    .padding(.vertical, Theme.Space.sm)
-                    .background(Theme.background)
             }
-
-            Group {
-                if loading && page == nil {
-                    LoadingView(label: "Loading...")
-                } else if let errorMessage, page == nil {
-                    RetryView(message: errorMessage) { Task { await load() } }
-                } else if let page, page.items.isEmpty {
-                    EmptyStateView(text: q.nilIfBlank == nil ? "No suppliers found." : "No suppliers match this search.")
-                } else if let page {
-                    List(page.items) { supplier in
-                        NavigationLink(value: AppRoute.supplierDetail(supplier.id)) {
-                            SupplierListRow(supplier: supplier, subtitle: supplierSubtitle(supplier))
-                        }
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            if canManage {
-                                Button("Delete", role: .destructive) {
-                                    deleteTarget = supplier
-                                }
-                                Button("Edit") {
-                                    editing = SupplierEditorTarget(supplier: supplier, id: supplier.id)
-                                }
-                                .tint(Theme.primary)
+            if loading && page == nil {
+                LoadingView(label: "Loading...")
+            } else if let errorMessage, page == nil {
+                RetryView(message: errorMessage) { Task { await load() } }
+            } else if let page, page.items.isEmpty {
+                EmptyStateView(text: q.nilIfBlank == nil ? "No suppliers found." : "No suppliers match this search.")
+            } else if let page {
+                ForEach(page.items) { supplier in
+                    NavigationLink(value: AppRoute.supplierDetail(supplier.id)) {
+                        SupplierListRow(supplier: supplier, subtitle: supplierSubtitle(supplier))
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        if canManage {
+                            Button("Delete", role: .destructive) {
+                                deleteTarget = supplier
                             }
+                            Button("Edit") {
+                                editing = SupplierEditorTarget(supplier: supplier, id: supplier.id)
+                            }
+                            .tint(Theme.primary)
                         }
                     }
-                    .listStyle(.plain)
-                    .refreshable { await load() }
-                } else {
-                    LoadingView(label: "Loading...")
                 }
+            } else {
+                LoadingView(label: "Loading...")
             }
         }
+        .refreshable { await load() }
         .task {
             if page == nil { await load() }
         }
@@ -5136,43 +4989,11 @@ private struct PurchasingSuppliersListView: View {
     }
 
     private var searchBar: some View {
-        HStack(spacing: Theme.Space.sm) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(Theme.muted)
-
-            TextField("Search supplier, country, contact...", text: $q)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.search)
-                .onSubmit {
-                    searchTask?.cancel()
-                    Task { await load() }
-                }
-                .onChange(of: q) { _, _ in
-                    scheduleSearch()
-                }
-
-            if !q.isEmpty {
-                Button {
-                    q = ""
-                    searchTask?.cancel()
-                    Task { await load() }
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(Theme.muted)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Clear search")
-            }
+        BrowsingSearchField(prompt: "Search supplier, country, contact...", query: $q) {
+            searchTask?.cancel()
+            Task { await load() }
         }
-        .padding(.horizontal, Theme.Space.md)
-        .frame(height: 42)
-        .background(Theme.card)
-        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-        .overlay(
-            RoundedRectangle(cornerRadius: Theme.Radius.sm)
-                .stroke(Theme.border)
-        )
+        .onChange(of: q) { _, _ in scheduleSearch() }
         .padding(.horizontal, Theme.Space.lg)
         .padding(.bottom, Theme.Space.sm)
         .background(Theme.background)
@@ -5191,7 +5012,7 @@ private struct PurchasingSuppliersListView: View {
     private func scheduleSearch() {
         searchTask?.cancel()
         searchTask = Task {
-            try? await Task.sleep(nanoseconds: 300_000_000)
+            if !q.isEmpty { try? await Task.sleep(for: .milliseconds(300)) }
             guard !Task.isCancelled else { return }
             await load()
         }
@@ -5199,15 +5020,20 @@ private struct PurchasingSuppliersListView: View {
 
     @MainActor
     private func load() async {
+        let id = UUID()
+        loadID = id
         loading = true
         errorMessage = nil
+        defer { if loadID == id { loading = false } }
         do {
-            page = try await SuppliersAPI().list(q: q.nilIfBlank, pageSize: pageSize)
+            let result = try await SuppliersAPI().list(q: q.nilIfBlank, pageSize: pageSize)
+            guard loadID == id, !Task.isCancelled else { return }
+            page = result
         } catch {
+            guard loadID == id, !Task.isCancelled else { return }
             page = nil
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not load suppliers."
         }
-        loading = false
     }
 
     @MainActor
@@ -5230,14 +5056,12 @@ private struct SupplierListRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            HStack(alignment: .firstTextBaseline) {
+            AdaptiveStack(alignment: .firstTextBaseline) {
                 Text(supplier.name)
                     .font(.body)
                     .fontWeight(.semibold)
                     .foregroundStyle(Theme.text)
-                    .lineLimit(1)
-
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
                 if supplier.defaultDDP == true {
                     Text("DDP")
@@ -5255,7 +5079,6 @@ private struct SupplierListRow: View {
                 Text(subtitle)
                     .font(.subheadline)
                     .foregroundStyle(Theme.muted)
-                    .lineLimit(1)
             }
 
             Text("\(supplier.count?.containers ?? 0) containers")
@@ -5407,11 +5230,9 @@ private struct NewContainerNativeView: View {
         NavigationStack {
             Form {
                 Section("Container") {
-                    Picker("Supplier", selection: $supplierId) {
-                        Text("Pick supplier").tag("")
-                        ForEach(suppliers) { supplier in
-                            Text(supplierLabel(supplier)).tag(supplier.id)
-                        }
+                    FormOptionPicker(title: "Supplier", selection: $supplierId,
+                                     options: suppliers, id: \.id, placeholder: "Pick supplier") {
+                        supplierLabel($0)
                     }
                     AppTextField(label: "Reference / BOL", text: $reference, placeholder: "BOL-2026-04-001")
                 }
@@ -5512,6 +5333,12 @@ struct ActivityNativeView: View {
                 )
             }
             .listStyle(.plain)
+            .overlay {
+                if page.items.isEmpty {
+                    EmptyStateView(text: i18n.t("activity.empty"))
+                        .allowsHitTesting(false)
+                }
+            }
         }
     }
 
