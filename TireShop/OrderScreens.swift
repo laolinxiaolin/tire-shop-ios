@@ -22,13 +22,10 @@ struct OrdersListNativeView: View {
     private let statuses = ["PENDING", "CONFIRMED", "CANCELLED"]
 
     var body: some View {
-        AdaptiveFilterList {
-            Picker("Status", selection: $status) {
-                ForEach(statuses, id: \.self) { Text($0.capitalized).tag($0) }
-            }
-            .adaptivePickerStyle()
-            .padding(.horizontal, Theme.Space.lg)
-            .padding(.vertical, Theme.Space.sm)
+        AdaptiveFilterList(onRefresh: { await store.reload(status: status) }) {
+            SectionTabs("Status", selection: $status, options: statuses, label: \.capitalized)
+                .padding(.horizontal, Theme.Space.lg)
+                .padding(.bottom, Theme.Space.sm)
         } rows: {
             if !store.loaded {
                 LoadingView(label: "Loading...")
@@ -48,7 +45,6 @@ struct OrdersListNativeView: View {
                 PagedListFooter(store: store)
             }
         }
-        .refreshable { await store.reload(status: status) }
         .background(Theme.background)
         .task(id: status) { await store.reload(status: status) }
     }

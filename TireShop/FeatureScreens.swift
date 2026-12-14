@@ -334,10 +334,8 @@ struct DashboardNativeView: View {
     }
 
     private var periodPicker: some View {
-        Picker(i18n.t("dashboard.topSellerPeriod"), selection: $months) {
-            ForEach([1, 3, 6, 12], id: \.self) { period in
-                Text(i18n.t(period == 12 ? "dashboard.period.1y" : "dashboard.period.\(period)m")).tag(period)
-            }
+        SectionTabs(i18n.t("dashboard.topSellerPeriod"), selection: $months, options: [1, 3, 6, 12], style: .filter) { period in
+            i18n.t(period == 12 ? "dashboard.period.1y" : "dashboard.period.\(period)m")
         }
     }
 
@@ -353,7 +351,7 @@ struct DashboardNativeView: View {
                 }
             }
 
-            periodPicker.adaptivePickerStyle()
+            periodPicker
 
             if !rankingsAreCurrent && store.errorMessage == nil {
                 DashboardLoadingRow(text: i18n.t("dashboard.loadingRankings"))
@@ -988,7 +986,12 @@ struct InventoryListNativeView: View {
 
     private func inventoryListPane(usesSplitView: Bool) -> some View {
         let request = priceRequest
-        return AdaptiveFilterList {
+        return AdaptiveFilterList(onRefresh: {
+            guard warehouseLookupFinished, readyRequest != nil else { return }
+            await reload()
+            // A changed candidate set starts its own task.
+            if selectForQuote, request == priceRequest { await priceHistory.load(request) }
+        }) {
             VStack(spacing: 0) {
                 filters
                 if scrollControls, hasLoaded, !items.isEmpty || store.hasMore {
@@ -1016,12 +1019,6 @@ struct InventoryListNativeView: View {
         .scrollPosition(id: $scrollSkuID)
         .scrollContentBackground(.hidden)
         .background(Theme.background)
-        .refreshable {
-            guard warehouseLookupFinished, readyRequest != nil else { return }
-            await reload()
-            // A changed candidate set starts its own task.
-            if selectForQuote, request == priceRequest { await priceHistory.load(request) }
-        }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
@@ -2227,7 +2224,7 @@ private struct BestSellerSortOption: Identifiable {
     let labelKey: String
 }
 
-private struct BestSellerRequestKey: Hashable {
+struct BestSellerRequestKey: Hashable {
     let months: Int?
     let from: String?
     let to: String?
@@ -2236,11 +2233,15 @@ private struct BestSellerRequestKey: Hashable {
     let sortOrder: String
 }
 
-/// Re-runs the report task when either the request inputs change or the
-/// warehouse fetch settles (the default scope is decided only then).
-private struct BestSellersLoadGate: Hashable {
+/// Only reuse results for a refresh of the same report. The summary,
+/// warehouse label and exported date range all come from this response.
+struct BestSellerSnapshot {
     let request: BestSellerRequestKey
-    let warehousesResolved: Bool
+    let response: BestSellersResponse
+
+    func data(for key: BestSellerRequestKey) -> BestSellersResponse? {
+        request == key ? response : nil
+    }
 }
 
 private struct BestSellersNativeView: View {
@@ -2275,7 +2276,7 @@ private struct BestSellersNativeView: View {
     /// load waits on this unless the route pins a scope, so the first ranking
     /// never briefly shows the all-warehouses view when a default applies.
     @State private var warehousesResolved = false
-    @State private var data: BestSellersResponse?
+    @State private var snapshot: BestSellerSnapshot?
     @State private var loading = false
     @State private var errorMessage: String?
     @State private var exporting = false
@@ -2323,6 +2324,14 @@ private struct BestSellersNativeView: View {
         )
     }
 
+    private var data: BestSellersResponse? { snapshot?.data(for: requestKey) }
+
+    // An explicit warehouse (including "all") is ready immediately. Resolving
+    // the default later shouldn't cancel and repeat the same report request.
+    private var readyRequest: BestSellerRequestKey? {
+        !invalidRange && (warehousesResolved || userPickedWarehouse) ? requestKey : nil
+    }
+
     var body: some View {
         List {
             controls
@@ -2357,13 +2366,11 @@ private struct BestSellersNativeView: View {
             guard !invalidRange, warehousesResolved || userPickedWarehouse else { return }
             await load()
         }
-        .task(id: BestSellersLoadGate(request: requestKey, warehousesResolved: warehousesResolved)) {
-            guard !invalidRange else { return }
-            // Wait for the warehouse fetch to resolve the default scope (the
-            // route pin bypasses the wait: its scope is already decided).
-            guard warehousesResolved || userPickedWarehouse else { return }
+        .task(id: readyRequest) {
+            guard readyRequest != nil, !Task.isCancelled else { return }
             await load()
         }
+        .onChange(of: requestKey) { _, _ in exportError = nil }
         .task {
             await loadWarehouses()
         }
@@ -2375,13 +2382,9 @@ private struct BestSellersNativeView: View {
     private var controls: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             HStack(spacing: Theme.Space.sm) {
-                Picker(i18n.t("bestSellers.periodLabel"), selection: $months) {
-                    ForEach(Self.periods, id: \.self) { period in
-                        Text(i18n.t(period == 12 ? "dashboard.period.1y" : "dashboard.period.\(period)m"))
-                            .tag(period)
-                    }
+                SectionTabs(i18n.t("bestSellers.periodLabel"), selection: $months, options: Self.periods, style: .filter) { period in
+                    i18n.t(period == 12 ? "dashboard.period.1y" : "dashboard.period.\(period)m")
                 }
-                .adaptivePickerStyle()
                 .disabled(usesCustomRange)
 
                 Button {
@@ -2553,7 +2556,7 @@ private struct BestSellersNativeView: View {
                 }
             }
         } label: {
-            Label(i18n.t("bestSellers.sort"), systemImage: sortOrder == "asc" ? "arrow.up.arrow.down.circle" : "arrow.down.arrow.up.circle")
+            Label(i18n.t("bestSellers.sort"), systemImage: sortOrder == "asc" ? "arrow.up.circle" : "arrow.down.circle")
                 .font(.caption.weight(.semibold))
         }
         .buttonStyle(.bordered)
@@ -2581,7 +2584,7 @@ private struct BestSellersNativeView: View {
                 pageSize: 1000
             )
             guard key == requestKey, !Task.isCancelled else { return }
-            data = response
+            snapshot = BestSellerSnapshot(request: key, response: response)
         } catch {
             guard key == requestKey, !Task.isCancelled, !isCancelledRequest(error) else { return }
             errorMessage = (error as? LocalizedError)?.errorDescription
@@ -2653,6 +2656,7 @@ private struct BestSellersNativeView: View {
             guard key == requestKey else { return }
             exportFile = InventoryExportFile(url: url)
         } catch {
+            guard key == requestKey, !Task.isCancelled, !isCancelledRequest(error) else { return }
             exportError = (error as? LocalizedError)?.errorDescription
                 ?? i18n.t("inventory.exportFailedBody")
         }
@@ -2676,7 +2680,8 @@ private struct BestSellerNativeRow: View {
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(Theme.muted)
 
-                Text([row.size, row.model, row.position, row.brand].filter { !$0.isEmpty }.joined(separator: " · "))
+                let position = row.position.isEmpty ? "" : InventoryLabels.label(row.position, in: TireFilterOptions.positions, using: i18n)
+                Text([row.size, row.model, position, row.brand].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Theme.text)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -2749,7 +2754,7 @@ private struct BestSellersSummaryFooter: View {
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Space.sm) {
-                summaryItem(i18n.t("bestSellers.total", ["n": summary.skuCount]), "\(summary.qty)")
+                summaryItem(i18n.t("bestSellers.total"), "\(summary.qty)")
                 summaryItem(i18n.t("bestSellers.col.sales"), "\(summary.saleCount)")
                 summaryItem(i18n.t("bestSellers.col.revenue"), AppFormat.money(summary.revenue))
                 summaryItem(
@@ -2757,6 +2762,7 @@ private struct BestSellersSummaryFooter: View {
                     AppFormat.money(summary.grossProfit),
                     color: (Double(summary.grossProfit) ?? 0) < 0 ? Theme.danger : Theme.success
                 )
+                summaryItem(i18n.t("bestSellers.skuCount"), "\(summary.skuCount)")
             }
             .padding(.horizontal, Theme.Space.lg)
             .padding(.vertical, Theme.Space.sm)
@@ -2884,13 +2890,11 @@ struct SalesListNativeView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker(i18n.t("salesList.viewLabel"), selection: $selectedView) {
-                Text(i18n.t("salesList.tab.sales")).tag(SalesViewTab.sales)
-                Text(i18n.t("salesList.tab.bestSellers")).tag(SalesViewTab.bestSellers)
+            SectionTabs(i18n.t("salesList.viewLabel"), selection: $selectedView, options: SalesViewTab.allCases) {
+                i18n.t($0 == .sales ? "salesList.tab.sales" : "salesList.tab.bestSellers")
             }
-            .adaptivePickerStyle()
             .padding(.horizontal, Theme.Space.lg)
-            .padding(.vertical, Theme.Space.sm)
+            .padding(.bottom, Theme.Space.sm)
             .background(Theme.background)
 
             if selectedView == .bestSellers {
@@ -2981,7 +2985,7 @@ struct SalesListNativeView: View {
     }
 
     private func salesListPane(usesSplitView: Bool) -> some View {
-        AdaptiveFilterList {
+        AdaptiveFilterList(onRefresh: { await load() }) {
             VStack(spacing: 0) {
                 salesHeader
                 // Keep totals within reach even on long, paginated lists.
@@ -3009,7 +3013,6 @@ struct SalesListNativeView: View {
         }
         .scrollPosition(id: $scrollSaleID)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .refreshable { await load() }
         .debugLayoutProbe("SalesContent")
     }
 
@@ -3227,60 +3230,39 @@ struct SalesListNativeView: View {
         }
     }
 
-    @ViewBuilder
     private var fulfillmentChips: some View {
-        if textSize.isAccessibilitySize {
-            Menu {
-                ForEach([nil, SaleFulfillment.pickup, .delivery, .freight], id: \.self) { method in
-                    Button {
-                        updateFulfillment(method)
-                    } label: {
-                        Text(i18n.t("sales.fulfillment.\(method?.rawValue ?? "ALL")"))
-                        if fulfillment == method { Image(systemName: "checkmark") }
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: Theme.Space.xs) {
+                    ForEach([nil, SaleFulfillment.pickup, .delivery, .freight], id: \.self) { method in
+                        let active = fulfillment == method
+                        let id = method?.rawValue ?? "ALL"
+                        let title = i18n.t("sales.fulfillment.\(id)")
+                        Button {
+                            updateFulfillment(method)
+                        } label: {
+                            Text(textSize.isAccessibilitySize && method == nil ? i18n.t("common.all") : title)
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, Theme.Space.md)
+                                .padding(.vertical, 6)
+                                .background(active ? (method?.badgeForeground ?? Theme.primary) : (method?.badgeBackground ?? Theme.card))
+                                .foregroundStyle(active ? (method == nil ? Theme.primaryText : Theme.card) : (method?.badgeForeground ?? Theme.text))
+                                .clipShape(Capsule())
+                                .overlay(Capsule().stroke(active ? (method?.badgeForeground ?? Theme.primary) : (method?.badgeBorder ?? Theme.border)))
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .id(id)
+                        .accessibilityLabel(title)
+                        .accessibilityAddTraits(active ? .isSelected : [])
                     }
                 }
-            } label: {
-                HStack {
-                    Text(i18n.t("sales.fulfillment.\(fulfillment?.rawValue ?? "ALL")"))
-                        .lineLimit(nil)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Image(systemName: "chevron.down")
-                }
-                .font(.caption.weight(.semibold))
-                .multilineTextAlignment(.leading)
-                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                .padding(.vertical, 2)
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(Theme.primary)
-        } else {
-            fulfillmentOptions
-        }
-    }
-
-    private var fulfillmentOptions: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: Theme.Space.xs) {
-                ForEach([nil, SaleFulfillment.pickup, .delivery, .freight], id: \.self) { method in
-                    let active = fulfillment == method
-                    Button {
-                        updateFulfillment(method)
-                    } label: {
-                        Text(i18n.t("sales.fulfillment.\(method?.rawValue ?? "ALL")"))
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, Theme.Space.md)
-                            .padding(.vertical, 6)
-                            .background(active ? (method?.badgeForeground ?? Theme.primary) : (method?.badgeBackground ?? Theme.card))
-                            .foregroundStyle(active ? (method == nil ? Theme.primaryText : Theme.card) : (method?.badgeForeground ?? Theme.text))
-                            .clipShape(Capsule())
-                            .overlay(Capsule().stroke(active ? (method?.badgeForeground ?? Theme.primary) : (method?.badgeBorder ?? Theme.border)))
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(active ? .isSelected : [])
-                }
+            .onChange(of: fulfillment, initial: true) { _, value in
+                proxy.scrollTo(value?.rawValue ?? "ALL", anchor: .center)
             }
-            .padding(.vertical, 2)
         }
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -3784,7 +3766,7 @@ struct CustomersListNativeView: View {
     }
 
     private func customerListPane(usesSplitView: Bool) -> some View {
-        AdaptiveFilterList {
+        AdaptiveFilterList(onRefresh: { await load() }) {
             BrowsingSearchField(prompt: "Search name, company, phone…", query: $q)
                 .padding(.horizontal, Theme.Space.lg)
                 .padding(.vertical, Theme.Space.sm)
@@ -3821,7 +3803,6 @@ struct CustomersListNativeView: View {
             }
         }
         .scrollPosition(id: $scrollCustomerID)
-        .refreshable { await load() }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Theme.background)
     }
@@ -3920,7 +3901,7 @@ struct WorkOrdersListNativeView: View {
     @State private var errorMessage: String?
 
     var body: some View {
-        AdaptiveFilterList {
+        AdaptiveFilterList(onRefresh: { await load() }) {
             FilterChips(value: $status, options: WorkOrderLabels.filterOptions)
         } rows: {
             if loading && items.isEmpty {
@@ -3942,7 +3923,6 @@ struct WorkOrdersListNativeView: View {
             }
         }
         .background(Theme.background)
-        .refreshable { await load() }
         .task(id: status) {
             await load()
         }
@@ -4010,13 +3990,14 @@ private enum ReturnLabels {
 }
 
 struct ReturnsListNativeView: View {
+    @EnvironmentObject private var i18n: I18nStore
     @State private var status = ""
     @StateObject private var returnPages = PagedListStore<ReturnRecord, String> { status, page, size in
         try await ReturnsAPI().list(status: status.nilIfBlank, page: page, pageSize: size)
     }
 
     var body: some View {
-        AdaptiveFilterList {
+        AdaptiveFilterList(onRefresh: { await load() }) {
             statusFilter
         } rows: {
             if returnPages.loading && returnPages.items.isEmpty {
@@ -4041,7 +4022,6 @@ struct ReturnsListNativeView: View {
             }
         }
         .background(Theme.background)
-        .refreshable { await load() }
         .task(id: status) {
             await load()
         }
@@ -4051,7 +4031,8 @@ struct ReturnsListNativeView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Space.sm) {
                 ForEach(ReturnLabels.statuses, id: \.0) { option in
-                    CompactFilterChip(title: option.1, selected: status == option.0) {
+                    let title = i18n.t(option.0.isEmpty ? "common.all" : "return.status.\(option.0)")
+                    CompactFilterChip(title: title, selected: status == option.0) {
                         status = option.0
                     }
                 }
@@ -4328,17 +4309,10 @@ struct PurchasingNativeView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker(i18n.t("nav.purchasing"), selection: $tab) {
-                ForEach(PurchasingTab.allCases) { tab in
-                    Text(tabTitle(tab)).tag(tab)
-                }
-            }
-            .adaptivePickerStyle(compact: true)
-            .font(.subheadline.weight(.semibold))
-            .frame(maxWidth: .infinity)
-            .padding(.horizontal, Theme.Space.lg)
-            .padding(.vertical, height == .compact ? 0 : Theme.Space.sm)
-            .background(Theme.background)
+            SectionTabs(i18n.t("nav.purchasing"), selection: $tab, options: PurchasingTab.allCases, label: tabTitle)
+                .padding(.horizontal, Theme.Space.lg)
+                .padding(.bottom, height == .compact ? 0 : Theme.Space.sm)
+                .background(Theme.background)
 
             switch tab {
             case .purchaseOrders:
@@ -4356,9 +4330,9 @@ struct PurchasingNativeView: View {
 
     private func tabTitle(_ tab: PurchasingTab) -> String {
         switch tab {
-        case .purchaseOrders: i18n.t("purchasing.purchaseOrders")
+        case .purchaseOrders: i18n.t("purchasing.tab.orders")
         case .containers: i18n.t("purchasing.containers")
-        case .incoming: i18n.t("purchasing.incoming")
+        case .incoming: i18n.t("purchasing.tab.incoming")
         case .suppliers: i18n.t("purchasing.suppliers")
         }
     }
@@ -4396,12 +4370,11 @@ private struct PurchasingIncomingInventoryView: View {
     }
 
     var body: some View {
-        AdaptiveFilterList {
-            Picker(i18n.t("purchasing.incomingView"), selection: $mode) {
-                Text(i18n.t("purchasing.po.byContainer")).tag(IncomingInventoryViewMode.purchaseOrder)
-                Text(i18n.t("purchasing.viewCombined")).tag(IncomingInventoryViewMode.combined)
+        AdaptiveFilterList(onRefresh: { await reload() }) {
+            SectionTabs(i18n.t("purchasing.incomingView"), selection: $mode,
+                        options: IncomingInventoryViewMode.allCases, style: .filter) {
+                i18n.t($0 == .purchaseOrder ? "purchasing.po.byContainer" : "purchasing.viewCombined")
             }
-            .adaptivePickerStyle()
             .padding(.horizontal, Theme.Space.lg)
             .padding(.bottom, Theme.Space.sm)
             .background(Theme.background)
@@ -4419,7 +4392,6 @@ private struct PurchasingIncomingInventoryView: View {
             }
             loadMoreFooter
         }
-        .refreshable { await reload() }
         .task(id: mode) {
             await reload()
         }
@@ -4658,7 +4630,7 @@ private struct PurchasingContainersListView: View {
     }
 
     var body: some View {
-        AdaptiveFilterList {
+        AdaptiveFilterList(onRefresh: { await load() }) {
             filters
         } rows: {
             if let actionError {
@@ -4693,7 +4665,6 @@ private struct PurchasingContainersListView: View {
                 LoadingView(label: "Loading...")
             }
         }
-        .refreshable { await load() }
         .task {
             if page == nil { await load() }
         }
@@ -4915,7 +4886,7 @@ private struct PurchasingSuppliersListView: View {
     }
 
     var body: some View {
-        AdaptiveFilterList {
+        AdaptiveFilterList(onRefresh: { await load() }) {
             searchBar
         } rows: {
             if let actionError {
@@ -4950,7 +4921,6 @@ private struct PurchasingSuppliersListView: View {
                 LoadingView(label: "Loading...")
             }
         }
-        .refreshable { await load() }
         .task {
             if page == nil { await load() }
         }

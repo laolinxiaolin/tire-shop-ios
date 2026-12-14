@@ -1052,16 +1052,10 @@ struct ApprovalsNativeView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("View", selection: $tab) {
-                ForEach(ApprovalTab.allCases) { item in
-                    Text(item.title).tag(item)
-                }
-            }
-            .adaptivePickerStyle()
-            .padding(Theme.Space.lg)
-            .background(Theme.background)
-
-            Divider()
+            SectionTabs("View", selection: $tab, options: ApprovalTab.allCases, label: \.title)
+                .padding(.horizontal, Theme.Space.lg)
+                .padding(.bottom, Theme.Space.sm)
+                .background(Theme.background)
 
             Group {
                 if loading && isEmpty {

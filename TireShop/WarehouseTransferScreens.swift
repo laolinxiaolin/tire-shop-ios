@@ -458,7 +458,7 @@ struct StockTransfersListNativeView: View {
     }
 
     var body: some View {
-        AdaptiveFilterList(page: data?.page) {
+        AdaptiveFilterList(page: data?.page, onRefresh: { await load() }) {
             AdaptiveStack(spacing: Theme.Space.xs) {
                 Text("Status")
                     .font(.subheadline.weight(.semibold))
@@ -528,7 +528,6 @@ struct StockTransfersListNativeView: View {
                 }
             }
         }
-        .refreshable { await load() }
         .background(Theme.background)
         .toolbar {
             if canCreate {

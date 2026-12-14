@@ -2,6 +2,41 @@ import XCTest
 @testable import TireShop
 
 final class SalesReportingTests: XCTestCase {
+    func testMonthlySalesResultsAndExportRequireTheLoadedShopDays() throws {
+        let zone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        let start = try XCTUnwrap(ShopClock.date(fromDayString: "2026-03-01", in: zone))
+        let end = try XCTUnwrap(ShopClock.date(fromDayString: "2026-03-31", in: zone))
+        let period = SalesDateWindow(from: start, to: end, timeZone: zone)
+        let report = MonthlySalesReport(
+            from: period.from, to: period.to, rows: [],
+            summary: .init(lineCount: 0, qty: 0, amount: 0, salesTax: 0, totalCost: 0, totalFet: 0)
+        )
+        let snapshot = MonthlySalesSnapshot(period: period, report: report)
+        XCTAssertEqual(snapshot.data(for: period), report)
+        XCTAssertNil(snapshot.data(for: .init(from: end, to: end, timeZone: zone)))
+        XCTAssertNil(snapshot.data(for: .init(from: start, to: start, timeZone: zone)))
+        XCTAssertNil(snapshot.data(for: .init(from: end, to: start, timeZone: zone)))
+    }
+
+    func testBestSellerResultsOnlyMatchTheSelectedPeriodWarehouseAndSort() {
+        func request(months: Int = 3, location: String? = "MAIN", sort: String = "qty") -> BestSellerRequestKey {
+            BestSellerRequestKey(months: months, from: nil, to: nil, location: location, sortBy: sort, sortOrder: "desc")
+        }
+        let response = BestSellersResponse(
+            items: [], total: 0, page: 1, pageSize: 50,
+            summary: .init(skuCount: 0, qty: 0, saleCount: 0, revenue: "0", grossProfit: "0"),
+            period: .init(months: 3, from: "2026-06-01", to: "2026-09-01", timezone: "America/New_York"),
+            warehouse: .init(code: "MAIN", name: "Main")
+        )
+        let snapshot = BestSellerSnapshot(request: request(), response: response)
+        XCTAssertEqual(snapshot.data(for: request()), response)
+        XCTAssertNil(snapshot.data(for: request(months: 6)))
+        XCTAssertNil(snapshot.data(for: request(location: nil)))
+        XCTAssertNil(snapshot.data(for: request(sort: "revenue")))
+        XCTAssertNil(snapshot.data(for: .init(months: nil, from: "2026-06-01", to: "2026-09-01",
+                                               location: "MAIN", sortBy: "qty", sortOrder: "desc")))
+    }
+
     @MainActor
     func testNativeQuoteCannotSilentlyResaveAnIncompleteFreightDraft() {
         let quote = QuoteStore()

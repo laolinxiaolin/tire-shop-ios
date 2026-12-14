@@ -170,18 +170,13 @@ struct CustomerDetailNativeView: View {
                 LoadingView(label: "Loading...")
             } else if let customer {
                 VStack(spacing: 0) {
-                    Picker("View", selection: $tab) {
-                        ForEach(visibleTabs) { item in
-                            Text(item.title).tag(item)
-                        }
-                    }
-                    .adaptivePickerStyle(compact: true)
-                    .padding(Theme.Space.lg)
-                    .background(Theme.background)
-
-                    Divider()
+                    SectionTabs("View", selection: $tab, options: visibleTabs, label: \.title)
+                        .padding(.horizontal, Theme.Space.lg)
+                        .padding(.bottom, Theme.Space.sm)
+                        .background(Theme.background)
 
                     tabContent(customer)
+                        .refreshable { await load() }
                 }
             } else if let errorMessage {
                 RetryView(message: errorMessage) { Task { await load() } }
@@ -209,7 +204,6 @@ struct CustomerDetailNativeView: View {
                 hasAppeared = true
             }
         }
-        .refreshable { await load() }
         .sheet(isPresented: $editingProfile) {
             if let customer {
                 CustomerProfileEditorView(customer: customer) { updated in

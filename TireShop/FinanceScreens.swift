@@ -126,55 +126,6 @@ private func prettyCostCategory(_ c: String) -> String {
     }
 }
 
-private struct AgeBadge: View {
-    let days: Int
-
-    private var color: Color {
-        days >= 60 ? .red : days >= 30 ? .orange : .green
-    }
-
-    var body: some View {
-        Text("\(days)d")
-            .font(.caption2)
-            .fontWeight(.semibold)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2)
-            .background(color.opacity(0.15))
-            .foregroundStyle(color)
-            .clipShape(Capsule())
-    }
-}
-
-private struct AgingStripView: View {
-    let buckets: BalanceBuckets
-
-    var body: some View {
-        EvenColumnGrid(minimumColumnWidth: 120, maximumColumns: 4, horizontalSpacing: Theme.Space.sm, verticalSpacing: Theme.Space.sm) {
-            cell("Current", buckets.current, .green)
-            cell("31-60", buckets.b30, .orange)
-            cell("61-90", buckets.b60, .orange)
-            cell("90+", buckets.b90, .red)
-        }
-    }
-
-    private func cell(_ label: String, _ value: Double, _ color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label.uppercased())
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(color.opacity(0.8))
-            Text(AppFormat.money(value))
-                .font(.footnote)
-                .fontWeight(.semibold)
-                .foregroundStyle(color)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(Theme.Space.sm)
-        .background(Theme.card)
-        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm).stroke(color.opacity(0.4)))
-    }
-}
-
 private struct DocStatusBadge: View {
     let status: String
 
@@ -200,14 +151,12 @@ struct MoneyNativeView: View {
         case applications
         case history
 
-        /// Tab labels track the web console's Money page so both consoles read
-        /// the same; see `apps/web/app/money/page.tsx`.
         var titleKey: String {
             switch self {
-            case .receivables: return "money.receivables"
-            case .payables: return "money.payables"
-            case .applications: return "pa.title"
-            case .history: return "receipt.history"
+            case .receivables: "money.tab.collect"
+            case .payables: "money.tab.pay"
+            case .applications: "money.tab.requests"
+            case .history: "money.tab.history"
             }
         }
     }
@@ -236,27 +185,14 @@ struct MoneyNativeView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if tabs.count > 1 {
-                // Four segments of the web's wording truncate to nothing at
-                // iPhone width, so scroll the labels the way its TabBar does.
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: Theme.Space.sm) {
-                        ForEach(tabs, id: \.self) { value in
-                            CompactFilterChip(
-                                title: i18n.t(value.titleKey),
-                                selected: selectedTab == value
-                            ) {
-                                tab = value
-                            }
-                        }
-                    }
-                    .padding(.horizontal, Theme.Space.lg)
-                    .padding(.vertical, Theme.Space.sm)
-                }
-                .accessibilityLabel(i18n.t("nav.money"))
-            }
-
             if let selectedTab {
+                if tabs.count > 1 {
+                    SectionTabs(i18n.t("nav.money"), selection: Binding(
+                        get: { self.selectedTab ?? selectedTab }, set: { tab = $0 }
+                    ), options: tabs) { i18n.t($0.titleKey) }
+                    .padding(.horizontal, Theme.Space.lg)
+                    .padding(.bottom, Theme.Space.sm)
+                }
                 switch selectedTab {
                 case .receivables: ReceivablesTabView()
                 case .payables: PayablesTabView()
@@ -264,7 +200,7 @@ struct MoneyNativeView: View {
                 case .history: MoneyDocumentsTabView()
                 }
             } else {
-                EmptyStateView(text: "You do not have permission to view receivables or payables.")
+                EmptyStateView(text: i18n.t("money.noAccess"))
             }
         }
         .background(Theme.background)
@@ -277,84 +213,49 @@ struct MoneyNativeView: View {
 }
 
 private struct ReceivablesTabView: View {
-    @EnvironmentObject private var auth: AuthStore
-
+    @EnvironmentObject private var i18n: I18nStore
     @StateObject private var balances = BalanceListStore<ReceivableCustomer> { page, size, q in
         try await MoneyAPI().receivables(page: page, pageSize: size, q: q)
     }
-    private var items: [ReceivableCustomer] { balances.items }
-    private var loaded: Bool { balances.loaded }
-    @State private var errorMessage: String?
-    @State private var q = ""
+    @State private var query = ""
     @State private var collectTarget: ReceivableCustomer?
     @State private var emailTarget: ReceivableCustomer?
     @State private var statementPreview: PreviewFile?
     @State private var downloadingStatement = false
+    @State private var failedStatement: ReceivableCustomer?
+    @State private var statementError: String?
 
     var body: some View {
-        Group {
-            if !loaded {
-                LoadingView(label: "Loading...")
-            } else if let errorMessage = balances.errorMessage ?? errorMessage, items.isEmpty {
-                RetryView(message: errorMessage) { Task { await reload() } }
-            } else {
-                let rows = items
-                List {
-                    if let message = balances.errorMessage ?? errorMessage {
-                        Section {
-                            Text(message).foregroundStyle(Theme.danger)
-                            Button("Retry") {
-                                Task {
-                                    if balances.errorMessage != nil { await balances.retry() }
-                                    else { await reload() }
-                                }
-                            }
-                            .disabled(balances.loading)
-                        }
-                    }
-                    if balances.loading { ProgressView() }
-
-                    Section {
-                        summaryHeader(rows)
-                    }
-
-                    Section {
-                        if items.isEmpty && q.nilIfBlank == nil {
-                            Text("Nothing outstanding. Every invoice is paid.")
-                                .foregroundStyle(Theme.muted)
-                        } else if rows.isEmpty {
-                            Text("No customers match \"\(q)\".")
-                                .foregroundStyle(Theme.muted)
-                        }
-
-                        ForEach(rows, id: \.customer.id) { row in
-                            Button {
-                                collectTarget = row
-                            } label: {
-                                receivableRow(row)
-                            }
-                            .tint(Theme.text)
-                            .swipeActions {
-                                Button("Statement") { Task { await downloadStatement(row) } }
-                                    .tint(Theme.primary)
-                                Button("Email") { emailTarget = row }
-                                    .tint(.blue)
-                            }
-                            .onAppear {
-                                if row.customer.id == items.last?.customer.id { Task { await loadMore() } }
-                            }
-                        }
-                    }
-                }
-                .listStyle(.insetGrouped)
-                .refreshable { await reload() }
+        MoneyBalanceList(kind: .receivables, balances: balances, query: $query) { row in
+            Button {
+                collectTarget = row
+            } label: {
+                MoneyBalanceRow(kind: .receivables, name: row.customer.company?.nilIfBlank ?? row.customer.name,
+                                amount: row.openBalance, itemCount: row.openCount, ageDays: row.ageDays)
+            }
+            .buttonStyle(.plain)
+            .swipeActions { statementActions(row) }
+            .contextMenu { statementActions(row) }
+        }
+        .overlay(alignment: .bottom) {
+            if downloadingStatement {
+                ProgressView(i18n.t("money.preparingStatement"))
+                    .padding()
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: Theme.Radius.lg))
             }
         }
-        .searchable(text: $q, prompt: "Search customers")
-        .task(id: q) { await balances.reload(query: q, debounce: true) }
+        .alert(i18n.t("money.statementFailed"), isPresented: Binding(
+            get: { failedStatement != nil },
+            set: { if !$0 { failedStatement = nil } }
+        ), presenting: failedStatement) { row in
+            Button(i18n.t("common.retry")) { Task { await downloadStatement(row) } }
+            Button(i18n.t("common.cancel"), role: .cancel) {}
+        } message: { _ in
+            Text(statementError ?? "")
+        }
         .sheet(item: $collectTarget) { target in
             CollectReceivableSheet(customer: target.customer) {
-                Task { await reload() }
+                Task { await balances.reload(query: query) }
             }
         }
         .sheet(item: $emailTarget) { target in
@@ -365,73 +266,35 @@ private struct ReceivablesTabView: View {
         }
     }
 
-    private func summaryHeader(_ rows: [ReceivableCustomer]) -> some View {
-        VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            Text(q.nilIfBlank == nil ? "TOTAL OPEN A/R" : "FILTERED OPEN A/R")
-                .font(.caption2)
-                .fontWeight(.semibold)
-                .foregroundStyle(Theme.muted)
-            Text(balances.summary.map { AppFormat.money($0.balance) } ?? "—")
-                .font(.title2)
-                .fontWeight(.bold)
-                .foregroundStyle(Theme.text)
-            Text("Across \(balances.total) customer\(balances.total == 1 ? "" : "s")")
-                .font(.caption)
-                .foregroundStyle(Theme.muted)
-            if let summary = balances.summary { AgingStripView(buckets: summary.buckets) }
-            if downloadingStatement {
-                Label("Preparing statement...", systemImage: "arrow.down.doc")
-                    .font(.caption)
-                    .foregroundStyle(Theme.muted)
-            }
+    @ViewBuilder
+    private func statementActions(_ row: ReceivableCustomer) -> some View {
+        Button {
+            Task { await downloadStatement(row) }
+        } label: {
+            Label(i18n.t("money.statement"), systemImage: "doc.text")
         }
-        .padding(.vertical, Theme.Space.xs)
-    }
-
-    private func receivableRow(_ row: ReceivableCustomer) -> some View {
-        AdaptiveStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(row.customer.company?.nilIfBlank ?? row.customer.name)
-                    .font(.body)
-                    .fontWeight(.semibold)
-                    .foregroundStyle(Theme.text)
-                AdaptiveStack(spacing: Theme.Space.sm) {
-                    Text("\(row.openCount) open invoice\(row.openCount == 1 ? "" : "s")")
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
-                    AgeBadge(days: row.ageDays)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            Text(AppFormat.money(row.openBalance))
-                .font(.subheadline)
-                .fontWeight(.semibold)
-                .foregroundStyle(Theme.text)
+        .tint(Theme.primary)
+        .disabled(downloadingStatement)
+        Button {
+            emailTarget = row
+        } label: {
+            Label(i18n.t("customerDetail.email"), systemImage: "envelope")
         }
-        .padding(.vertical, 2)
-    }
-
-    @MainActor
-    private func reload() async {
-        errorMessage = nil
-        await balances.reload(query: q)
-    }
-
-    @MainActor
-    private func loadMore() async {
-        await balances.loadMore()
+        .tint(.indigo)
     }
 
     @MainActor
     private func downloadStatement(_ row: ReceivableCustomer) async {
+        guard !downloadingStatement else { return }
         downloadingStatement = true
+        defer { downloadingStatement = false }
         do {
             let url = try await MoneyAPI().downloadStatement(customerId: row.customer.id)
             statementPreview = PreviewFile(url: url)
         } catch {
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? "Statement download failed."
+            statementError = error.localizedDescription
+            failedStatement = row
         }
-        downloadingStatement = false
     }
 }
 
@@ -846,7 +709,7 @@ struct CollectReceivableSheet: View {
             loadedSession = session
             await load()
         }
-        .task(id: sessionIdentity) { await loadPolicy() }
+        .task(id: sessionIdentity) { if canCollect { await loadPolicy() } }
         .onChange(of: canAdjust) { _, allowed in
             if !allowed {
                 collectionDraft.removeAllAdjustments(originalBalances: originalBalances)
@@ -1152,7 +1015,7 @@ struct CollectReceivableSheet: View {
                 history: historyLoader,
                 balances: {
                     async let d = detailLoader(customer.id)
-                    async let ms = methodsLoader()
+                    async let ms = canCollect ? methodsLoader() : []
                     return try await (d, ms)
                 }
             )
@@ -1311,128 +1174,32 @@ struct CollectReceivableSheet: View {
 
 private struct PayablesTabView: View {
     @EnvironmentObject private var auth: AuthStore
-
+    @EnvironmentObject private var i18n: I18nStore
     @StateObject private var balances = BalanceListStore<PayableVendor> { page, size, q in
         try await MoneyAPI().payables(page: page, pageSize: size, q: q)
     }
-    private var items: [PayableVendor] { balances.items }
-    private var loaded: Bool { balances.loaded }
-    @State private var errorMessage: String?
-    @State private var q = ""
+    @State private var query = ""
     @State private var payTarget: PayableVendor?
 
-    private var canPay: Bool {
-        auth.canActOrRequest("payables.pay")
-    }
-
     var body: some View {
-        Group {
-            if !loaded {
-                LoadingView(label: "Loading...")
-            } else if let errorMessage = balances.errorMessage ?? errorMessage, items.isEmpty {
-                RetryView(message: errorMessage) { Task { await reload() } }
+        let canPay = auth.canActOrRequest("payables.pay")
+        MoneyBalanceList(kind: .payables, balances: balances, query: $query) { row in
+            let content = MoneyBalanceRow(kind: .payables, name: row.vendor?.nilIfBlank ?? i18n.t("money.noVendor"),
+                                          amount: row.totalDue, itemCount: row.count, ageDays: row.ageDays,
+                                          showsDetail: canPay)
+            if canPay {
+                Button { payTarget = row } label: { content }
+                    .buttonStyle(.plain)
             } else {
-                let rows = items
-                List {
-                    if let message = balances.errorMessage ?? errorMessage {
-                        Section {
-                            Text(message).foregroundStyle(Theme.danger)
-                            Button("Retry") {
-                                Task {
-                                    if balances.errorMessage != nil { await balances.retry() }
-                                    else { await reload() }
-                                }
-                            }
-                            .disabled(balances.loading)
-                        }
-                    }
-                    if balances.loading { ProgressView() }
-
-                    Section {
-                        VStack(alignment: .leading, spacing: Theme.Space.sm) {
-                            Text(q.nilIfBlank == nil ? "TOTAL OPEN A/P" : "FILTERED OPEN A/P")
-                                .font(.caption2)
-                                .fontWeight(.semibold)
-                                .foregroundStyle(Theme.muted)
-                            Text(balances.summary.map { AppFormat.money($0.balance) } ?? "—")
-                                .font(.title2)
-                                .fontWeight(.bold)
-                                .foregroundStyle(Theme.text)
-                            Text("Across \(balances.total) vendor\(balances.total == 1 ? "" : "s")")
-                                .font(.caption)
-                                .foregroundStyle(Theme.muted)
-                            if let summary = balances.summary { AgingStripView(buckets: summary.buckets) }
-                        }
-                        .padding(.vertical, Theme.Space.xs)
-                    }
-
-                    Section {
-                        if items.isEmpty && q.nilIfBlank == nil {
-                            Text("Nothing owed. All container costs are settled.")
-                                .foregroundStyle(Theme.muted)
-                        } else if rows.isEmpty {
-                            Text("No vendors match \"\(q)\".")
-                                .foregroundStyle(Theme.muted)
-                        }
-
-                        ForEach(rows, id: \.vendorKey) { row in
-                            Button {
-                                payTarget = row
-                            } label: {
-                                AdaptiveStack(alignment: .firstTextBaseline, spacing: Theme.Space.md) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(row.vendor?.nilIfBlank ?? "No vendor")
-                                            .font(.body)
-                                            .fontWeight(.semibold)
-                                            .foregroundStyle(row.vendor == nil ? Theme.muted : Theme.text)
-                                        AdaptiveStack(spacing: Theme.Space.sm) {
-                                            Text("\(row.count) open item\(row.count == 1 ? "" : "s")")
-                                                .font(.caption)
-                                                .foregroundStyle(Theme.muted)
-                                            AgeBadge(days: row.ageDays)
-                                        }
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    Text(AppFormat.money(row.totalDue))
-                                        .font(.subheadline)
-                                        .fontWeight(.semibold)
-                                        .foregroundStyle(Theme.text)
-                                }
-                                .padding(.vertical, 2)
-                            }
-                            .tint(Theme.text)
-                            .disabled(!canPay)
-                            .onAppear {
-                                if row.vendorKey == items.last?.vendorKey { Task { await loadMore() } }
-                            }
-                        }
-                    }
-                }
-                .listStyle(.insetGrouped)
-                .refreshable { await reload() }
+                content
             }
         }
-        .searchable(text: $q, prompt: "Search vendors")
-        .task(id: q) { await balances.reload(query: q, debounce: true) }
         .sheet(item: $payTarget) { target in
             PayVendorSheet(vendorKey: target.vendorKey) {
-                Task { await reload() }
+                Task { await balances.reload(query: query) }
             }
         }
     }
-
-    @MainActor
-    private func reload() async {
-        errorMessage = nil
-        await balances.reload(query: q)
-    }
-
-    @MainActor
-    private func loadMore() async {
-        await balances.loadMore()
-    }
-
-
 }
 
 extension PayableVendor: Identifiable {
@@ -1758,12 +1525,10 @@ private struct PayVendorSheet: View {
 // MARK: - Money documents (receipt / supplier payment history)
 
 private struct MoneyDocumentsTabView: View {
-    private enum Kind: String, CaseIterable {
-        case receipts = "Receipts"
-        case payments = "Supplier payments"
-    }
+    private enum Kind { case receipts, payments }
 
     @EnvironmentObject private var auth: AuthStore
+    @EnvironmentObject private var i18n: I18nStore
     @State private var kind: Kind = .receipts
 
     private var kinds: [Kind] {
@@ -1776,21 +1541,19 @@ private struct MoneyDocumentsTabView: View {
     var body: some View {
         VStack(spacing: 0) {
             if kinds.count > 1 {
-                Picker("Kind", selection: $kind) {
-                    ForEach(kinds, id: \.self) { Text($0.rawValue) }
+                SectionTabs(i18n.t("receipt.history"), selection: $kind, options: kinds, style: .filter) {
+                    i18n.t($0 == .receipts ? "money.receipts" : "money.supplierPayments")
                 }
-                .adaptivePickerStyle(compact: true)
                 .padding(.horizontal, Theme.Space.lg)
                 .padding(.bottom, Theme.Space.sm)
             }
-
-            switch kind {
-            case .receipts: ReceiptsListView()
-            case .payments: SupplierPaymentsListView()
+            // Resolve permissions before mounting a list and starting its request.
+            if let selected = kinds.contains(kind) ? kind : kinds.first {
+                switch selected {
+                case .receipts: ReceiptsListView()
+                case .payments: SupplierPaymentsListView()
+                }
             }
-        }
-        .onAppear {
-            if !kinds.contains(kind), let first = kinds.first { kind = first }
         }
     }
 }
@@ -2249,12 +2012,9 @@ private struct AccountingContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("Section", selection: selection) {
-                ForEach(tabs, id: \.self) { Text($0.rawValue) }
-            }
-            .adaptivePickerStyle()
-            .padding(.horizontal, Theme.Space.lg)
-            .padding(.vertical, Theme.Space.sm)
+            SectionTabs("Section", selection: selection, options: tabs, label: \.rawValue)
+                .padding(.horizontal, Theme.Space.lg)
+                .padding(.bottom, Theme.Space.sm)
 
             switch selection.wrappedValue {
             case .pnl: PnlTabView()
@@ -2273,10 +2033,11 @@ private struct PnlRequestKey: Hashable {
 
 private struct PnlTabView: View {
     @EnvironmentObject private var auth: AuthStore
+    @EnvironmentObject private var i18n: I18nStore
     @State private var from = FinanceDay.monthStart
     @State private var to = Date()
-    @State private var pnl: Pnl?
-    @State private var loading = false
+    @State private var report: (period: PnlRequestKey, values: Pnl)?
+    @State private var activeRequest: UUID?
     @State private var errorMessage: String?
 
     private var requestKey: PnlRequestKey {
@@ -2286,8 +2047,8 @@ private struct PnlTabView: View {
     var body: some View {
         List {
             Section {
-                AdaptiveDatePicker("From", selection: $from, displayedComponents: .date)
-                AdaptiveDatePicker("To", selection: $to, displayedComponents: .date)
+                AdaptiveDatePicker("Start date", selection: $from, displayedComponents: .date)
+                AdaptiveDatePicker("End date", selection: $to, displayedComponents: .date)
             }
 
             if let errorMessage {
@@ -2296,13 +2057,14 @@ private struct PnlTabView: View {
                 }
             }
 
-            if let pnl {
-                pnlSection(title: "Revenue", rows: pnl.revenue, total: pnl.revenueTotal, positive: true)
-                pnlSection(title: "Expenses", rows: pnl.expenses, total: pnl.expensesTotal, positive: false)
+            if let report, report.period == requestKey {
+                let pnl = report.values
+                pnlSection(rows: pnl.revenue, total: pnl.revenueTotal, positive: true)
+                pnlSection(rows: pnl.expenses, total: pnl.expensesTotal, positive: false)
 
                 Section {
                     AdaptiveStack {
-                        Text("Net income")
+                        Text(i18n.t("accounting.netIncome"))
                             .fontWeight(.bold)
                             .frame(maxWidth: .infinity, alignment: .leading)
                         Text(AppFormat.money(pnl.netIncome))
@@ -2310,7 +2072,7 @@ private struct PnlTabView: View {
                             .foregroundStyle(pnl.netIncome >= 0 ? Color.green : Color.red)
                     }
                 }
-            } else if loading {
+            } else if activeRequest != nil {
                 Section {
                     HStack {
                         ProgressView()
@@ -2324,8 +2086,8 @@ private struct PnlTabView: View {
         .task(id: requestKey) { await load(requestKey) }
     }
 
-    private func pnlSection(title: String, rows: [Pnl.Line], total: Double, positive: Bool) -> some View {
-        Section(title) {
+    private func pnlSection(rows: [Pnl.Line], total: Double, positive: Bool) -> some View {
+        Section(i18n.t(positive ? "accounting.revenue" : "accounting.expenses")) {
             if rows.isEmpty {
                 Text("No activity in this period.")
                     .foregroundStyle(Theme.muted)
@@ -2334,7 +2096,7 @@ private struct PnlTabView: View {
                 RowLine(title: row.name, subtitle: row.code, trailing: AppFormat.money(row.total))
             }
             AdaptiveStack {
-                Text("Total \(title.lowercased())")
+                Text(i18n.t(positive ? "accounting.totalRevenue" : "accounting.totalExpenses"))
                     .fontWeight(.semibold)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Text(AppFormat.money(total))
@@ -2346,21 +2108,26 @@ private struct PnlTabView: View {
 
     @MainActor
     private func load(_ key: PnlRequestKey) async {
-        guard auth.has("accounting.view"), auth.has("sales.viewAll") else { return }
+        guard key == requestKey, !Task.isCancelled, auth.has("accounting.view"), auth.has("sales.viewAll") else { return }
+        guard key.from <= key.to else {
+            activeRequest = nil
+            errorMessage = i18n.t("salesList.rangeInvalid")
+            return
+        }
         let session = AppSessionIdentity(auth)
-        loading = true
+        let request = UUID()
+        activeRequest = request
+        defer { if activeRequest == request { activeRequest = nil } }
         errorMessage = nil
         do {
             let loaded = try await AccountingAPI().pnl(from: key.from, to: key.to)
-            guard key == requestKey, !Task.isCancelled, session.isCurrent(auth),
+            guard activeRequest == request, key == requestKey, !Task.isCancelled, session.isCurrent(auth),
                   auth.has("sales.viewAll") else { return }
-            pnl = loaded
-            loading = false
+            report = (key, loaded)
         } catch {
-            guard key == requestKey, !Task.isCancelled, session.isCurrent(auth),
+            guard activeRequest == request, key == requestKey, !Task.isCancelled, session.isCurrent(auth),
                   auth.has("sales.viewAll"), !isFinanceRequestCancellation(error) else { return }
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not load the P&L."
-            loading = false
         }
     }
 }
@@ -2731,12 +2498,7 @@ private struct CashAccountsContentView: View {
             }
 
             Section {
-                Picker("Category", selection: selection) {
-                    ForEach(tabs, id: \.self) { t in
-                        Text(t.rawValue).tag(t)
-                    }
-                }
-                .adaptivePickerStyle(compact: true)
+                SectionTabs("Category", selection: selection, options: tabs, label: \.rawValue)
             }
             .listRowInsets(EdgeInsets())
             .listRowBackground(Color.clear)
@@ -4187,8 +3949,9 @@ struct FetNativeView: View {
                         .fontWeight(.semibold)
                         .foregroundStyle(Theme.muted)
                     Text(AppFormat.money(status.payable))
-                        .font(.title)
-                        .fontWeight(.bold)
+                        .font(.title.bold().monospacedDigit())
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.45)
                         .foregroundStyle(status.payable > 0.005 ? .orange : status.payable < -0.005 ? .red : .green)
                 }
                 .padding(.vertical, Theme.Space.xs)

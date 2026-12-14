@@ -305,9 +305,10 @@ final class APIClient {
         var revision = UUID()
     }
     private let tokenLock = OSAllocatedUnfairLock(initialState: TokenState())
+    private var tokenSnapshot: TokenState { tokenLock.withLock { $0 } }
 
     var token: String? {
-        get { tokenLock.withLock { $0.value } }
+        get { tokenSnapshot.value }
         set {
             tokenLock.withLock {
                 $0.value = newValue
@@ -397,16 +398,16 @@ final class APIClient {
     ) async throws -> T {
         // File preparation can take seconds for a large tax import. Bind the
         // destination and authorization before it yields to a session change.
-        let requestURL = try Self.endpointURL(for: path)
-        let requestServer = Server.baseURLString
-        let (requestToken, requestRevision) = tokenLock.withLock { ($0.value, $0.revision) }
+        let requestServer = Server.baseURL
+        let requestURL = try Self.endpointURL(for: path, server: requestServer)
+        let requestSession = tokenSnapshot
         let boundary = "Boundary-\(UUID().uuidString)"
         let multipartURL = try await multipartBodyPreparation(
             fileURL, boundary, fieldName, fileName, mimeType, fields, maximumFileBytes
         )
         defer { try? FileManager.default.removeItem(at: multipartURL) }
         try Task.checkCancellation()
-        guard tokenLock.withLock({ $0.revision == requestRevision }), Server.baseURLString == requestServer else {
+        guard tokenSnapshot.revision == requestSession.revision, Server.baseURLString == requestServer.absoluteString else {
             throw CancellationError()
         }
 
@@ -414,7 +415,7 @@ final class APIClient {
         request.setValue(UserDefaults.standard.string(forKey: "ts_lang") == "zh" ? "zh" : "en", forHTTPHeaderField: "Accept-Language")
         request.httpMethod = "POST"
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
-        if let requestToken {
+        if let requestToken = requestSession.value {
             request.setValue("Bearer \(requestToken)", forHTTPHeaderField: "Authorization")
         }
 
@@ -428,7 +429,7 @@ final class APIClient {
             throw APIError(status: 0, message: "Can't reach the server at \(Server.baseURL.absoluteString).")
         }
 
-        try validateResponse(response, data: data, requestToken: requestToken)
+        try validateResponse(response, data: data, requestSession: requestSession)
         return try decode(data)
     }
 
@@ -436,8 +437,8 @@ final class APIClient {
         try Task.checkCancellation()
         var request = URLRequest(url: try Self.endpointURL(for: path))
         request.setValue(UserDefaults.standard.string(forKey: "ts_lang") == "zh" ? "zh" : "en", forHTTPHeaderField: "Accept-Language")
-        let requestToken = token
-        if let requestToken {
+        let requestSession = tokenSnapshot
+        if let requestToken = requestSession.value {
             request.setValue("Bearer \(requestToken)", forHTTPHeaderField: "Authorization")
         }
 
@@ -452,7 +453,7 @@ final class APIClient {
         }
 
         do {
-            try validateResponse(response, requestToken: requestToken)
+            try validateResponse(response, requestSession: requestSession)
             try Task.checkCancellation()
             return try TemporaryDownloadStore.move(
                 tempURL, fileName: Self.downloadName(fileName), preserveFileName: preserveFileName
@@ -476,8 +477,8 @@ final class APIClient {
         try Task.checkCancellation()
         var request = URLRequest(url: try Self.endpointURL(for: path))
         request.setValue(UserDefaults.standard.string(forKey: "ts_lang") == "zh" ? "zh" : "en", forHTTPHeaderField: "Accept-Language")
-        let requestToken = token
-        if let requestToken {
+        let requestSession = tokenSnapshot
+        if let requestToken = requestSession.value {
             request.setValue("Bearer \(requestToken)", forHTTPHeaderField: "Authorization")
         }
 
@@ -491,7 +492,7 @@ final class APIClient {
             throw APIError(status: 0, message: "Can't reach the server at \(Server.baseURL.absoluteString).")
         }
 
-        try validateResponse(response, data: data, noAuthBounce: noAuthBounce, requestToken: requestToken)
+        try validateResponse(response, data: data, noAuthBounce: noAuthBounce, requestSession: requestSession)
         try Task.checkCancellation()
         return data
     }
@@ -562,8 +563,8 @@ final class APIClient {
         request.httpMethod = method
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        let requestToken = includeAuth ? token : nil
-        if let requestToken {
+        let requestSession = includeAuth ? tokenSnapshot : nil
+        if let requestToken = requestSession?.value {
             request.setValue("Bearer \(requestToken)", forHTTPHeaderField: "Authorization")
         }
         if let idempotencyKey = idempotencyKey?.nilIfBlank {
@@ -585,7 +586,7 @@ final class APIClient {
             )
         }
 
-        try validateResponse(response, data: data, noAuthBounce: noAuthBounce, requestToken: requestToken)
+        try validateResponse(response, data: data, noAuthBounce: noAuthBounce, requestSession: requestSession)
         // A search may be superseded while a large page is being decoded.
         // Still deliver confirmed writes, even if their caller has since cancelled.
         if method == "GET" { try Task.checkCancellation() }
@@ -602,7 +603,7 @@ final class APIClient {
         _ response: URLResponse,
         data: Data? = nil,
         noAuthBounce: Bool = false,
-        requestToken: String?
+        requestSession: TokenState?
     ) throws {
         guard let http = response as? HTTPURLResponse else {
             throw APIError(status: 0, message: "The server returned an invalid response.")
@@ -610,7 +611,7 @@ final class APIClient {
         if (200..<300).contains(http.statusCode) { return }
 
         let sessionExpired = http.statusCode == 401 && !noAuthBounce
-        if sessionExpired { invalidateSession(ifCurrentRequestToken: requestToken) }
+        if sessionExpired { invalidateSession(ifCurrent: requestSession) }
         let object = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
         let code = (object?["code"] as? String)?.nilIfBlank
         let message: String
@@ -665,13 +666,13 @@ final class APIClient {
         return url
     }
 
-    private func invalidateSession(ifCurrentRequestToken requestToken: String?) {
-        guard let requestToken else { return }
+    private func invalidateSession(ifCurrent requestSession: TokenState?) {
+        guard let requestSession, let requestToken = requestSession.value else { return }
 
-        // Check and clear under one lock so that concurrent 401s from the same
-        // session tear it down — and notify — exactly once.
+        // A later sign-in can reissue the same token. Only the session that
+        // sent this request may be cleared, once, even with concurrent 401s.
         let didInvalidate = tokenLock.withLock { current -> Bool in
-            guard current.value == requestToken else { return false }
+            guard current.revision == requestSession.revision else { return false }
             current.value = nil
             current.revision = UUID()
             return true

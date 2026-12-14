@@ -43,6 +43,33 @@ final class CollectionAdjustmentSnapshotTests: XCTestCase {
         }
     }
 
+    func testReadOnlyReceivablesLoadInvoicesWithoutCollectionAccess() async throws {
+        try await withSnapshotEnvironment {
+            let loads = CollectionSnapshotLoads()
+            let detail = receivableDetail
+            let view = CollectReceivableSheet(
+                customer: CustomerSummary(id: detail.customer.id, name: detail.customer.name, company: nil),
+                detailLoader: { _ in
+                    await loads.record("detail")
+                    return detail
+                },
+                methodsLoader: {
+                    XCTFail("Invoice readers must not need payment methods")
+                    throw CollectionSnapshotError.unexpectedRead
+                },
+                pricingPolicyLoader: {
+                    XCTFail("Invoice readers must not need pricing policy")
+                    throw CollectionSnapshotError.unexpectedRead
+                },
+                historyLoader: { throw CollectionSnapshotError.unexpectedRead },
+                onPaid: { XCTFail("Read-only invoice view must never collect a payment") }
+            )
+            try await capture(view.environmentObject(fakeAuth(permissions: ["receivables.view"])),
+                name: "receivables-read-only", language: .en, scheme: .light,
+                size: phoneSize, loads: loads, expected: ["detail"])
+        }
+    }
+
     func testReceivablesMixedInvoiceAdjustmentsEnglishPhone() async throws {
         try await withSnapshotEnvironment {
             let loads = CollectionSnapshotLoads()
@@ -226,14 +253,14 @@ final class CollectionAdjustmentSnapshotTests: XCTestCase {
         print("COLLECTION_ADJUSTMENT_SNAPSHOT \(file.path)")
     }
 
-    private func fakeAuth() -> AuthStore {
+    private func fakeAuth(permissions: [String] = ["payments.collect", "sales.price.override", "sales.view", "receivables.view"]) -> AuthStore {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [CollectionSnapshotNoNetworkProtocol.self]
         let auth = AuthStore(api: APIClient(session: URLSession(configuration: configuration)),
             storage: CollectionSnapshotSessionStorage())
         auth.user = SessionUser(id: "collection-visual-qa", email: "visual@example.invalid", fullName: "Visual QA",
             roleId: "collector", roleName: "Collector", homeWarehouse: "MAIN", isAdmin: false,
-            permissions: ["payments.collect", "sales.price.override", "sales.view", "receivables.view"],
+            permissions: permissions,
             approvalPermissions: [], mfaMethod: nil)
         auth.ready = true
         return auth

@@ -40,7 +40,7 @@ struct StorefrontManagementNativeView: View {
     @State private var showingLinkReport = false
 
     var body: some View {
-        AdaptiveFilterList {
+        AdaptiveFilterList(onRefresh: { await load() }) {
             controls
         } rows: {
             if loading && !loaded {
@@ -56,7 +56,6 @@ struct StorefrontManagementNativeView: View {
                 }
             }
         }
-        .refreshable { await load() }
         .background(Theme.background)
         .task {
             if !loaded { await load() }
@@ -138,12 +137,14 @@ struct StorefrontManagementNativeView: View {
                     .stroke(Theme.border)
             )
 
-            Picker(i18n.t("storefrontMgmt.visible"), selection: $visibility) {
-                Text(i18n.t("storefrontMgmt.filterAll")).tag(StorefrontVisibilityFilter.all)
-                Text(i18n.t("storefrontMgmt.filterVisible")).tag(StorefrontVisibilityFilter.shown)
-                Text(i18n.t("storefrontMgmt.filterHidden")).tag(StorefrontVisibilityFilter.hidden)
+            SectionTabs(i18n.t("storefrontMgmt.visible"), selection: $visibility,
+                        options: StorefrontVisibilityFilter.allCases, style: .filter) { value in
+                switch value {
+                case .all: i18n.t("storefrontMgmt.filterAll")
+                case .shown: i18n.t("storefrontMgmt.filterVisible")
+                case .hidden: i18n.t("storefrontMgmt.filterHidden")
+                }
             }
-            .adaptivePickerStyle()
             .onChange(of: visibility) { _, _ in
                 searchTask?.cancel()
                 Task { await load() }

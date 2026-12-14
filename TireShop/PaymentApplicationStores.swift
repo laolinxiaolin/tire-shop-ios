@@ -1,6 +1,15 @@
 import Foundation
 import SwiftUI
 
+enum PaymentApplicationDay {
+    /// Request and planned payment dates are calendar days even when the
+    /// server represents them as UTC-midnight timestamps.
+    static func date(_ value: String?, in timeZone: TimeZone = ShopClock.timeZone) -> Date? {
+        guard let value else { return nil }
+        return CheckDates.date(String(value.prefix(10)), in: timeZone)
+    }
+}
+
 enum PaymentApplicationAmount {
     static func parse(_ text: String, locale: Locale = .current) -> Double? {
         guard let value = AppFormat.parseAmount(text, locale: locale), isValid(value) else { return nil }
@@ -48,17 +57,24 @@ final class PaymentApplicationsListStore: ObservableObject {
         self.loader = loader
     }
 
-    func load(filter: PaymentApplicationListFilter, page requestedPage: Int) async {
+    func load(filter: PaymentApplicationListFilter, page requestedPage: Int, debounceSearch: Bool = false) async {
+        guard !Task.isCancelled else { return }
         requestID += 1
         let request = requestID
-        if self.filter != filter { data = nil }
+        let searchChanged = self.filter?.query != filter.query
+        let filterChanged = self.filter != filter
+        if filterChanged { data = nil }
         self.filter = filter
-        retryPage = max(1, requestedPage)
+        retryPage = filterChanged ? 1 : max(1, requestedPage)
         let page = retryPage
         loading = true
         errorMessage = nil
         defer { if request == requestID { loading = false } }
         do {
+            if debounceSearch && searchChanged && filter.query != nil {
+                try await Task.sleep(for: .milliseconds(300))
+                guard request == requestID else { return }
+            }
             let result = try await loader(filter, page, pageSize)
             try Task.checkCancellation()
             guard request == requestID else { return }

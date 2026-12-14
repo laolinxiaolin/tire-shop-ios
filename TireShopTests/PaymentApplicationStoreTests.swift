@@ -5,6 +5,35 @@ import XCTest
 final class PaymentApplicationStoreTests: XCTestCase {
     private let filter = PaymentApplicationListFilter(view: "mine", query: nil, status: nil)
 
+    func testEditingApplicationPreservesTheCalendarDayInTheShopTimeZone() throws {
+        for zone in ["America/Los_Angeles", "Asia/Shanghai"] {
+            let timeZone = try XCTUnwrap(TimeZone(identifier: zone))
+            for value in ["2026-03-08", "2026-03-08T00:00:00.000Z", "2026-11-01T00:00:00Z"] {
+                let date = try XCTUnwrap(PaymentApplicationDay.date(value, in: timeZone))
+                XCTAssertEqual(ShopClock.dayString(from: date, in: timeZone), String(value.prefix(10)))
+            }
+        }
+        XCTAssertNil(PaymentApplicationDay.date(nil))
+        XCTAssertNil(PaymentApplicationDay.date("2026-02-29"))
+    }
+
+    func testChangingAndClearingSearchResetPagination() async {
+        var pages: [Int] = []
+        let store = PaymentApplicationsListStore(pageSize: 1) { filter, page, size in
+            pages.append(page)
+            return Paged(items: [self.row(filter.query ?? "all")], total: 3, page: page, pageSize: size)
+        }
+        let search = PaymentApplicationListFilter(view: "mine", query: "Harbor", status: nil)
+        await store.load(filter: filter, page: 1)
+        await store.load(filter: filter, page: 2)
+        await store.load(filter: search, page: store.page)
+        XCTAssertEqual(store.data?.items.map(\.id), ["Harbor"])
+        await store.load(filter: search, page: 2)
+        await store.load(filter: filter, page: store.page, debounceSearch: true)
+        XCTAssertEqual(store.data?.items.map(\.id), ["all"])
+        XCTAssertEqual(pages, [1, 2, 1, 2, 1])
+    }
+
     func testPaymentApplicationAmountsPreserveCentsWithoutFractionalTails() throws {
         let locale = Locale(identifier: "en_US")
         let encoder = JSONEncoder()

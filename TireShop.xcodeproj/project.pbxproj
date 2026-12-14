@@ -51,6 +51,7 @@
 		F5E288ADDA5AAAB3F18047D8 /* LoginView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64DF0BBDE4EF8B0A30A112BA /* LoginView.swift */; };
 		7E6C22B0D3D23148D81B4A27 /* ManualReceiptStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 40D98F39E5FD00B5DAE3096A /* ManualReceiptStore.swift */; };
 		C28E3B592A560C32484F497E /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78FD430803560F137BDECEE8 /* Models.swift */; };
+		92483F4C26853C2EC609C1F1 /* MoneyBalanceViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64F46D8072C10C461E62DF51 /* MoneyBalanceViews.swift */; };
 		5AECDB5956DF2DC99306895D /* NativeComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 365A4C2DA3A8199A94893222 /* NativeComponents.swift */; };
 		0EE179D1BF9A2F7F9492D53D /* OrderScreens.swift in Sources */ = {isa = PBXBuildFile; fileRef = 35308617946D20EF1B7BEF2F /* OrderScreens.swift */; };
 		9D7F566DF0A671AFE1318742 /* PagedListStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 26476FD3542E46A02A29630E /* PagedListStore.swift */; };
@@ -125,6 +126,7 @@
 		25C8821358CF06A9AC477702 /* InventoryAvailabilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 71C940D54E4B0313F13008CE /* InventoryAvailabilityTests.swift */; };
 		9C68378802BAB8C8C493C5DE /* InventoryLookupTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9CE8BE525F6F0DDE5925D460 /* InventoryLookupTests.swift */; };
 		F6F09C04298246E20BAA9CAA /* ManualReceiptTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC7F22D54BB051999D881B73 /* ManualReceiptTests.swift */; };
+		236C23B02425D938FCB865CF /* MoneyLayoutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 849F8E028184C7E05D2604AD /* MoneyLayoutTests.swift */; };
 		A590CDA285CF9BD35772FDC0 /* OrdersListStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5460F6841D388DDE7B3EB758 /* OrdersListStoreTests.swift */; };
 		1B73E7189622B76E3C87CC6B /* PagedListStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 08BDB19DC4C05C7C08920E6A /* PagedListStoreTests.swift */; };
 		4F1F7C8C52893D1E1B0DCE57 /* PagedSelectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 316BD884133D32710596A9A4 /* PagedSelectionTests.swift */; };
@@ -203,6 +205,7 @@
 		64DF0BBDE4EF8B0A30A112BA /* LoginView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "LoginView.swift"; sourceTree = "<group>"; };
 		40D98F39E5FD00B5DAE3096A /* ManualReceiptStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ManualReceiptStore.swift"; sourceTree = "<group>"; };
 		78FD430803560F137BDECEE8 /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Models.swift"; sourceTree = "<group>"; };
+		64F46D8072C10C461E62DF51 /* MoneyBalanceViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MoneyBalanceViews.swift"; sourceTree = "<group>"; };
 		365A4C2DA3A8199A94893222 /* NativeComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "NativeComponents.swift"; sourceTree = "<group>"; };
 		35308617946D20EF1B7BEF2F /* OrderScreens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OrderScreens.swift"; sourceTree = "<group>"; };
 		26476FD3542E46A02A29630E /* PagedListStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PagedListStore.swift"; sourceTree = "<group>"; };
@@ -277,6 +280,7 @@
 		71C940D54E4B0313F13008CE /* InventoryAvailabilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "InventoryAvailabilityTests.swift"; sourceTree = "<group>"; };
 		9CE8BE525F6F0DDE5925D460 /* InventoryLookupTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "InventoryLookupTests.swift"; sourceTree = "<group>"; };
 		AC7F22D54BB051999D881B73 /* ManualReceiptTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ManualReceiptTests.swift"; sourceTree = "<group>"; };
+		849F8E028184C7E05D2604AD /* MoneyLayoutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "MoneyLayoutTests.swift"; sourceTree = "<group>"; };
 		5460F6841D388DDE7B3EB758 /* OrdersListStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "OrdersListStoreTests.swift"; sourceTree = "<group>"; };
 		08BDB19DC4C05C7C08920E6A /* PagedListStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PagedListStoreTests.swift"; sourceTree = "<group>"; };
 		316BD884133D32710596A9A4 /* PagedSelectionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "PagedSelectionTests.swift"; sourceTree = "<group>"; };
@@ -389,6 +393,7 @@
 				64DF0BBDE4EF8B0A30A112BA /* LoginView.swift */,
 				40D98F39E5FD00B5DAE3096A /* ManualReceiptStore.swift */,
 				78FD430803560F137BDECEE8 /* Models.swift */,
+				64F46D8072C10C461E62DF51 /* MoneyBalanceViews.swift */,
 				365A4C2DA3A8199A94893222 /* NativeComponents.swift */,
 				35308617946D20EF1B7BEF2F /* OrderScreens.swift */,
 				26476FD3542E46A02A29630E /* PagedListStore.swift */,
@@ -476,6 +481,7 @@
 				71C940D54E4B0313F13008CE /* InventoryAvailabilityTests.swift */,
 				9CE8BE525F6F0DDE5925D460 /* InventoryLookupTests.swift */,
 				AC7F22D54BB051999D881B73 /* ManualReceiptTests.swift */,
+				849F8E028184C7E05D2604AD /* MoneyLayoutTests.swift */,
 				5460F6841D388DDE7B3EB758 /* OrdersListStoreTests.swift */,
 				08BDB19DC4C05C7C08920E6A /* PagedListStoreTests.swift */,
 				316BD884133D32710596A9A4 /* PagedSelectionTests.swift */,
@@ -671,6 +677,7 @@
 				F5E288ADDA5AAAB3F18047D8 /* LoginView.swift in Sources */,
 				7E6C22B0D3D23148D81B4A27 /* ManualReceiptStore.swift in Sources */,
 				C28E3B592A560C32484F497E /* Models.swift in Sources */,
+				92483F4C26853C2EC609C1F1 /* MoneyBalanceViews.swift in Sources */,
 				5AECDB5956DF2DC99306895D /* NativeComponents.swift in Sources */,
 				0EE179D1BF9A2F7F9492D53D /* OrderScreens.swift in Sources */,
 				9D7F566DF0A671AFE1318742 /* PagedListStore.swift in Sources */,
@@ -752,6 +759,7 @@
 				25C8821358CF06A9AC477702 /* InventoryAvailabilityTests.swift in Sources */,
 				9C68378802BAB8C8C493C5DE /* InventoryLookupTests.swift in Sources */,
 				F6F09C04298246E20BAA9CAA /* ManualReceiptTests.swift in Sources */,
+				236C23B02425D938FCB865CF /* MoneyLayoutTests.swift in Sources */,
 				A590CDA285CF9BD35772FDC0 /* OrdersListStoreTests.swift in Sources */,
 				1B73E7189622B76E3C87CC6B /* PagedListStoreTests.swift in Sources */,
 				4F1F7C8C52893D1E1B0DCE57 /* PagedSelectionTests.swift in Sources */,
@@ -910,7 +918,7 @@
 			buildSettings = {
 
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2026121301;
+				CURRENT_PROJECT_VERSION = 2026121302;
 				DEVELOPMENT_TEAM = C8S3S8T2K2;
 				DEVELOPMENT_ASSET_PATHS = "";
 				ENABLE_PREVIEWS = YES;
@@ -922,7 +930,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0.19;
+				MARKETING_VERSION = 1.0.20;
 				PRODUCT_BUNDLE_IDENTIFIER = com.tireforceus.tireshop;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -939,7 +947,7 @@
 			buildSettings = {
 
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2026121301;
+				CURRENT_PROJECT_VERSION = 2026121302;
 				DEVELOPMENT_TEAM = C8S3S8T2K2;
 				DEVELOPMENT_ASSET_PATHS = "";
 				ENABLE_PREVIEWS = YES;
@@ -951,7 +959,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0.19;
+				MARKETING_VERSION = 1.0.20;
 				PRODUCT_BUNDLE_IDENTIFIER = com.tireforceus.tireshop;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -968,7 +976,7 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2026121301;
+				CURRENT_PROJECT_VERSION = 2026121302;
 				DEVELOPMENT_TEAM = C8S3S8T2K2;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -977,7 +985,7 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0.19;
+				MARKETING_VERSION = 1.0.20;
 				PRODUCT_BUNDLE_IDENTIFIER = com.tireforceus.tireshopTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.10;
@@ -991,7 +999,7 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2026121301;
+				CURRENT_PROJECT_VERSION = 2026121302;
 				DEVELOPMENT_TEAM = C8S3S8T2K2;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -1000,7 +1008,7 @@
 					"@executable_path/Frameworks",
 					"@loader_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0.19;
+				MARKETING_VERSION = 1.0.20;
 				PRODUCT_BUNDLE_IDENTIFIER = com.tireforceus.tireshopTests;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_VERSION = 5.10;

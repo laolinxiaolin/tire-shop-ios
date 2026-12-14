@@ -102,16 +102,30 @@ private struct NotificationRow: View {
 
 // MARK: - Monthly Sales
 
+struct MonthlySalesSnapshot {
+    let period: SalesDateWindow
+    let report: MonthlySalesReport
+
+    func data(for selection: SalesDateWindow) -> MonthlySalesReport? {
+        selection.isValid && selection == period ? report : nil
+    }
+}
+
 struct MonthlySalesNativeView: View {
+    @EnvironmentObject private var auth: AuthStore
+    @EnvironmentObject private var i18n: I18nStore
     @State private var from = DayFormat.monthStart
     @State private var to = DayFormat.today
-    @State private var report: MonthlySalesReport?
-    @State private var loading = false
+    @State private var snapshot: MonthlySalesSnapshot?
+    @State private var activeRequest: UUID?
     @State private var errorMessage: String?
     @State private var showingColumns = false
     @State private var selectedColumns: [MonthlySalesColumnKey] = []
-    @State private var exporting = false
+    @State private var activeExport: UUID?
     @State private var exportTarget: ExportTarget?
+
+    private var period: SalesDateWindow { SalesDateWindow(from: from, to: to) }
+    private var canView: Bool { auth.has("accounting.view") && auth.has("sales.viewAll") }
 
     private enum ExportMode: String {
         case all = "All columns"
@@ -121,20 +135,21 @@ struct MonthlySalesNativeView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.lg) {
-                AdaptiveDatePicker("From", selection: $from, displayedComponents: .date)
-                AdaptiveDatePicker("To", selection: $to, displayedComponents: .date)
+                AdaptiveDatePicker("Start date", selection: $from, displayedComponents: .date)
+                AdaptiveDatePicker("End date", selection: $to, displayedComponents: .date)
 
-                PrimaryButton(title: "Run report", loading: loading) {
+                PrimaryButton(title: "Run report", loading: activeRequest != nil,
+                              disabled: !period.isValid || activeExport != nil || !canView) {
                     Task { await load() }
                 }
 
-                if let errorMessage {
-                    Text(errorMessage)
+                if let message = period.isValid ? errorMessage : i18n.t("salesList.rangeInvalid") {
+                    Text(message)
                         .font(.subheadline)
                         .foregroundStyle(.red)
                 }
 
-                if let report {
+                if canView, let report = snapshot?.data(for: period) {
                     AdaptiveStack {
                         Button("Customize columns") { showingColumns = true }
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -142,10 +157,10 @@ struct MonthlySalesNativeView: View {
                             Button("All columns") { Task { await export(.all) } }
                             Button("As shown") { Task { await export(.asShown) } }
                         } label: {
-                            Label(exporting ? "Exporting..." : "Export", systemImage: "square.and.arrow.up")
+                            Label(activeExport != nil ? "Exporting..." : "Export", systemImage: "square.and.arrow.up")
                         }
-                        .disabled(exporting)
                     }
+                    .disabled(activeRequest != nil || activeExport != nil || selectedColumns.isEmpty)
                     .font(.subheadline)
 
                     StatGrid(stats: [
@@ -169,10 +184,14 @@ struct MonthlySalesNativeView: View {
             .padding(Theme.Space.lg)
         }
         .background(Theme.background)
-        .task {
-            if report == nil { await load() }
-            await loadPreferences()
+        .onChange(of: period) {
+            activeRequest = nil
+            activeExport = nil
+            errorMessage = nil
+            exportTarget = nil
         }
+        .task { if snapshot == nil { await load() } }
+        .task { if selectedColumns.isEmpty { await loadPreferences() } }
         .sheet(isPresented: $showingColumns) {
             MonthlySalesColumnsSheet(columns: $selectedColumns)
         }
@@ -192,14 +211,23 @@ struct MonthlySalesNativeView: View {
 
     @MainActor
     private func load() async {
-        loading = true
+        let selection = period
+        guard canView, selection.isValid, activeRequest == nil, activeExport == nil, !Task.isCancelled else { return }
+        let session = AppSessionIdentity(auth)
+        let request = UUID()
+        activeRequest = request
+        defer { if activeRequest == request { activeRequest = nil } }
         errorMessage = nil
         do {
-            report = try await MonthlySalesAPI().report(from: DayFormat.string(from), to: DayFormat.string(to))
+            let report = try await MonthlySalesAPI().report(from: selection.from, to: selection.to)
+            guard activeRequest == request, selection == period, !Task.isCancelled,
+                  session.isCurrent(auth), canView else { return }
+            snapshot = MonthlySalesSnapshot(period: selection, report: report)
         } catch {
+            guard activeRequest == request, selection == period, !Task.isCancelled, session.isCurrent(auth),
+                  canView, !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return }
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not load report."
         }
-        loading = false
     }
 
     @MainActor
@@ -217,19 +245,27 @@ struct MonthlySalesNativeView: View {
 
     @MainActor
     private func export(_ mode: ExportMode) async {
-        exporting = true
+        guard canView, let snapshot, snapshot.data(for: period) != nil, !selectedColumns.isEmpty,
+              activeRequest == nil, activeExport == nil, !Task.isCancelled else { return }
+        let session = AppSessionIdentity(auth)
+        let request = UUID()
+        activeExport = request
+        defer { if activeExport == request { activeExport = nil } }
         errorMessage = nil
         do {
             let url = try await MonthlySalesAPI().export(
-                from: DayFormat.string(from),
-                to: DayFormat.string(to),
+                from: snapshot.period.from,
+                to: snapshot.period.to,
                 columns: exportColumns(includeAll: mode == .all)
             )
+            guard activeExport == request, snapshot.period == period, !Task.isCancelled,
+                  session.isCurrent(auth), canView else { return }
             exportTarget = ExportTarget(url: url)
         } catch {
+            guard activeExport == request, snapshot.period == period, !Task.isCancelled, session.isCurrent(auth),
+                  canView, !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return }
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not export the report."
         }
-        exporting = false
     }
 }
 
@@ -475,12 +511,13 @@ private struct MonthlySalesColumnsSheet: View {
 // MARK: - Commissions
 
 struct CommissionsNativeView: View {
+    @EnvironmentObject private var i18n: I18nStore
     private let pageSize = 25
     private let statuses: [(String, String)] = [
-        ("", "All"),
-        ("ACCRUED", "Accrued"),
-        ("PAID", "Paid"),
-        ("VOID", "Void")
+        ("", "common.all"),
+        ("ACCRUED", "commission.accrued"),
+        ("PAID", "status.PAID"),
+        ("VOID", "commission.void")
     ]
 
     @State private var status = ""
@@ -496,7 +533,7 @@ struct CommissionsNativeView: View {
     }
 
     var body: some View {
-        AdaptiveFilterList(page: data?.page) {
+        AdaptiveFilterList(page: data?.page, onRefresh: { await load() }) {
             statusFilter
         } rows: {
             if loading && data == nil {
@@ -532,7 +569,6 @@ struct CommissionsNativeView: View {
                 }
             }
         }
-        .refreshable { await load() }
         .background(Theme.background)
         .task {
             if data == nil { await load() }
@@ -543,7 +579,7 @@ struct CommissionsNativeView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Space.sm) {
                 ForEach(statuses, id: \.0) { option in
-                    CompactFilterChip(title: option.1, selected: status == option.0) {
+                    CompactFilterChip(title: i18n.t(option.1), selected: status == option.0) {
                         guard status != option.0 else { return }
                         status = option.0
                         page = 1

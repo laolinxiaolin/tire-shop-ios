@@ -142,6 +142,9 @@ struct PaymentApplicationsNativeView: View {
     private var data: Paged<PaymentApplicationRow>? { store.data }
     private var loading: Bool { store.loading }
     private var errorMessage: String? { store.errorMessage }
+    private var filter: PaymentApplicationListFilter {
+        PaymentApplicationListFilter(view: scope.rawValue.lowercased(), query: q.nilIfBlank, status: status.nilIfBlank)
+    }
 
     private var totalPages: Int {
         guard let data, data.pageSize > 0 else { return 1 }
@@ -149,14 +152,9 @@ struct PaymentApplicationsNativeView: View {
     }
 
     var body: some View {
-        AdaptiveFilterList(page: data?.page) {
+        AdaptiveFilterList(page: data?.page, onRefresh: { await load() }) {
             VStack(spacing: Theme.Space.sm) {
-                Picker("View", selection: $scope) {
-                    ForEach(Scope.allCases, id: \.self) { value in
-                        Text(value.rawValue).tag(value)
-                    }
-                }
-                .adaptivePickerStyle()
+                SectionTabs("View", selection: $scope, options: Scope.allCases, label: \.rawValue)
 
                 AdaptiveStack(spacing: Theme.Space.sm) {
                     Picker("Status", selection: $status) {
@@ -222,17 +220,9 @@ struct PaymentApplicationsNativeView: View {
                 LoadingView(label: "Loading payment applications...")
             }
         }
-        .refreshable { await load() }
         .searchable(text: $q, prompt: "Reference or payee")
-        .task { if data == nil { await load() } }
-        .onSubmit(of: .search) {
-            Task { await load(page: 1) }
-        }
-        .onChange(of: scope) { _, _ in
-            Task { await load(page: 1) }
-        }
-        .onChange(of: status) { _, _ in
-            Task { await load(page: 1) }
+        .task(id: filter) {
+            await store.load(filter: filter, page: store.page, debounceSearch: true)
         }
         .onReceive(NotificationCenter.default.publisher(for: .paymentApplicationsChanged)) { _ in
             Task { await load() }
@@ -242,9 +232,7 @@ struct PaymentApplicationsNativeView: View {
 
     @MainActor
     private func load(page: Int? = nil) async {
-        await store.load(filter: PaymentApplicationListFilter(
-            view: scope.rawValue.lowercased(), query: q.nilIfBlank, status: status.nilIfBlank
-        ), page: page ?? store.page)
+        await store.load(filter: filter, page: page ?? store.page)
     }
 }
 
@@ -545,11 +533,10 @@ struct PaymentApplicationEditorNativeView: View {
                 vendorName = draft.vendor.name
                 currency = draft.currency
                 purpose = draft.purpose
-                requestedAt = AppFormat.date(draft.requestedAt) ?? Date()
-                if let value = AppFormat.date(draft.plannedPayAt) {
-                    plannedPayAt = value
-                    hasPlannedPayAt = true
-                }
+                requestedAt = PaymentApplicationDay.date(draft.requestedAt) ?? Date()
+                let planned = PaymentApplicationDay.date(draft.plannedPayAt)
+                plannedPayAt = planned ?? requestedAt
+                hasPlannedPayAt = planned != nil
                 note = draft.note ?? ""
                 let amounts = Dictionary(uniqueKeysWithValues: draft.lines.map {
                     ($0.containerCostId, String(format: "%.2f", $0.amount))

@@ -429,7 +429,7 @@ final class AuthStoreTests: XCTestCase {
     }
 
     func testSignOutStorageFailureRemainsGatedUntilRemovalCanBeRetried() async throws {
-        let api = loginClient()
+        let (api, stub) = sessionClient([.http(200, LoginStubProtocol.sessionJSON), .http(200, Self.currentUserJSON)])
         let storage = MemorySessionStorage()
         let auth = AuthStore(api: api, storage: storage)
         _ = try await auth.signIn(email: "password@example.com", password: "test-password")
@@ -444,6 +444,13 @@ final class AuthStoreTests: XCTestCase {
         XCTAssertEqual(storage.session?.token, "test-session-token")
 
         storage.clearError = nil
+        // A second window may appear before the user retries removal.
+        await auth.restore()
+        XCTAssertEqual(stub.requests.count, 1)
+        XCTAssertEqual(auth.restoreError, "login.sessionRemovalFailed")
+        XCTAssertFalse(auth.ready)
+        XCTAssertNil(api.token)
+        XCTAssertNil(auth.user)
         auth.signOut()
 
         XCTAssertTrue(auth.ready)
@@ -473,10 +480,18 @@ final class AuthStoreTests: XCTestCase {
     }
 
     func testLateUnauthorizedResponseFromPreviousSessionKeepsNewLogin() async throws {
+        try await checkLateUnauthorizedResponse(previousToken: "saved-session-token")
+    }
+
+    func testLateUnauthorizedResponseKeepsNewLoginWithReissuedToken() async throws {
+        try await checkLateUnauthorizedResponse(previousToken: "test-session-token")
+    }
+
+    private func checkLateUnauthorizedResponse(previousToken: String) async throws {
         let (api, stub) = sessionClient([
             .http(200, Self.currentUserJSON), .deferred, .http(200, LoginStubProtocol.sessionJSON)
         ])
-        let storage = MemorySessionStorage(session: savedSession())
+        let storage = MemorySessionStorage(session: savedSession(token: previousToken))
         let auth = AuthStore(api: api, storage: storage)
         await auth.restore()
         let started = expectation(description: "Old authenticated request started")

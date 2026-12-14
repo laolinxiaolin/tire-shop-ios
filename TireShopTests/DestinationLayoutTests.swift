@@ -123,6 +123,15 @@ final class DestinationLayoutTests: XCTestCase {
         let lists = descendants(view).compactMap { $0 as? UIScrollView }.filter {
             $0.bounds.width >= layout.size.width * 0.75 && !$0.isHidden && !($0 is UITextView)
         }
+        if ["orders", "returns", "commissions", "workOrders"].contains(key), layout.type < .xxLarge {
+            // A refresh control on the pinned horizontal bar can move its
+            // buttons behind the navigation bar even when the list fits.
+            let filters = try XCTUnwrap(lists.first { !($0 is UICollectionView) }, name)
+            XCTAssertNil(filters.refreshControl, "Only the results should pull to refresh: \(name)")
+            XCTAssertGreaterThanOrEqual(filters.contentSize.height, 44, name)
+            let results = try XCTUnwrap(lists.first { $0 is UICollectionView }, name)
+            XCTAssertNotNil(results.refreshControl, "Missing pull-to-refresh: \(name)")
+        }
         for list in lists where list is UICollectionView || list.contentSize.height > list.bounds.height + 1 {
             let frame = list.convert(list.bounds, to: view)
             XCTAssertGreaterThanOrEqual(frame.intersection(view.bounds).height, 44, "Unreachable list: \(name)")
@@ -193,6 +202,21 @@ private final class LayoutProtocol: URLProtocol {
             body = #"{"items":[\#(customer)],"total":1,"page":1,"pageSize":100}"#
         case "/api/customers/fixture":
             body = customer
+        case "/api/orders":
+            body = """
+            {"items":[{"id":"fixture","ref":"ORD-12345678","customerId":"fixture","customer":\(customer),
+            "status":"PENDING","location":"MAIN","fulfillment":"PICKUP","subtotal":"128950.75",
+            "total":"128950.75","createdAt":"2026-01-01T00:00:00Z","lines":[]}],"total":1,"page":1,"pageSize":50}
+            """
+        case "/api/sales/best-sellers":
+            body = """
+            {"items":[{"id":"fixture","sku":"LTR-29575R225-16PLY","brand":"North Coast","model":"Long Haul Steer",
+            "size":"295/75R22.5","category":"TBR","position":"ALL_POSITION","qty":128,"saleCount":83,
+            "revenue":"128950.75","grossProfit":"8000","onHand":115}],"total":1,"page":1,"pageSize":1000,
+            "summary":{"skuCount":1,"qty":128,"saleCount":83,"revenue":"128950.75","grossProfit":"8000"},
+            "period":{"months":1,"from":"2026-01-01","to":"2026-01-31","timezone":"America/New_York"},
+            "warehouse":{"code":"MAIN","name":"Central distribution center"}}
+            """
         case "/api/sales":
             body = """
             {"items":[{"id":"fixture","ref":"INV-12345678","status":"PAID","location":"MAIN","customer":\(customer),

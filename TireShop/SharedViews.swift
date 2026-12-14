@@ -310,13 +310,118 @@ struct AdaptiveStack<Content: View>: View {
     }
 }
 
-private struct AdaptivePickerStyle: ViewModifier {
-    @Environment(\.horizontalSizeClass) private var width
+/// Keep sibling destinations one tap away. Measure the actual localized
+/// labels before deciding whether the row needs to scroll.
+struct SectionTabs<Value: Hashable>: View {
+    enum Style { case section, filter }
+
+    @Binding private var selection: Value
+    private let title: String
+    private let options: [Value]
+    private let style: Style
+    private let label: (Value) -> String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var textSize
-    let compact: Bool
+    @Environment(\.locale) private var locale
+    @State private var viewport: CGFloat?
+
+    init(_ title: String, selection: Binding<Value>, options: [Value], style: Style = .section,
+         label: @escaping (Value) -> String) {
+        self.title = title
+        self._selection = selection
+        self.options = options
+        self.style = style
+        self.label = label
+    }
+
+    var body: some View {
+        if style == .filter && textSize < .xLarge {
+            Picker(LocalizedStringKey(title), selection: $selection) {
+                ForEach(options, id: \.self) { value in Text(LocalizedStringKey(label(value))).tag(value) }
+            }
+            .pickerStyle(.segmented)
+        } else {
+            tabs
+        }
+    }
+
+    private var tabs: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                row.frame(minWidth: viewport)
+            }
+            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                if width >= 44 { viewport = width }
+            }
+            .onChange(of: viewport) { previous, _ in
+                // Leave the initial leading position alone while the navigation bar settles.
+                if previous != nil || selection != options.first { proxy.scrollTo(selection, anchor: .center) }
+            }
+            .onChange(of: textSize) { _, _ in proxy.scrollTo(selection, anchor: .center) }
+            .onChange(of: locale) { _, _ in proxy.scrollTo(selection, anchor: .center) }
+            .onChange(of: options) { _, values in
+                if values.contains(selection) { proxy.scrollTo(selection, anchor: .center) }
+            }
+            .onChange(of: selection) { _, value in
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) {
+                    proxy.scrollTo(value, anchor: .center)
+                }
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .background(alignment: .bottom) {
+            if style == .section { Theme.border.frame(height: 1) }
+            else { Capsule().fill(Color(uiColor: .tertiarySystemFill)) }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(LocalizedStringKey(title))
+    }
+
+    private var tabFont: Font {
+        style == .section && !textSize.isAccessibilitySize ? .subheadline : .footnote
+    }
+
+    private var row: some View {
+        HStack(spacing: 0) {
+            ForEach(options, id: \.self) { value in
+                let active = value == selection
+                Button {
+                    if !active { selection = value }
+                } label: {
+                    Text(LocalizedStringKey(label(value)))
+                        .font(tabFont.weight(.semibold))
+                        .foregroundStyle(active ? (style == .section ? Theme.primary : Theme.text) : Theme.muted)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, textSize.isAccessibilitySize ? Theme.Space.md : Theme.Space.sm)
+                        .padding(.vertical, Theme.Space.sm)
+                        // A long label can wrap inside one screen. Give shorter
+                        // tabs their full width before sharing any spare space.
+                        .frame(minWidth: 44, maxWidth: viewport, minHeight: 44)
+                        .fixedSize()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(alignment: .bottom) {
+                            if active {
+                                if style == .section { Capsule().fill(Theme.primary).frame(height: 3) }
+                                else { Capsule().fill(Theme.card).padding(2) }
+                            }
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(active ? .isSelected : [])
+                .id(value)
+            }
+        }
+    }
+}
+
+private struct AdaptivePickerStyle: ViewModifier {
+    @Environment(\.dynamicTypeSize) private var textSize
 
     @ViewBuilder func body(content: Content) -> some View {
-        if textSize >= .xLarge || (compact && width != .regular) {
+        if textSize >= .xLarge {
             content.pickerStyle(.menu)
                 .frame(minHeight: 44)
         } else {
@@ -326,9 +431,9 @@ private struct AdaptivePickerStyle: ViewModifier {
 }
 
 extension View {
-    /// Use compact for options whose labels are too long for a phone's segments.
-    func adaptivePickerStyle(compact: Bool = false) -> some View {
-        modifier(AdaptivePickerStyle(compact: compact))
+    /// Form field choices only. Screen navigation uses SectionTabs.
+    func adaptivePickerStyle() -> some View {
+        modifier(AdaptivePickerStyle())
     }
 }
 
@@ -1059,17 +1164,20 @@ struct AdaptiveFilterList<Filters: View, Rows: View, Footer: View>: View {
     @State private var listRevision = 0
 
     private let page: Int?
+    private let onRefresh: @MainActor @Sendable () async -> Void
     private let filters: Filters
     private let rows: Rows
     private let footer: Footer
 
     init(
         page: Int? = nil,
+        onRefresh: @escaping @MainActor @Sendable () async -> Void,
         @ViewBuilder filters: () -> Filters,
         @ViewBuilder rows: () -> Rows,
         @ViewBuilder footer: () -> Footer = { EmptyView() }
     ) {
         self.page = page
+        self.onRefresh = onRefresh
         self.filters = filters()
         self.rows = rows()
         self.footer = footer()
@@ -1095,6 +1203,9 @@ struct AdaptiveFilterList<Filters: View, Rows: View, Footer: View>: View {
                 }
             }
             .listStyle(.plain)
+            // Only the results list should install a refresh control. A pinned
+            // horizontal filter bar can otherwise scroll its labels out of view.
+            .refreshable { await onRefresh() }
             .scrollDismissesKeyboard(.interactively)
             // Start a new page at the top. Clearing results while typing must
             // preserve the identity of the search field and its keyboard.

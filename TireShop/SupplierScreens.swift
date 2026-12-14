@@ -34,6 +34,13 @@ struct SupplierDetailNativeView: View {
         auth.has("returns.view")
     }
 
+    private var visibleTabs: [SupplierDetailTab] {
+        var tabs: [SupplierDetailTab] = [.containers, .costs]
+        if canViewPayments { tabs.append(.payments) }
+        if canViewReturns { tabs.append(.returns) }
+        return tabs
+    }
+
     var body: some View {
         Group {
             if loading && supplier == nil {
@@ -158,17 +165,7 @@ struct SupplierDetailNativeView: View {
                     }
                 }
 
-                Picker("Section", selection: $tab) {
-                    Text("Containers").tag(SupplierDetailTab.containers)
-                    Text("Bills").tag(SupplierDetailTab.costs)
-                    if canViewPayments {
-                        Text("Payments").tag(SupplierDetailTab.payments)
-                    }
-                    if canViewReturns {
-                        Text("Warranty claims").tag(SupplierDetailTab.returns)
-                    }
-                }
-                .adaptivePickerStyle(compact: true)
+                SectionTabs("Section", selection: $tab, options: visibleTabs, label: \.title)
 
                 switch tab {
                 case .containers:
@@ -217,6 +214,15 @@ private enum SupplierDetailTab: String, CaseIterable, Identifiable {
     case returns
 
     var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .containers: "Containers"
+        case .costs: "Bills"
+        case .payments: "Payments"
+        case .returns: "Warranty claims"
+        }
+    }
 }
 
 private struct SupplierEditTarget: Identifiable {

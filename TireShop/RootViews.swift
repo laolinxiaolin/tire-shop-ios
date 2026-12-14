@@ -337,6 +337,7 @@ struct RootNavigatorView: View {
                         navigation.append(.customizeTabs, to: navigation.selectedDestinationKey)
                     } label: {
                         Label(i18n.t("more.customizeTabs"), systemImage: "slider.horizontal.3")
+                            .labelStyle(DestinationLabelStyle())
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, Theme.Space.lg)
                             .padding(.vertical, Theme.Space.md)
@@ -537,16 +538,21 @@ struct DestinationView: View {
     }
 }
 
-private struct DestinationLabelStyle: LabelStyle {
+struct DestinationLabelStyle: LabelStyle {
     @Environment(\.dynamicTypeSize) private var textSize
+    @ScaledMetric(relativeTo: .body) private var iconWidth: CGFloat = 26
 
     func makeBody(configuration: Configuration) -> some View {
-        if textSize.isAccessibilitySize {
+        HStack(spacing: Theme.Space.md) {
+            if !textSize.isAccessibilitySize {
+                configuration.icon
+                    .frame(width: iconWidth)
+                    .accessibilityHidden(true)
+            }
             configuration.title
                 .multilineTextAlignment(.leading)
                 .fixedSize(horizontal: false, vertical: true)
-        } else {
-            Label(configuration).labelStyle(.titleAndIcon)
+                .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
         }
     }
 }
@@ -573,7 +579,7 @@ struct DestinationDirectory: View {
                 }
             }
             ForEach(groups, id: \.0) { group, destinations in
-                Section(group.localizedTitle(using: i18n)) {
+                Section {
                     ForEach(destinations) { destination in
                         if selection != nil {
                             label(destination).tag(destination.key)
@@ -585,23 +591,29 @@ struct DestinationDirectory: View {
                                 AdaptiveStack {
                                     label(destination)
                                         .frame(maxWidth: .infinity, alignment: .leading)
-                                    if textSize.isAccessibilitySize && tabs.pinned.contains(destination.key) {
-                                        Text(i18n.t("more.onTabBar")).font(.caption)
-                                    } else if tabs.pinned.contains(destination.key) {
-                                        Image(systemName: "pin.fill")
-                                            .accessibilityLabel(i18n.t("more.onTabBar"))
+                                    Group {
+                                        if tabs.pinned.contains(destination.key) {
+                                            if textSize.isAccessibilitySize {
+                                                Text(i18n.t("more.onTabBar")).font(.caption)
+                                            } else {
+                                                Image(systemName: "pin.fill")
+                                                    .accessibilityLabel(i18n.t("more.onTabBar"))
+                                            }
+                                        }
+                                        if !textSize.isAccessibilitySize {
+                                            Image(systemName: "chevron.forward").accessibilityHidden(true)
+                                        }
                                     }
-                                    if !textSize.isAccessibilitySize {
-                                        Image(systemName: "chevron.forward").accessibilityHidden(true)
-                                    }
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.secondary)
                                 }
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(.secondary)
                                 .frame(minHeight: 32)
                                 .contentShape(Rectangle())
                             }
                         }
                     }
+                } header: {
+                    if group != .main { Text(group.localizedTitle(using: i18n)) }
                 }
             }
         }
@@ -614,8 +626,6 @@ struct DestinationDirectory: View {
     private func label(_ destination: Destination) -> some View {
         Label {
             Text(destination.localizedTitle(using: i18n))
-                .fixedSize(horizontal: false, vertical: true)
-                .multilineTextAlignment(.leading)
                 .foregroundStyle(.primary)
         } icon: {
             Image(systemName: destination.systemImage)
@@ -654,10 +664,12 @@ struct CustomizeTabsView: View {
             ForEach(DestinationRegistry.groups(auth: auth, search: "", using: i18n), id: \.0) { group, destinations in
                 let available = destinations.filter { !tabs.pinned.contains($0.key) }
                 if !available.isEmpty {
-                    Section(group.localizedTitle(using: i18n)) {
+                    Section {
                         ForEach(available) { destination in
                             pinButton(destination, pinned: false).disabled(full)
                         }
+                    } header: {
+                        if group != .main { Text(group.localizedTitle(using: i18n)) }
                     }
                 }
             }
@@ -672,8 +684,6 @@ struct CustomizeTabsView: View {
             HStack {
                 Label(destination.localizedTitle(using: i18n), systemImage: destination.systemImage)
                     .labelStyle(DestinationLabelStyle())
-                    .fixedSize(horizontal: false, vertical: true)
-                    .multilineTextAlignment(.leading)
                     .foregroundStyle(.primary)
                 Spacer()
                 Image(systemName: pinned ? "minus.circle.fill" : "plus.circle")

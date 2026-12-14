@@ -63,7 +63,7 @@ struct VendorsListNativeView: View {
     }
 
     var body: some View {
-        AdaptiveFilterList(page: data?.page) {
+        AdaptiveFilterList(page: data?.page, onRefresh: { await load() }) {
             filters
         } rows: {
             if loading && data == nil {
@@ -101,7 +101,6 @@ struct VendorsListNativeView: View {
                 }
             }
         }
-        .refreshable { await load() }
         .background(Theme.background)
         .toolbar {
             if canManage {
@@ -130,22 +129,8 @@ struct VendorsListNativeView: View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             AppTextField(label: "Search", text: $q, placeholder: "Name, contact, email, phone")
 
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: Theme.Space.sm) {
-                    chip(value: "", selected: $category, label: "All")
-                    ForEach(VendorLabels.categories, id: \.0) { option in
-                        chip(value: option.0, selected: $category, label: option.1)
-                    }
-                }
-            }
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: Theme.Space.sm) {
-                    chip(value: "", selected: $activeFilter, label: "Any status")
-                    chip(value: "true", selected: $activeFilter, label: "Active")
-                    chip(value: "false", selected: $activeFilter, label: "Inactive")
-                }
-            }
+            chips([("", "All")] + VendorLabels.categories, selected: $category)
+            chips([("", "Any status"), ("true", "Active"), ("false", "Inactive")], selected: $activeFilter)
 
             AdaptiveStack(spacing: Theme.Space.sm) {
                 SecondaryButton(title: "Reset") {
@@ -166,12 +151,24 @@ struct VendorsListNativeView: View {
         .overlay(Rectangle().frame(height: 1).foregroundStyle(Theme.border), alignment: .bottom)
     }
 
-    private func chip(value: String, selected: Binding<String>, label: String) -> some View {
-        CompactFilterChip(title: label, selected: selected.wrappedValue == value) {
-            guard selected.wrappedValue != value else { return }
-            selected.wrappedValue = value
-            page = 1
-            Task { await load() }
+    private func chips(_ options: [(String, String)], selected: Binding<String>) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: Theme.Space.sm) {
+                    ForEach(options, id: \.0) { value, label in
+                        CompactFilterChip(title: label, selected: selected.wrappedValue == value) {
+                            guard selected.wrappedValue != value else { return }
+                            selected.wrappedValue = value
+                            page = 1
+                            Task { await load() }
+                        }
+                        .id(value)
+                    }
+                }
+            }
+            .onChange(of: selected.wrappedValue, initial: true) { _, value in
+                proxy.scrollTo(value, anchor: .center)
+            }
         }
     }
 

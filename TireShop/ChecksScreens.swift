@@ -127,12 +127,10 @@ struct ChecksNativeView: View {
             } else {
                 VStack(spacing: 0) {
                     if canReport {
-                        Picker(i18n.t("checks.title"), selection: $tab) {
-                            Text(i18n.t("checks.undepositedTab")).tag("undeposited")
-                            Text(i18n.t("checks.depositsTab")).tag("deposits")
+                        SectionTabs(i18n.t("checks.title"), selection: $tab, options: ["undeposited", "deposits"]) {
+                            i18n.t($0 == "undeposited" ? "checks.undepositedTab" : "checks.depositsTab")
                         }
-                        .adaptivePickerStyle(compact: true)
-                        .padding()
+                        .padding(.horizontal, Theme.Space.lg)
                         .disabled(store.saving)
                     }
                     if tab == "deposits", canReport {

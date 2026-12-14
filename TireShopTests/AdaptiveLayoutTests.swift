@@ -7,6 +7,60 @@ import XCTest
 /// text field. The fixture has no stores, credentials, or network requests.
 @MainActor
 final class AdaptiveLayoutTests: XCTestCase {
+    func testMoreTitlesShareOneLeadingEdgeAcrossIconWidthsAndTextSizes() async throws {
+        let host = try AdaptiveFixtureHost(content: .directory)
+        defer { host.close() }
+
+        for size in [DynamicTypeSize.xSmall, .large, .xxxLarge, .accessibility5] {
+            host.model.dynamicTypeSize = size
+            try await host.resize(to: 320)
+            let leading = try XCTUnwrap(host.probe.frames["customize"]?.minX)
+            for key in ["dashboard", "notifications", "sales", "money"] {
+                let title = try XCTUnwrap(host.probe.frames[key])
+                XCTAssertEqual(title.minX, leading, accuracy: 0.5, "\(key) at \(size)")
+                XCTAssertLessThanOrEqual(title.maxX, 304.5, "\(key) at \(size)")
+            }
+            if size.isAccessibilitySize {
+                XCTAssertEqual(leading, 16, accuracy: 0.5, "Reclaim the icon column for accessibility text")
+            } else {
+                XCTAssertGreaterThan(leading, 16)
+            }
+        }
+    }
+
+    func testSectionTabsFitOnPhoneAndRevealSelectionAtAccessibilitySizes() async throws {
+        let host = try AdaptiveFixtureHost(content: .tabs)
+        defer { host.close() }
+
+        // The fixture insets its content by 16 points on each side.
+        try await host.resize(to: 390)
+        let tabs = try XCTUnwrap(host.probe.frames["tabs"])
+        XCTAssertEqual(tabs.width, 358, accuracy: 1)
+        XCTAssertGreaterThanOrEqual(tabs.height, 44)
+        XCTAssertNil(host.horizontalScroll, "The four tabs should fit without scrolling")
+
+        host.model.dynamicTypeSize = .accessibility3
+        try await host.resize(to: 320)
+        let scroll = try XCTUnwrap(host.horizontalScroll, "Large labels should scroll horizontally")
+        XCTAssertEqual(scroll.bounds.width, 288, accuracy: 1)
+        XCTAssertEqual(scroll.contentOffset.x, -scroll.adjustedContentInset.left, accuracy: 1)
+
+        host.model.tab = "Suppliers"
+        for size in [DynamicTypeSize.accessibility3, .accessibility5] {
+            host.model.dynamicTypeSize = size
+            try await host.settle()
+            let end = try XCTUnwrap(host.horizontalScroll)
+            XCTAssertEqual(end.bounds.maxX, end.contentSize.width + end.adjustedContentInset.right, accuracy: 1,
+                           "The selected last tab should remain visible at \(size)")
+        }
+
+        host.model.tabs.insert("Payments", at: 3)
+        try await host.settle()
+        let updated = try XCTUnwrap(host.horizontalScroll)
+        XCTAssertEqual(updated.bounds.maxX, updated.contentSize.width + updated.adjustedContentInset.right, accuracy: 1,
+                       "Newly authorized tabs must not displace the selection offscreen")
+    }
+
     func testGridReflowsIntoEvenColumnsWithoutOverlap() async throws {
         let host = try AdaptiveFixtureHost()
         defer { host.close() }
@@ -136,10 +190,10 @@ private final class AdaptiveFixtureHost {
     private let window: UIWindow
     private let previousKeyWindow: UIWindow?
 
-    init() throws {
+    init(content: AdaptiveLayoutFixture.Content = .editor) throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         previousKeyWindow = scene.windows.first(where: \.isKeyWindow)
-        controller = UIHostingController(rootView: AdaptiveLayoutFixture(model: model, probe: probe))
+        controller = UIHostingController(rootView: AdaptiveLayoutFixture(model: model, probe: probe, content: content))
         controller.safeAreaRegions = []
         let container = UIViewController()
         window = UIWindow(windowScene: scene)
@@ -152,11 +206,15 @@ private final class AdaptiveFixtureHost {
         controller.view.backgroundColor = .white
     }
 
-    var textFields: [UITextField] {
-        func collect(_ view: UIView) -> [UITextField] {
-            (view as? UITextField).map { [$0] } ?? view.subviews.flatMap(collect)
-        }
-        return collect(controller.view)
+    var textFields: [UITextField] { descendants(controller.view) }
+
+    var horizontalScroll: UIScrollView? {
+        let scrolls: [UIScrollView] = descendants(controller.view)
+        return scrolls.first { $0.contentSize.width > $0.bounds.width + 1 }
+    }
+
+    private func descendants<T: UIView>(_ view: UIView) -> [T] {
+        (view as? T).map { [$0] } ?? view.subviews.flatMap { descendants($0) }
     }
 
     func resize(to width: CGFloat) async throws {
@@ -183,6 +241,8 @@ private final class AdaptiveFixtureHost {
 
 private final class AdaptiveFixtureModel: ObservableObject {
     @Published var price = "215.00"
+    @Published var tabs = ["Orders", "Containers", "Incoming", "Suppliers"]
+    @Published var tab = "Orders"
     @Published var dynamicTypeSize = DynamicTypeSize.large
 }
 
@@ -209,10 +269,33 @@ private struct AdaptiveFrameReporter: View {
 }
 
 private struct AdaptiveLayoutFixture: View {
+    enum Content { case editor, tabs, directory }
+
     @ObservedObject var model: AdaptiveFixtureModel
     let probe: AdaptiveFrameProbe
+    let content: Content
 
-    var body: some View {
+    private var directory: some View {
+        VStack(alignment: .leading) {
+            Label {
+                Text("Customize tabs").background(AdaptiveFrameReporter(name: "customize"))
+            } icon: {
+                Image(systemName: "slider.horizontal.3")
+            }
+            ForEach(["dashboard", "notifications", "sales", "money"], id: \.self) { key in
+                if let destination = DestinationRegistry.destination(for: key) {
+                    Label {
+                        Text(destination.title).background(AdaptiveFrameReporter(name: key))
+                    } icon: {
+                        Image(systemName: destination.systemImage)
+                    }
+                }
+            }
+        }
+        .labelStyle(DestinationLabelStyle())
+    }
+
+    private var editor: some View {
         VStack(alignment: .leading, spacing: 20) {
             Text("New Sale").font(.title2.bold())
             AdaptivePriceHeaderFixture(model: model)
@@ -234,6 +317,20 @@ private struct AdaptiveLayoutFixture: View {
                 }
             }
             .background(AdaptiveFrameReporter(name: "grid"))
+        }
+    }
+
+    var body: some View {
+        Group {
+            switch content {
+            case .directory:
+                directory
+            case .tabs:
+                SectionTabs("Purchasing", selection: $model.tab, options: model.tabs) { $0 }
+                    .background(AdaptiveFrameReporter(name: "tabs"))
+            case .editor:
+                editor
+            }
         }
         .padding(16)
         .background(AdaptiveFrameReporter(name: "content"))

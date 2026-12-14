@@ -76,7 +76,7 @@ struct PurchaseOrdersListNativeView: View {
     }
 
     var body: some View {
-        AdaptiveFilterList(page: store.data?.page) {
+        AdaptiveFilterList(page: store.data?.page, onRefresh: { await load(page: store.data?.page ?? 1) }) {
             VStack(spacing: 0) {
                 BrowsingSearchField(prompt: i18n.t("purchasing.po.search"), query: $search) {
                     Task { await load(page: 1) }
@@ -87,12 +87,10 @@ struct PurchaseOrdersListNativeView: View {
                 .padding(.horizontal, Theme.Space.lg)
                 .padding(.bottom, Theme.Space.sm)
 
-                Picker(i18n.t("purchasing.po.view.label"), selection: $selectedView) {
-                    ForEach(PurchaseOrderListView.allCases) { view in
-                        Text(i18n.t(view.localizationKey)).tag(view)
-                    }
+                SectionTabs(i18n.t("purchasing.po.view.label"), selection: $selectedView,
+                            options: PurchaseOrderListView.allCases, style: .filter) { view in
+                    i18n.t(view.localizationKey)
                 }
-                .adaptivePickerStyle()
                 .padding(.horizontal, Theme.Space.lg)
                 .padding(.bottom, Theme.Space.sm)
             }
@@ -132,7 +130,6 @@ struct PurchaseOrdersListNativeView: View {
                 }
             }
         }
-        .refreshable { await load(page: store.data?.page ?? 1) }
         .background(Theme.background)
         .task(id: listFilter) {
             if store.filter != nil { try? await Task.sleep(nanoseconds: 250_000_000) }
@@ -420,11 +417,11 @@ struct PurchaseOrderDetailNativeView: View {
             if auth.has("purchasing.manage") { actionsSection(order) }
 
             Section {
-                Picker(i18n.t("purchaseOrders.section"), selection: $tab) {
-                    ForEach(PurchaseOrderDetailTab.allCases.filter { $0 != .payments || auth.has("payables.view") }) { tab in
-                        Text(i18n.t(tab.key)).tag(tab)
-                    }
+                SectionTabs(i18n.t("purchaseOrders.section"), selection: $tab,
+                            options: PurchaseOrderDetailTab.allCases.filter { $0 != .payments || auth.has("payables.view") }) {
+                    i18n.t($0.key)
                 }
+                .listRowInsets(EdgeInsets())
             }
             switch tab {
             case .containers: containersSection(order)

@@ -32,6 +32,7 @@ final class AuthStore: ObservableObject {
     @Published private(set) var sessionRevision = UUID()
     private var installedToken: String?
     private var restoring = false
+    private var removalPending = false
     private var pendingMFA: [String: (serverURL: String, revision: UUID)] = [:]
 
     @Published var ready = false
@@ -60,7 +61,9 @@ final class AuthStore: ObservableObject {
     }
 
     func restore() async {
-        guard !ready, !restoring else { return }
+        // A new window also calls restore. If sign-out could not clear the
+        // saved session, keep all windows gated until removal is retried.
+        guard !ready, !restoring, !removalPending else { return }
         restoring = true
         defer { restoring = false }
         restoreError = nil
@@ -160,10 +163,12 @@ final class AuthStore: ObservableObject {
         clearLegacySession()
         do {
             try storage.clear()
+            removalPending = false
             restoreError = nil
             ready = true
         } catch {
             // Do not claim sign-out completed while a saved credential remains.
+            removalPending = true
             restoreError = "login.sessionRemovalFailed"
             ready = false
         }
@@ -189,6 +194,7 @@ final class AuthStore: ObservableObject {
 
     private func persist(token: String, user: SessionUser, serverURL: String) throws {
         try storage.save(SavedSession(token: token, serverURL: serverURL))
+        removalPending = false
         sessionRevision = UUID()
         pendingMFA.removeAll()
         installedToken = token

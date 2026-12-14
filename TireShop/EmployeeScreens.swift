@@ -72,7 +72,7 @@ struct EmployeesListNativeView: View {
     }
 
     var body: some View {
-        AdaptiveFilterList(page: data?.page) {
+        AdaptiveFilterList(page: data?.page, onRefresh: { await load() }) {
             filters
         } rows: {
             if loading && data == nil {
@@ -110,7 +110,6 @@ struct EmployeesListNativeView: View {
                 }
             }
         }
-        .refreshable { await load() }
         .background(Theme.background)
         .toolbar {
             if canManage {
@@ -898,8 +897,8 @@ private struct CommissionPayoutSheet: View {
         NavigationStack {
             Form {
                 Section("Period") {
-                    AdaptiveDatePicker("From", selection: $from, displayedComponents: .date)
-                    AdaptiveDatePicker("To", selection: $to, displayedComponents: .date)
+                    AdaptiveDatePicker("Start date", selection: $from, displayedComponents: .date)
+                    AdaptiveDatePicker("End date", selection: $to, displayedComponents: .date)
                 }
 
                 if let errorMessage {
