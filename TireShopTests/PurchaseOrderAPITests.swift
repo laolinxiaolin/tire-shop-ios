@@ -35,6 +35,33 @@ final class PurchaseOrderAPITests: XCTestCase {
         }
     }
 
+    func testUnshippedContractsUseSameSortForListAndExport() async throws {
+        let api = makeAPI()
+        _ = try await api.list(view: .ordered, sort: .contractDate)
+        let list = try XCTUnwrap(PurchaseOrderTestProtocol.lastRequest(path: "/api/purchase-orders"))
+        let scope = try queryItems(list.query)
+        XCTAssertEqual(scope["sort"], "contractDate")
+        XCTAssertEqual(scope["view"], "ordered")
+        for format in PurchaseOrderExportFormat.allCases {
+            let file = try await api.export(view: .ordered, sort: .contractDate, format: format)
+            TemporaryDownloadStore.remove(file)
+            let export = try XCTUnwrap(PurchaseOrderTestProtocol.lastRequest(path: "/api/purchase-orders/export"))
+            let params = try queryItems(export.query)
+            XCTAssertEqual(params["format"], format.rawValue)
+            XCTAssertEqual(params["sort"], scope["sort"])
+            XCTAssertEqual(params["view"], scope["view"])
+        }
+    }
+
+    func testSupplierActivityIsScopedToSelectedProfileAndQuery() async throws {
+        let supplier = UUID().uuidString
+        let filter = AccountingRecordFilter(kind: .supplier, search: " A+B ", status: "REVERSED", sort: "createdAt")
+        _ = try await SuppliersAPI(client: makeAPI().client).payments(id: supplier, page: 2, pageSize: 25, filter: filter)
+        let record = try XCTUnwrap(PurchaseOrderTestProtocol.lastRequest(path: "/api/suppliers/\(supplier)/payments"))
+        XCTAssertEqual(try queryItems(record.query), ["q": "A+B", "status": "REVERSED", "sort": "createdAt",
+                                                      "page": "2", "pageSize": "25"])
+    }
+
     func testContainerCandidatesDoNotInheritPurchaseOrderViewParameter() async throws {
         _ = try await makeAPI().candidates(supplierId: "supplier", excludingOrderId: "po")
         let request = try XCTUnwrap(PurchaseOrderTestProtocol.lastRequest(path: "/api/containers"))
@@ -222,6 +249,9 @@ private final class PurchaseOrderTestProtocol: URLProtocol {
         if url.path.contains("conflict-") {
             status = 409
             json = "{\"message\":\"Purchase order changed; refresh and review\"}"
+        } else if url.path.hasPrefix("/api/suppliers/") && url.path.hasSuffix("/payments") {
+            status = 200
+            json = #"{"items":[],"total":0,"page":2,"pageSize":25}"#
         } else if url.path.hasSuffix("/payments") {
             status = 200
             json = """

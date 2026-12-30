@@ -44,13 +44,20 @@ struct TireSkuPatchInput: Codable {
     var priceCost: Double?
     var reorderPoint: Int?
     var active: Bool?
+    var itemCode: String?
+    var productCode: String?
+    var notes: String?
 
     private enum CodingKeys: String, CodingKey {
+        case itemCode, productCode, notes
         case sku, brand, model, size, category, position, segment, loadIndex, pattern, treadDepth32, maxLoadSingleLb, weightLb, plyRating, priceRetail, priceCost, reorderPoint, active, priceWholesale, priceFleet
     }
 
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(itemCode, forKey: .itemCode)
+        try container.encodeIfPresent(productCode, forKey: .productCode)
+        try container.encodeIfPresent(notes, forKey: .notes)
         try container.encodeIfPresent(sku, forKey: .sku)
         try container.encodeIfPresent(brand, forKey: .brand)
         try container.encodeIfPresent(model, forKey: .model)
@@ -252,6 +259,8 @@ struct ContainerPatchInput: Encodable {
     var lines: [ContainerDraftLineInput]?
     var expectedContainerUpdatedAt: String? = nil
 
+    var schedule: ContainerSchedule? = nil
+
     private enum CodingKeys: String, CodingKey {
         case reference
         case bolNumber
@@ -263,6 +272,8 @@ struct ContainerPatchInput: Encodable {
         case balanceDueAt
         case notes
         case lines
+        case bookingNumber, containerNumber, expectedDepartureDate, expectedWarehouseArrivalDate
+        case portEtaConfirmed, actualPortArrivalConfirmed
         case expectedContainerUpdatedAt
     }
 
@@ -273,8 +284,20 @@ struct ContainerPatchInput: Encodable {
         try container.encode(isDDP, forKey: .isDDP)
         try container.encode(costSpread, forKey: .costSpread)
         try container.encodeIfPresent(location, forKey: .location)
-        try encode(etaAt, forKey: .etaAt, into: &container)
-        try encode(arrivedAt, forKey: .arrivedAt, into: &container)
+        if let schedule {
+            try encode(schedule.booking.nilIfBlank, forKey: .bookingNumber, into: &container)
+            try encode(schedule.number.nilIfBlank, forKey: .containerNumber, into: &container)
+            try encode(schedule.departure.nilIfBlank, forKey: .expectedDepartureDate, into: &container)
+            try encode(schedule.warehouseArrival.nilIfBlank, forKey: .expectedWarehouseArrivalDate, into: &container)
+        }
+        if schedule == nil || (etaAt ?? "") != schedule?.savedETA || schedule?.clearETA == true {
+            try encode(etaAt, forKey: .etaAt, into: &container)
+            if schedule != nil && etaAt != nil { try container.encode(true, forKey: .portEtaConfirmed) }
+        }
+        if schedule == nil || (arrivedAt ?? "") != schedule?.savedArrival || schedule?.clearArrival == true {
+            try encode(arrivedAt, forKey: .arrivedAt, into: &container)
+            if schedule != nil && arrivedAt != nil { try container.encode(true, forKey: .actualPortArrivalConfirmed) }
+        }
         try encode(balanceDueAt, forKey: .balanceDueAt, into: &container)
         try encode(notes, forKey: .notes, into: &container)
         try container.encodeIfPresent(lines, forKey: .lines)
@@ -318,14 +341,16 @@ struct ContainerCostDueDateInput: Encodable {
 struct ContainerStatusInput: Codable {
     let status: ContainerStatus
     var expectedContractVersion: Int? = nil
+    var actualPortArrivalDate: String? = nil
     var expectedContainerUpdatedAt: String? = nil
 }
 
 struct ContainerVersionInput: Encodable {
     let expectedContainerUpdatedAt: String?
+    var reason: String? = nil
 }
 
-struct ContainerCostSaveInput: Encodable {
+struct ContainerCostSaveInput: Codable, Equatable {
     var category: ContainerCostCategory
     var amount: Double
     var description: String?
@@ -334,6 +359,14 @@ struct ContainerCostSaveInput: Encodable {
     var occurredAt: String?
     var dueAt: String?
     var reference: String?
+    var attachmentId: String?
+    var requestId: String?
+    var costTreatment: String?
+    var costBearer: String?
+    var allocationMethod: String?
+    var reason: String?
+    var approveSourceCostSplit: Bool?
+    var duplicateConfirmed: Bool?
     var encodeNulls = false
 
     private enum CodingKeys: String, CodingKey {
@@ -345,12 +378,21 @@ struct ContainerCostSaveInput: Encodable {
         case occurredAt
         case dueAt
         case reference
+        case attachmentId, requestId, costTreatment, costBearer, allocationMethod, reason, approveSourceCostSplit, duplicateConfirmed
     }
 
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(category, forKey: .category)
         try container.encode(amount, forKey: .amount)
+        try container.encodeIfPresent(attachmentId, forKey: .attachmentId)
+        try container.encodeIfPresent(requestId, forKey: .requestId)
+        try container.encodeIfPresent(costTreatment, forKey: .costTreatment)
+        try container.encodeIfPresent(costBearer, forKey: .costBearer)
+        try container.encodeIfPresent(allocationMethod, forKey: .allocationMethod)
+        try container.encodeIfPresent(reason, forKey: .reason)
+        try container.encodeIfPresent(approveSourceCostSplit, forKey: .approveSourceCostSplit)
+        try container.encodeIfPresent(duplicateConfirmed, forKey: .duplicateConfirmed)
         try encode(description, forKey: .description, into: &container)
         try encode(vendor, forKey: .vendor, into: &container)
         try encode(vendorId, forKey: .vendorId, into: &container)
@@ -485,6 +527,7 @@ struct VendorSaveInput: Encodable {
     var address: String?
     var notes: String?
     var active: Bool?
+    var bankAccounts: [VendorBankAccountCreateInput]? = nil
     var encodeNulls = false
 
     private enum CodingKeys: String, CodingKey {
@@ -495,7 +538,7 @@ struct VendorSaveInput: Encodable {
         case email
         case address
         case notes
-        case active
+        case active, bankAccounts
     }
 
     func encode(to encoder: Encoder) throws {
@@ -508,6 +551,9 @@ struct VendorSaveInput: Encodable {
         try encode(address, forKey: .address, into: &container)
         try encode(notes, forKey: .notes, into: &container)
         try container.encodeIfPresent(active, forKey: .active)
+        if !encodeNulls, let bankAccounts, !bankAccounts.isEmpty {
+            try container.encode(bankAccounts, forKey: .bankAccounts)
+        }
     }
 
     private func encode<T: Encodable>(
@@ -533,6 +579,11 @@ struct VendorRefundInput: Codable {
 }
 
 struct UserCreateInput: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case email, password, fullName, roleId, homeWarehouse
+        case demo = "demoMode"
+    }
+
     let email: String
     let password: String
     let fullName: String
@@ -558,6 +609,11 @@ struct UserCreateInput: Codable {
 }
 
 struct UserPatchInput: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case fullName, roleId, active, homeWarehouse
+        case demo = "demoMode"
+    }
+
     let fullName: String?
     let roleId: String?
     let active: Bool?
@@ -661,11 +717,15 @@ struct TireAttributeCreateInput: Codable {
     let kind: TireAttributeKind
     let value: String
     let label: String
+    var labelEn: String?
+    var labelZh: String?
 }
 
 struct TireAttributePatchInput: Codable {
     var label: String?
     var active: Bool?
+    var labelEn: String?
+    var labelZh: String?
 }
 
 struct TireAttributesAPI {
@@ -675,11 +735,11 @@ struct TireAttributesAPI {
         try await client.request("/tire-attributes\(query(["kind": kind]))")
     }
 
-    func create(_ body: TireAttributeCreateInput) async throws -> TireAttribute {
+    func create(_ body: TireAttributeCreateInput) async throws -> EmptyResponse {
         try await client.request("/tire-attributes", method: "POST", body: body)
     }
 
-    func update(id: String, body: TireAttributePatchInput) async throws -> TireAttribute {
+    func update(id: String, body: TireAttributePatchInput) async throws -> EmptyResponse {
         try await client.request("/tire-attributes/\(id)", method: "PATCH", body: body)
     }
 
@@ -712,15 +772,15 @@ struct NotificationsAPI {
     var client = APIClient.shared
 
     func list(page: Int? = nil, pageSize: Int? = nil) async throws -> NotificationsPage {
-        try await client.request("/notifications\(query(["page": page, "pageSize": pageSize]))")
+        try await client.request("/notifications\(query(["page": page, "pageSize": pageSize]))", cachePolicy: .reloadIgnoringLocalCacheData)
     }
 
-    func markAllRead() async throws -> EmptyResponse {
-        try await client.request("/notifications/read-all", method: "POST")
+    func markAllRead(server: String) async throws -> EmptyResponse {
+        try await client.request("/notifications/read-all", method: "POST", body: EmptyBody(), expectedServerURL: server)
     }
 }
 
-struct BrandCreateInput: Codable {
+struct BrandCreateInput: Encodable {
     var name: String
     var introEn: String
     var introZh: String
@@ -728,6 +788,19 @@ struct BrandCreateInput: Codable {
     var foundedYear: Int?
     var website: String?
     var active: Bool
+
+    private enum CodingKeys: CodingKey { case name, introEn, introZh, country, foundedYear, website, active }
+
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(name, forKey: .name)
+        try values.encode(introEn, forKey: .introEn)
+        try values.encode(introZh, forKey: .introZh)
+        try values.encode(country, forKey: .country)
+        try values.encode(foundedYear, forKey: .foundedYear)
+        try values.encode(website, forKey: .website)
+        try values.encode(active, forKey: .active)
+    }
 }
 
 struct BrandsAPI {
@@ -737,11 +810,11 @@ struct BrandsAPI {
         try await client.request("/brands")
     }
 
-    func create(_ body: BrandCreateInput) async throws -> BrandInfo {
+    func create(_ body: BrandCreateInput) async throws -> EmptyResponse {
         try await client.request("/brands", method: "POST", body: body)
     }
 
-    func update(id: String, body: BrandCreateInput) async throws -> BrandInfo {
+    func update(id: String, body: BrandCreateInput) async throws -> EmptyResponse {
         try await client.request("/brands/\(id)", method: "PATCH", body: body)
     }
 
@@ -926,18 +999,56 @@ struct CommissionsAPI {
     func list(
         employeeId: String? = nil,
         status: CommissionStatus? = nil,
+        period: SalesDateWindow? = nil,
         page: Int? = nil,
         pageSize: Int? = nil
     ) async throws -> Paged<CommissionEntry> {
         let qs = query([
             "employeeId": employeeId,
             "status": status,
+            "from": period?.from,
+            "to": period?.to,
             "page": page,
             "pageSize": pageSize
         ])
         return try await client.request("/employees/commissions\(qs)")
     }
+}
 
+extension WorkbookExport {
+    // An omitted or empty ids query means ALL records on the server. Reject
+    // an invalid explicit selection instead of broadening the export.
+    var path: String? {
+        switch self {
+        case let .records(kind, ids):
+            let path = "/\(kind.rawValue)/export"
+            var parameters: [String: Any?] = [:]
+            if case .containerRegister(let filter) = kind { parameters = filter.parameters }
+            if let ids {
+                guard !ids.isEmpty, ids.allSatisfy({
+                    $0.nilIfBlank == $0 && !$0.contains(",")
+                }) else { return nil }
+                parameters["ids"] = ids.sorted().joined(separator: ",")
+            }
+            let selection = parameters.isEmpty ? path : path + query(parameters)
+            // nginx must fit the complete GET request line in one 8 KiB
+            // buffer. Count encoded bytes, including the API prefix.
+            guard "GET /api\(selection) HTTP/1.1\r\n".utf8.count <= 8 * 1024 else { return nil }
+            return selection
+        case .receivables: return "/receivables/export"
+        case .payables: return "/payables/export"
+        case .trialBalance: return "/accounting/export"
+        case .cashBalances(let filter): return filter.exportPath
+        case let .eod(day):
+            guard CheckDates.isValid(day) else { return nil }
+            return "/accounting/reports/eod/export" + query(["date": day])
+        case let .commissions(filter):
+            guard filter.period.isValid else { return nil }
+            return "/employees/commissions/export" + query([
+                "from": filter.period.from, "to": filter.period.to, "status": filter.status
+            ])
+        }
+    }
 }
 
 struct CrmAPI {
@@ -1034,7 +1145,8 @@ struct InventoryAPI {
         location: String? = nil,
         storefrontVisible: Bool? = nil,
         page: Int? = nil,
-        pageSize: Int? = nil
+        pageSize: Int? = nil,
+        initial: Bool = false
     ) async throws -> InventorySkuPage {
         let qs = query([
             "ids": ids?.joined(separator: ","),
@@ -1050,7 +1162,9 @@ struct InventoryAPI {
             "page": page,
             "pageSize": pageSize
         ])
-        return try await client.request("/inventory/skus\(qs)")
+        let path = initial && ids == nil && location == nil && storefrontVisible == nil
+            ? "/inventory/skus/initial" : "/inventory/skus"
+        return try await client.request(path + qs)
     }
 
     func listStorefrontSkus(
@@ -1118,11 +1232,11 @@ struct InventoryAPI {
         }
     }
 
-    func createSku(_ body: SkuInput) async throws -> TireSku {
+    func createSku(_ body: SkuInput) async throws -> SavedSku {
         try await client.request("/inventory/skus", method: "POST", body: body)
     }
 
-    func updateSku(id: String, body: TireSkuPatchInput) async throws -> TireSku {
+    func updateSku(id: String, body: TireSkuPatchInput) async throws -> SavedSku {
         try await client.request("/inventory/skus/\(id)", method: "PATCH", body: body)
     }
 
@@ -1398,8 +1512,9 @@ struct SalesAPI {
         try await client.request("/sales/\(id)", method: "DELETE")
     }
 
-    func voidSale(id: String, reason: String? = nil) async throws -> ImmediateOrApproval<Sale> {
-        try await client.request("/sales/\(id)/void", method: "POST", body: ReasonInput(reason: reason))
+    func voidSale(id: String, reason: String? = nil, server: String? = nil) async throws -> ImmediateOrApproval<Sale> {
+        try await client.request("/sales", pathSegments: [id, "void"], method: "POST",
+                                 body: ReasonInput(reason: reason?.nilIfBlank), expectedServerURL: server)
     }
 }
 
@@ -1650,8 +1765,12 @@ struct SuppliersAPI {
         try await client.request("/suppliers/\(id)/costs\(query(["page": page, "pageSize": pageSize, "scope": scope, "status": status]))")
     }
 
-    func payments(id: String, page: Int? = nil, pageSize: Int? = nil) async throws -> Paged<SupplierPaymentRow> {
-        try await client.request("/suppliers/\(id)/payments\(query(["page": page, "pageSize": pageSize]))")
+    func payments(id: String, page: Int? = nil, pageSize: Int? = nil,
+                  filter: AccountingRecordFilter = .init(kind: .supplier)) async throws -> Paged<SupplierPaymentRow> {
+        guard filter.valid, filter.kind == .supplier else { throw URLError(.badURL) }
+        let suffix = query(["page": page, "pageSize": pageSize, "q": filter.search.nilIfBlank,
+                            "sort": filter.sort, "status": filter.status.nilIfBlank])
+        return try await client.request("/suppliers" + suffix, pathSegments: [id, "payments"], cachePolicy: .reloadIgnoringLocalCacheData)
     }
 
     func returns(id: String, page: Int? = nil, pageSize: Int? = nil) async throws -> Paged<SupplierReturnRow> {
@@ -1666,8 +1785,9 @@ struct SuppliersAPI {
         try await client.request("/suppliers/\(id)", method: "PATCH", body: body)
     }
 
-    func remove(id: String) async throws -> Supplier {
-        try await client.request("/suppliers/\(id)", method: "DELETE")
+    func remove(id: String, server: String? = nil) async throws -> Supplier {
+        try await client.request("/suppliers", pathSegments: [id], method: "DELETE",
+                                 body: EmptyBody(), expectedServerURL: server)
     }
 }
 
@@ -1707,8 +1827,8 @@ struct VendorsAPI {
         try await client.request("/vendors/\(id)/refunds\(query(["page": page, "pageSize": pageSize]))")
     }
 
-    func create(_ body: VendorSaveInput) async throws -> Vendor {
-        try await client.request("/vendors", method: "POST", body: body)
+    func create(_ body: VendorSaveInput, server: String? = nil) async throws -> Vendor {
+        try await client.request("/vendors", method: "POST", body: body, expectedServerURL: server)
     }
 
     func update(id: String, body: VendorSaveInput) async throws -> Vendor {
@@ -1968,6 +2088,13 @@ struct InventoryCountsAPI {
 struct ContainersAPI {
     var client = APIClient.shared
 
+    func register(_ filter: ContainerRegisterFilter, page: Int, pageSize: Int) async throws -> Paged<ContainerListItem> {
+        var params = filter.parameters
+        params["page"] = page
+        params["pageSize"] = pageSize
+        return try await client.request("/containers" + query(params))
+    }
+
     func list(
         status: ContainerStatus? = nil,
         q: String? = nil,
@@ -1988,15 +2115,17 @@ struct ContainersAPI {
     }
 
     func get(id: String) async throws -> Container {
-        try await client.request("/containers/\(id)")
+        try await client.request("/containers", pathSegments: [id])
     }
 
-    func incoming(page: Int? = nil, pageSize: Int? = nil) async throws -> Paged<IncomingInventoryLine> {
-        try await client.request("/containers/incoming\(query(["page": page, "pageSize": pageSize]))")
+    func incoming(q: String? = nil, page: Int? = nil, pageSize: Int? = nil) async throws -> Paged<IncomingInventoryLine> {
+        let qs = query(["q": q?.nilIfBlank, "page": page, "pageSize": pageSize])
+        return try await client.request("/containers/incoming\(qs)")
     }
 
-    func incomingCombined(page: Int? = nil, pageSize: Int? = nil) async throws -> Paged<IncomingInventoryCombined> {
-        try await client.request("/containers/incoming/combined\(query(["page": page, "pageSize": pageSize]))")
+    func incomingCombined(q: String? = nil, page: Int? = nil, pageSize: Int? = nil) async throws -> Paged<IncomingInventoryCombined> {
+        let qs = query(["q": q?.nilIfBlank, "page": page, "pageSize": pageSize])
+        return try await client.request("/containers/incoming/combined\(qs)")
     }
 
     func create(_ body: ContainerCreateInput) async throws -> Container {
@@ -2008,9 +2137,9 @@ struct ContainersAPI {
     }
 
     func setStatus(id: String, status: ContainerStatus, expectedContractVersion: Int? = nil,
-                   expectedContainerUpdatedAt: String? = nil) async throws -> Container {
+                   expectedContainerUpdatedAt: String? = nil, actualPortArrivalDate: String? = nil) async throws -> Container {
         try await client.request("/containers/\(id)/status", method: "POST", body: ContainerStatusInput(
-            status: status, expectedContractVersion: expectedContractVersion,
+            status: status, expectedContractVersion: expectedContractVersion, actualPortArrivalDate: actualPortArrivalDate,
             expectedContainerUpdatedAt: expectedContainerUpdatedAt
         ))
     }
@@ -2024,13 +2153,20 @@ struct ContainersAPI {
         try await client.request("/containers/\(id)/unreceive", method: "POST", body: ReasonInput(reason: reason))
     }
 
-    func cancel(id: String, expectedContainerUpdatedAt: String? = nil) async throws -> Container {
-        try await client.request("/containers/\(id)/cancel", method: "POST",
-                                 body: ContainerVersionInput(expectedContainerUpdatedAt: expectedContainerUpdatedAt))
+    func cancel(id: String, expectedContainerUpdatedAt: String? = nil, reason: String? = nil,
+                server: String? = nil) async throws -> Container {
+        try await client.request("/containers", pathSegments: [id, "cancel"], method: "POST",
+                                 body: ContainerVersionInput(expectedContainerUpdatedAt: expectedContainerUpdatedAt, reason: reason),
+                                 expectedServerURL: server)
     }
 
-    func addCost(id: String, body: ContainerCostSaveInput) async throws -> ContainerCost {
-        try await client.request("/containers/\(id)/costs", method: "POST", body: body)
+    func addCost(id: String, body: ContainerCostSaveInput, server: String? = nil) async throws -> ContainerCost {
+        try await client.request("/containers", pathSegments: [id, "costs"], method: "POST", body: body, expectedServerURL: server)
+    }
+
+    func costSubmission(id: String, requestId: String) async throws -> ContainerCostLookup {
+        try await client.request("/containers", pathSegments: [id, "cost-submissions", requestId],
+                                 cachePolicy: .reloadIgnoringLocalCacheData)
     }
 
     func updateCost(id: String, costId: String, body: ContainerCostSaveInput) async throws -> ContainerCost {
@@ -2047,8 +2183,9 @@ struct ContainersAPI {
         )
     }
 
-    func deleteCost(id: String, costId: String) async throws -> OkResponse {
-        try await client.request("/containers/\(id)/costs/\(costId)", method: "DELETE")
+    func deleteCost(id: String, costId: String, expectedCostVersion: String?) async throws -> ContainerCostCleanupResult {
+        let suffix = expectedCostVersion?.nilIfBlank.map { query(["expectedCostVersion": $0]) } ?? ""
+        return try await client.request("/containers" + suffix, pathSegments: [id, "costs", costId], method: "DELETE")
     }
 
     func uploadAttachment(
@@ -2181,6 +2318,9 @@ struct VendorBankAccountPatchInput: Encodable {
     let financeContactEmail: String?
     let isDefault: Bool
     let note: String?
+    // An editor without access to the original number sees a blank input.
+    // Only a deliberate removal can send a null correspondent account.
+    var clearIntermediaryAccount = false
 
     private enum CodingKeys: String, CodingKey {
         case label
@@ -2214,9 +2354,11 @@ struct VendorBankAccountPatchInput: Encodable {
         try container.encodeNullable(bankAddress, forKey: .bankAddress)
         try container.encodeNullable(intermediaryBankName, forKey: .intermediaryBankName)
         try container.encodeNullable(intermediarySwift, forKey: .intermediarySwift)
-        // Account-number fields are replacement-only in the editor: blank
-        // means keep the masked value already on file, not clear it.
-        try container.encodeIfPresent(intermediaryAccount, forKey: .intermediaryAccount)
+        if clearIntermediaryAccount {
+            try container.encodeNil(forKey: .intermediaryAccount)
+        } else {
+            try container.encodeIfPresent(intermediaryAccount?.nilIfBlank, forKey: .intermediaryAccount)
+        }
         try container.encodeNullable(financeContactName, forKey: .financeContactName)
         try container.encodeNullable(financeContactEmail, forKey: .financeContactEmail)
         try container.encode(isDefault, forKey: .isDefault)
@@ -2685,8 +2827,9 @@ struct EodAPI {
 struct ActivityAPI {
     var client = APIClient.shared
 
-    func list(page: Int? = nil, pageSize: Int? = nil) async throws -> Paged<AuditLog> {
-        try await client.request("/audit\(query(["page": page, "pageSize": pageSize]))")
+    func list(action: String? = nil, page: Int? = nil, pageSize: Int? = nil) async throws -> Paged<AuditLog> {
+        let filters = query(["action": action?.nilIfBlank, "page": page, "pageSize": pageSize])
+        return try await client.request("/audit\(filters)", cachePolicy: .reloadIgnoringLocalCacheData)
     }
 }
 
@@ -2755,8 +2898,8 @@ struct UsersAPI {
         try await client.request("/users/me/preferences")
     }
 
-    func updatePreferences(_ body: UserPreferencesPatch) async throws -> UserPreferences {
-        try await client.request("/users/me/preferences", method: "PATCH", body: body)
+    func updatePreferences(_ body: UserPreferences, server: String) async throws -> UserPreferences {
+        try await client.request("/users/me/preferences", method: "PATCH", body: body, expectedServerURL: server)
     }
 }
 
@@ -2947,7 +3090,7 @@ struct PaymentsAPI {
     }
 
     func invoicePayments(invoiceId: String) async throws -> [InvoicePayment] {
-        try await client.request("/invoices/\(invoiceId)/payments")
+        try await client.request("/invoices", pathSegments: [invoiceId, "payments"], cachePolicy: .reloadIgnoringLocalCacheData)
     }
 
     func record(
@@ -2966,12 +3109,12 @@ struct PaymentsAPI {
     }
 
     func reverse(paymentId: String, reason: String? = nil) async throws -> ReverseResult {
-        let result: ReverseResult = try await client.request("/payments/\(paymentId)/reverse", method: "POST", body: ReasonInput(reason: reason))
+        let result: ReverseResult = try await client.request("/payments", pathSegments: [paymentId, "reverse"], method: "POST", body: ReasonInput(reason: reason))
         await CheckRegisterEvents.changed()
         return result
     }
 
     func refundProcessor(paymentId: String, reason: String? = nil) async throws -> ReverseResult {
-        try await client.request("/payments/\(paymentId)/refund", method: "POST", body: ReasonInput(reason: reason))
+        try await client.request("/payments", pathSegments: [paymentId, "refund"], method: "POST", body: ReasonInput(reason: reason))
     }
 }

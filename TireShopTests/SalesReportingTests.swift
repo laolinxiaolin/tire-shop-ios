@@ -42,9 +42,9 @@ final class SalesReportingTests: XCTestCase {
         let quote = QuoteStore()
         quote.fulfillment = .freight
         XCTAssertThrowsError(try quote.saleInput()) { error in
-            XCTAssertEqual((error as? APIError)?.message, "sales.freightEditInWeb")
+            XCTAssertEqual((error as? APIError)?.message, "shipment.invalidAddress")
         }
-        XCTAssertEqual(SaleFulfillment.editableCases, [.delivery, .pickup])
+        XCTAssertEqual(SaleFulfillment.editableCases, [.delivery, .pickup, .freight])
     }
 
     func testCustomDatesUseInclusiveShopDaysAndRejectReversedRanges() throws {
@@ -82,7 +82,7 @@ final class SalesReportingTests: XCTestCase {
         XCTAssertEqual(SalesExportRequest().path, "/sales/export")
         XCTAssertFalse(SalesExportRequest(sortOrder: "asc").path.contains("sortOrder"))
         XCTAssertEqual(SalesExportRequest(fulfillment: .freight).path, "/sales/export?fulfillment=FREIGHT")
-        XCTAssertFalse(SaleFulfillment.editableCases.contains(.freight), "Freight creation needs the complete web editor")
+        XCTAssertTrue(SaleFulfillment.editableCases.contains(.freight))
     }
 
     func testFulfillmentFiltersPersistAcrossCursorPagesAndClearForAllSales() async throws {

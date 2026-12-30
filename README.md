@@ -25,6 +25,31 @@ This folder is the SwiftUI starting point for converting the Expo/React Native a
 
 The main tab and More-menu modules now have native SwiftUI data-loading screens for dashboard, inventory, sales, customers, customer relations, work orders, returns, inventory counts, purchasing, vendors, money, accounting, cash accounts, FET, EOD, employees, commissions, activity, approvals, users, roles, API keys, and shop settings. Work orders include status filtering plus task and status actions. The larger transaction areas now have native first-pass flows for quote creation/confirmation, sale editing, SKU detail/create/edit, stock adjustment, Tap to Pay intent loading, return draft creation, customer creation, inventory count creation, employee create/edit, commission payout, vendor create/edit/refunds, CRM outreach, and SKU/customer pickers.
 
+## December 28–29 web comparison
+
+This pass uses the [web and API source at 06ec87b](https://github.com/laolinxiaolin/tire-shop/commit/06ec87b3580898c76027146da4f5406889e20428). More shows modules according to the signed-in user's permissions. Profile includes account security and phone uploads.
+
+- **Inventory and reporting** — Open Columns in SKU Management, Customize columns in Inventory actions, or Customize columns in Monthly Sales. Each table saves its own column order and visibility to the staff account. For a stock subtotal, open Inventory actions or select rows in the list.
+- **Receiving and planning** — Review contract quantities and shipment details, record multiple receipt lines and inspect corrections. Open a replenishment group for daily projections, allocations and sales history. Source evidence requires additional permissions.
+- **Sales and customers**. Edit freight and delivery details, review tax calculations, manage price tiers, export sales lines, check for duplicate customers and follow up with at-risk accounts.
+- **Storefront**. Review inquiries, visitor activity, order substitutions, pickup details, contact information and store settings.
+- **Warehouse and purchasing**. Print a count sheet, enter counts, review variances and submit or reverse counts. Maintain suppliers, plan replenishment, review runs, correct receipts and link purchase records.
+- **Payments and accounting**. Review payment history, request manual reversals, refund eligible cards, post returns and exchanges, manage accounting periods, review Stripe clearing, compare warehouses and inspect FET sources and adjustments.
+- **Administration**. Manage tax data, import customer, supplier and inventory workbooks, update account details, enroll in MFA and upload photos or documents from a desktop upload link.
+
+Run `node scripts/verify-web-routes.mjs /path/to/tire-shop/apps/web` with a local web checkout to flag new or removed pages and missing SwiftUI entry points. Check behavior within pages separately. See [the progress tracker](FEATURE_PARITY_PROGRESS.md) for test scope and remaining device checks.
+
+### Earlier December work
+
+The earlier December update used web and API revision `aa695f3`.
+
+- In New Sale, choose Save draft to review the sale before invoicing. From the draft, save a quote, then preview, share, print or email its PDF. A quote can be returned to draft for editing or cancelled with a reason.
+- Incoming inventory supports search in the container and combined SKU views. Supplier and container results are paged. Customers, suppliers and containers can export selected loaded records or all accessible records to Excel.
+- Receivables, payables, trial balance and cash accounts export the full report. End of Day exports the selected shop day. Commissions use the same date range and status for the list and export, starting with the current month to date.
+- On iPhone Duo, Sales, Inventory and Customers can display a list and detail together. Folding down to one pane keeps the selected record open. New Sale keeps its editors mounted when the columns rearrange. Build with the iOS 27.1 SDK or newer for fold geometry. Earlier SDKs use the available width and size class.
+
+Run `AdaptiveLayoutTests`, `AppNavigationModelTests` and `DestinationLayoutTests` on the iPhone Duo simulator for layout coverage. The destination tests render outer, wide, tall and shared-window sizes with local data. Quote, export and incoming search contracts are covered by `SaleQuoteDocumentsTests`, `WorkbookExportTests` and `IncomingInventorySearchTests`.
+
 The November 2026 collection update follows backend [PR #522](https://github.com/laolinxiaolin/tire-shop/pull/522):
 
 - Sales and receivables have optional Reduce/Increase controls for the invoice's tax-inclusive price, with the reviewed open balance, signed change, and revised balance shown before collection. Full-payment amounts follow the revised balance; partial payments remain as entered. Adjustments and payments save together in one receipt.
@@ -68,7 +93,7 @@ Deploy the corresponding analytics API and migration `20260928050000_customer_an
 
 The September 27 update follows web/backend `c5d8147` (PRs #476 and #477):
 
-- Sales lists, details, EOD and monthly reports identify Delivery, Pickup and Freight. Their raspberry/teal labels match the web's flat accent-bar design and light/dark palettes, with icons and text as well as color. Older sales without a fulfillment snapshot display Delivery. Freight drafts remain editable in the web app because their delivery-address and manual-tax controls are not present in this native release.
+- Sales lists, details, EOD and monthly reports identify Delivery, Pickup and Freight. Their raspberry/teal labels match the web's flat accent-bar design and light/dark palettes, with icons and text as well as color. Older sales without a fulfillment snapshot display Delivery. Freight drafts now support address editing and manual tax review on iOS.
 - Sales support fulfillment, multiple payment methods (including inactive historical methods), and custom date filters. Pagination, totals and Excel exports retain the same filters. Exported files and invoices use the backend's fulfillment formatting.
 - Automatic tax refreshes when reopening shop-default drafts or delivery drafts whose customer street address is now empty. Explicit sale overrides remain intact; unchanged automatic rates retain saved rounding.
 - Customer profiles show verified tax resolution, shop-default fallback and audited administrator overrides, including expiry dates and address review. Warehouses can save or clear their physical pickup address.
@@ -89,7 +114,7 @@ The native cheque workflows also follow web/backend [PR #465](https://github.com
 
 Planned date values in the Checks list and deposit picker share the Sales status palette: future or unset dates use Paid blue, and due or overdue dates use Invoiced amber. Historical lists compare dates with the selected cutoff. Labels and date text retain their normal colors.
 
-Deploy backend migration `20260912100000_check_deposit_dates_and_register` before using these clients. Existing cheque dates remain unset until entered. Checks access requires `payments.collect` or `accounting.view`; history and Excel require `accounting.view`, date edits require `payments.collect` or `accounting.manage`, and deposits require `accounting.manage`. Native returns currently create drafts only; the exchange-posting API model accepts the cheque date for a future posting UI.
+Deploy backend migration `20260912100000_check_deposit_dates_and_register` before using these clients. Existing cheque dates remain unset until entered. Checks access requires `payments.collect` or `accounting.view`; history and Excel require `accounting.view`, date edits require `payments.collect` or `accounting.manage`, and deposits require `accounting.manage`. When posting an exchange with a check payment, enter the planned deposit date.
 
 Cheque regressions: run the `TireShop` XCTest suite and `bash scripts/verify-check-deposit-draft.sh`.
 
@@ -104,6 +129,38 @@ node scripts/generate-xcodeproj.mjs
 ```
 
 If you prefer XcodeGen, `project.yml` is also included.
+
+### App Store releases from the command line
+
+Use a local Mac terminal with access to Xcode, the login Keychain and Apple's services.
+Open stable Xcode once and check **Settings → Apple Accounts** for the signing team.
+Set a new version and build in `project.yml`, regenerate the project, then run the steps separately.
+
+```sh
+node scripts/app-store.mjs check
+node scripts/app-store.mjs archive
+node scripts/app-store.mjs upload
+```
+
+The check verifies the pinned stable Xcode, iOS SDK and export settings locally.
+The archive step builds and verifies a signed Release archive in
+`build/releases/<version>/<build>/`. The upload step sends that archive to App Store
+Connect with automatic signing and preserves the build number. It does not submit for review.
+Both `check` and `upload` accept an explicit path to an existing `.xcarchive`.
+The CLI records each attempt separately in the ignored release directory.
+
+The default uses Xcode's Apple Account. For an existing App Store Connect team API key,
+set `ASC_KEY_PATH` to the absolute path of its private key outside the repository,
+plus `ASC_KEY_ID` and `ASC_ISSUER_ID` in your environment. The script passes these
+to Xcode for signing and upload. Leave all three unset for normal account sign-in.
+
+If Xcode reports **Failed to Use Accounts** before delivery, reopen the selected Xcode's
+Apple Accounts settings. Resolve any sign-in prompt and verify the team is listed.
+Type `retry` at the CLI prompt to reuse the archive once. In a noninteractive session,
+run the same upload command after restoring access. If only the restricted shell reports
+**missing Xcode-Username**, use the Mac's normal terminal or Xcode Organizer with the
+existing account. A successful local export alone does not verify App Store Connect access.
+If delivery started but the result is unclear, check App Store Connect before retrying.
 
 ### Adaptive layouts and iPhone Duo
 

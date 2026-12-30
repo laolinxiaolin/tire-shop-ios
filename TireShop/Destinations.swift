@@ -78,15 +78,20 @@ enum DestinationRegistry {
         Destination(key: "newQuote", title: "New Sale", systemImage: "plus.circle", group: .operations, permission: "sales.manage", isBuilt: true, blurb: nil),
         Destination(key: "sales", title: "Sales", systemImage: "creditcard", group: .operations, permission: "sales.view", isBuilt: true, blurb: nil),
         Destination(key: "orders", title: "Web Orders", systemImage: "cart", group: .operations, permission: "orders.manage", requiredPermissions: ["sales.viewAll"], isBuilt: true, blurb: nil),
+        Destination(key: "retailInquiries", title: "Retail Inquiries", systemImage: "bubble.left.and.text.bubble.right", group: .operations, permission: "orders.manage", requiredPermissions: ["sales.viewAll"], isBuilt: true, blurb: nil),
         Destination(key: "inventory", title: "Inventory", systemImage: "circle.grid.3x3", group: .operations, permission: "inventory.view", isBuilt: true, blurb: nil),
         Destination(key: "transfers", title: "Transfers", systemImage: "arrow.left.arrow.right", group: .operations, permission: "transfers.view", isBuilt: true, blurb: nil),
         Destination(key: "skuManagement", title: "SKU Management", systemImage: "tag", group: .operations, permission: "inventory.manage", isBuilt: true, blurb: nil),
         Destination(key: "storefrontManage", title: "Storefront", systemImage: "storefront", group: .operations, permission: "inventory.manage", alternatePermission: "storefront.manage", isBuilt: true, blurb: nil),
+        Destination(key: "storefrontSettings", title: "Storefront Settings", systemImage: "slider.horizontal.3", group: .operations, permission: "storefront.manage", requiredPermissions: ["pricing.manage"], isBuilt: true, blurb: nil),
+        Destination(key: "storefrontVisitors", title: "Storefront Visitors", systemImage: "person.2.wave.2", group: .operations, permission: "storefront.manage", isBuilt: true, blurb: nil),
         Destination(key: "tireAttributes", title: "Tire Attributes", systemImage: "gearshape", group: .operations, permission: "inventory.config", isBuilt: true, blurb: nil),
         Destination(key: "brandInfo", title: "Brand Info", systemImage: "book", group: .operations, permission: "brands.manage", isBuilt: true, blurb: nil),
         Destination(key: "inventoryCounts", title: "Inventory Counts", systemImage: "checkmark.circle", group: .operations, permission: "inventory.count.view", isBuilt: true, blurb: nil),
         Destination(key: "stockAdjustments", title: "Stock Adjustments", systemImage: "arrow.up.arrow.down.square", group: .operations, permission: "inventory.view", isBuilt: true, blurb: nil),
         Destination(key: "purchasing", title: "Purchasing", systemImage: "shippingbox", group: .operations, permission: "purchasing.view", isBuilt: true, blurb: nil),
+        Destination(key: "replenishment", title: "Replenishment", systemImage: "shippingbox.and.arrow.backward", group: .operations, permission: "replenishment.view", isBuilt: true, blurb: nil),
+        Destination(key: "suppliers", title: "Suppliers", systemImage: "building.2.crop.circle", group: .operations, permission: "purchasing.view", isBuilt: true, blurb: nil),
         Destination(key: "vendors", title: "Vendors", systemImage: "truck.box", group: .operations, permission: "vendors.view", isBuilt: true, blurb: nil),
         Destination(key: "customers", title: "Customers", systemImage: "person", group: .operations, permission: "customers.view", isBuilt: true, blurb: nil),
         Destination(key: "customerAnalytics", title: "Customer Analytics", systemImage: "chart.bar.xaxis", group: .operations, permission: "customers.analytics.view", isBuilt: true, blurb: nil),
@@ -95,11 +100,16 @@ enum DestinationRegistry {
         Destination(key: "returns", title: "Returns", systemImage: "arrow.uturn.left", group: .operations, permission: "returns.view", isBuilt: true, blurb: nil),
         Destination(key: "money", title: "Payables & Receivables", systemImage: "dollarsign.circle", group: .finance, permission: "receivables.view", alternatePermission: "payables.view", additionalPermissions: ["paymentapps.view"], isBuilt: true, blurb: nil),
         Destination(key: "accounting", title: "Accounting", systemImage: "book.closed", group: .finance, permission: "accounting.view", isBuilt: true, blurb: nil),
+        Destination(key: "accountingPeriods", title: "Accounting Periods", systemImage: "calendar.badge.clock", group: .finance, permission: "accounting.view", alternatePermission: "accounting.manage", isBuilt: true, blurb: nil),
+        Destination(key: "stripeClearing", title: "Stripe Clearing", systemImage: "creditcard.and.123", group: .finance, permission: "accounting.view", isBuilt: true, blurb: nil),
         Destination(key: "cashAccounts", title: "Cash Accounts", systemImage: "building.columns", group: .finance, permission: "accounting.view", isBuilt: true, blurb: nil),
         Destination(key: "checks", title: "Checks", systemImage: "banknote", group: .finance, permission: "accounting.view", alternatePermission: "payments.collect", requiredPermissions: ["sales.viewAll"], isBuilt: true, blurb: nil),
         Destination(key: "fet", title: "FET", systemImage: "doc.text", group: .finance, permission: "accounting.view", requiredPermissions: ["sales.viewAll"], isBuilt: true, blurb: nil),
+        Destination(key: "fetLedger", title: "FET Ledger", systemImage: "book.closed", group: .finance, permission: "accounting.view", requiredPermissions: ["sales.viewAll"], isBuilt: true, blurb: nil),
+        Destination(key: "fetSources", title: "FET Sources", systemImage: "doc.text.magnifyingglass", group: .finance, permission: "accounting.view", requiredPermissions: ["sales.viewAll"], isBuilt: true, blurb: nil),
         Destination(key: "eod", title: "End of Day", systemImage: "moon", group: .finance, permission: "accounting.view", requiredPermissions: ["sales.viewAll"], isBuilt: true, blurb: nil),
         Destination(key: "monthlySales", title: "Monthly Sales", systemImage: "square.grid.2x2", group: .finance, permission: "accounting.view", requiredPermissions: ["sales.viewAll"], isBuilt: true, blurb: nil),
+        Destination(key: "warehousePerformance", title: "Warehouse Performance", systemImage: "chart.bar.doc.horizontal", group: .finance, permission: "accounting.view", requiredPermissions: ["sales.viewAll"], isBuilt: true, blurb: nil),
         Destination(key: "tapToPay", title: "Tap to Pay on iPhone", systemImage: "wave.3.right.circle", group: .finance, permission: "payments.collect", isBuilt: true, blurb: nil),
         Destination(key: "employees", title: "Employees", systemImage: "person.2", group: .team, permission: "employees.view", isBuilt: true, blurb: nil),
         Destination(key: "commissions", title: "Commissions", systemImage: "percent", group: .team, permission: "employees.view", requiredPermissions: ["sales.viewAll"], isBuilt: true, blurb: nil),
@@ -109,6 +119,9 @@ enum DestinationRegistry {
         Destination(key: "roles", title: "Roles", systemImage: "shield", group: .admin, permission: "users.manage", isBuilt: true, blurb: nil),
         Destination(key: "apiKeys", title: "API Keys", systemImage: "key", group: .admin, permission: "apikeys.manage", isBuilt: true, blurb: nil),
         Destination(key: "warehouses", title: "Warehouses", systemImage: "building.2", group: .admin, permission: "warehouses.manage", isBuilt: true, blurb: nil),
+        Destination(key: "contactDirectory", title: "Contact Us", systemImage: "person.crop.rectangle", group: .admin, permission: "warehouses.manage", isBuilt: true, blurb: nil),
+        Destination(key: "tiers", title: "Price Tiers", systemImage: "tag.circle", group: .admin, permission: "customers.view", isBuilt: true, blurb: nil),
+        Destination(key: "taxData", title: "Tax Data", systemImage: "checkmark.shield", group: .admin, permission: nil, isBuilt: true, blurb: nil),
         Destination(key: "shopSettings", title: "Shop Settings", systemImage: "gear", group: .admin, permission: "settings.manage", isBuilt: true, blurb: nil)
     ]
 
@@ -146,6 +159,7 @@ enum DestinationRegistry {
 
     @MainActor
     static func isVisible(_ destination: Destination, auth: AuthStore) -> Bool {
+        if destination.key == "taxData" { return auth.user?.isAdmin == true }
         guard destination.requiredPermissions.allSatisfy(auth.has) else { return false }
         guard let permission = destination.permission else { return true }
         return auth.has(permission)

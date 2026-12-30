@@ -154,6 +154,27 @@ final class AuthStore: ObservableObject {
         return session
     }
 
+    func changePassword(current: String, new: String) async throws {
+        struct Result: Decodable { let accessToken: String }
+        let identity = AppSessionIdentity(self)
+        guard user != nil, current.count >= 6, new.count >= 8 else { throw CancellationError() }
+        // The server also returns 401 when the current password was mistyped.
+        let reply: Result = try await api.request(
+            "/auth/change-password", method: "POST",
+            body: ["currentPassword": current, "newPassword": new],
+            noAuthBounce: true, expectedServerURL: identity.server
+        )
+        guard identity.isCurrent(self), let user else { throw CancellationError() }
+        do {
+            guard !reply.accessToken.isEmpty else { throw URLError(.badServerResponse) }
+            try persist(token: reply.accessToken, user: user, serverURL: identity.server)
+        } catch {
+            // The password was changed and the saved token has been revoked.
+            signOut()
+            throw error
+        }
+    }
+
     func signOut() {
         sessionRevision = UUID()
         pendingMFA.removeAll()

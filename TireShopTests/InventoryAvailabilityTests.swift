@@ -2,6 +2,28 @@ import XCTest
 @testable import TireShop
 
 final class InventoryAvailabilityTests: XCTestCase {
+    func testSubtotalsSeparateLoadedRangesSelectedRowsAndAllMatches() throws {
+        let first = try sku("a", inventory: [stock("MAIN", onHand: 2, reserved: 1), stock("OTHER", onHand: 8, reserved: 2)])
+        let second = try sku("b", inventory: [stock("MAIN", onHand: 5, reserved: 2)])
+        let third = try sku("c", inventory: [stock("MAIN", onHand: 1, reserved: 0)])
+        XCTAssertTrue(first.isLowStock(at: "MAIN"))
+        XCTAssertFalse(first.isLowStock(at: nil))
+        let matching = InventoryTotals(skus: 8, units: 15, reserved: 3, available: 12,
+                                       costValue: 1200, retailValue: 1875, location: "MAIN")
+        let result = InventoryBreakdown(items: [first, second, third], pageSize: 2, location: "MAIN",
+                                        selected: ["a", "c", "not-loaded"], matching: matching)
+        XCTAssertEqual(result.matching, matching)
+        XCTAssertEqual(result.selection, .init(skus: 2, units: 3, reserved: 1, available: 2,
+                                              costValue: 240, retailValue: 375, location: "MAIN"))
+        XCTAssertEqual(result.ranges.map(\.id), [1, 3])
+        XCTAssertEqual(result.ranges.map(\.lastRow), [2, 3])
+        XCTAssertEqual(result.ranges.map(\.total.units), [7, 1])
+        XCTAssertEqual(InventoryTotals.subtotal([first, second], location: nil).units, 15)
+        let empty = InventoryBreakdown(items: [], pageSize: 0, location: nil, selected: [], matching: nil)
+        XCTAssertTrue(empty.ranges.isEmpty)
+        XCTAssertNil(empty.selection)
+    }
+
     func testExcessReservationsDoNotHideAnotherTiresSellableStock() throws {
         let overreserved = try sku("a", inventory: [stock("MAIN", onHand: 2, reserved: 6)])
         let sellable = try sku("b", inventory: [stock("MAIN", onHand: 5, reserved: 0)])

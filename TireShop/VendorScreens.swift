@@ -14,9 +14,12 @@ private enum VendorLabels {
         ("OTHER", "Other")
     ]
 
-    static func category(_ value: VendorCategory?) -> String {
-        guard let value else { return "Uncategorized" }
-        return categories.first { $0.0 == value }?.1 ?? value.replacingOccurrences(of: "_", with: " ").capitalized
+    @MainActor static func category(_ value: VendorCategory?, using i18n: I18nStore) -> String {
+        guard let value else { return i18n.plan("Uncategorized", "未分类") }
+        let english = categories.first { $0.0 == value }?.1 ?? plain(value)
+        let chinese = ["TRUCKING": "卡车运输", "FREIGHT": "货运", "CUSTOMS": "清关", "LANDLORD": "房东",
+                       "UTILITIES": "水电", "SUPPLIES": "用品", "LABOR": "人工", "SERVICES": "服务", "OTHER": "其他"]
+        return i18n.plan(english, chinese[value] ?? english)
     }
 
     static func plain(_ value: String) -> String {
@@ -33,77 +36,64 @@ struct VendorsListNativeView: View {
     @EnvironmentObject private var auth: AuthStore
     @EnvironmentObject private var i18n: I18nStore
 
-    private let pageSize = 25
+    private struct Scope: Equatable {
+        let search, category: String?
+        let active: Bool?
+    }
 
     @State private var q = ""
     @State private var category = ""
     @State private var activeFilter = ""
-    @State private var page = 1
-    @State private var data: Paged<Vendor>?
-    @State private var loading = false
-    @State private var requestID = 0
-    @State private var errorMessage: String?
     @State private var editing: VendorEditorTarget?
-
-    private var canManage: Bool {
-        auth.has("vendors.manage")
+    @StateObject private var pages = PagedListStore<Vendor, Scope>(pageSize: 50) { query, page, size in
+        try await VendorsAPI().list(q: query.search, category: query.category, active: query.active,
+                                    page: page, pageSize: size)
     }
 
-    private var activeQuery: Bool? {
-        switch activeFilter {
-        case "true": return true
-        case "false": return false
-        default: return nil
-        }
-    }
-
-    private var totalPages: Int {
-        guard let data, data.pageSize > 0 else { return 1 }
-        return max(1, (data.total + data.pageSize - 1) / data.pageSize)
+    private var scope: Scope {
+        Scope(search: q.nilIfBlank, category: category.nilIfBlank, active: Bool(activeFilter))
     }
 
     var body: some View {
-        AdaptiveFilterList(page: data?.page, onRefresh: { await load() }) {
-            filters
-        } rows: {
-            if loading && data == nil {
-                LoadingView(label: "Loading...")
-            } else if let errorMessage, data == nil {
-                RetryView(message: errorMessage) { Task { await load() } }
-            } else if let data {
-                if let errorMessage { InlineErrorText(message: errorMessage) }
-                if data.items.isEmpty {
-                    EmptyStateView(text: "No vendors found.")
+        AdaptiveFilterList(onRefresh: { await pages.reload(scope: scope) }) {
+            VStack(alignment: .leading, spacing: Theme.Space.sm) {
+                HStack(spacing: Theme.Space.sm) {
+                    BrowsingSearchField(prompt: i18n.plan("Name, contact, email, phone", "名称、联系人、邮箱、电话"), query: $q) {
+                        Task { await pages.reload(scope: scope) }
+                    }
+                    if !q.isEmpty || !category.isEmpty || !activeFilter.isEmpty {
+                        Button(i18n.plan("Reset", "重置")) { q = ""; category = ""; activeFilter = "" }
+                            .frame(minHeight: 44)
+                    }
                 }
-                ForEach(data.items) { vendor in
+                chips([("", i18n.plan("All", "全部"))] + VendorLabels.categories.map {
+                    ($0.0, VendorLabels.category($0.0, using: i18n))
+                }, selected: $category)
+                chips([("", i18n.plan("Any status", "全部状态")), ("true", i18n.plan("Active", "已启用")),
+                       ("false", i18n.plan("Inactive", "已停用"))], selected: $activeFilter)
+            }
+            .padding(.horizontal, Theme.Space.lg)
+            .padding(.bottom, Theme.Space.sm)
+            .background(Theme.background)
+        } rows: {
+            if pages.scope != scope || !pages.loaded || (pages.loading && pages.items.isEmpty) {
+                LoadingView(label: i18n.t("common.loading"))
+            } else if let error = pages.errorMessage, pages.items.isEmpty {
+                RetryView(message: error) { Task { await pages.retry() } }
+            } else if pages.items.isEmpty {
+                EmptyStateView(text: i18n.plan("No vendors found.", "未找到供应商。"))
+            } else {
+                ForEach(pages.items) { vendor in
                     NavigationLink(value: AppRoute.vendorDetail(vendor.id)) {
                         VendorListRow(vendor: vendor)
                     }
                 }
-            } else {
-                LoadingView(label: "Loading...")
-            }
-        } footer: {
-            if let data, data.total > 0 {
-                PagedFooter(
-                    page: data.page,
-                    totalPages: totalPages,
-                    total: data.total,
-                    label: "vendors",
-                    singularLabel: "vendor",
-                    loading: loading
-                ) {
-                    page = max(1, data.page - 1)
-                    Task { await load() }
-                } onNext: {
-                    page = min(totalPages, data.page + 1)
-                    Task { await load() }
-                }
+                PagedListFooter(store: pages)
             }
         }
         .background(Theme.background)
         .toolbar {
-            if canManage {
+            if auth.has("vendors.manage") {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         editing = VendorEditorTarget(vendor: nil, id: UUID().uuidString)
@@ -116,39 +106,13 @@ struct VendorsListNativeView: View {
         .sheet(item: $editing) { target in
             VendorEditorView(vendor: target.vendor) {
                 editing = nil
-                page = 1
-                Task { await load() }
+                Task { await pages.reload(scope: scope) }
             }
         }
-        .task {
-            if data == nil { await load() }
+        .task(id: scope) { [scope] in
+            guard pages.scope != scope || !pages.loaded else { return }
+            await pages.reload(scope: scope, debounce: pages.scope?.search != scope.search && scope.search != nil)
         }
-    }
-
-    private var filters: some View {
-        VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            AppTextField(label: "Search", text: $q, placeholder: "Name, contact, email, phone")
-
-            chips([("", "All")] + VendorLabels.categories, selected: $category)
-            chips([("", "Any status"), ("true", "Active"), ("false", "Inactive")], selected: $activeFilter)
-
-            AdaptiveStack(spacing: Theme.Space.sm) {
-                SecondaryButton(title: "Reset") {
-                    q = ""
-                    category = ""
-                    activeFilter = ""
-                    page = 1
-                    Task { await load() }
-                }
-                PrimaryButton(title: "Search", loading: loading, disabled: loading) {
-                    page = 1
-                    Task { await load() }
-                }
-            }
-        }
-        .padding(Theme.Space.lg)
-        .background(Theme.background)
-        .overlay(Rectangle().frame(height: 1).foregroundStyle(Theme.border), alignment: .bottom)
     }
 
     private func chips(_ options: [(String, String)], selected: Binding<String>) -> some View {
@@ -157,12 +121,8 @@ struct VendorsListNativeView: View {
                 HStack(spacing: Theme.Space.sm) {
                     ForEach(options, id: \.0) { value, label in
                         CompactFilterChip(title: label, selected: selected.wrappedValue == value) {
-                            guard selected.wrappedValue != value else { return }
                             selected.wrappedValue = value
-                            page = 1
-                            Task { await load() }
-                        }
-                        .id(value)
+                        }.id(value)
                     }
                 }
             }
@@ -171,32 +131,10 @@ struct VendorsListNativeView: View {
             }
         }
     }
-
-    @MainActor
-    private func load() async {
-        requestID += 1
-        let request = requestID
-        loading = true
-        errorMessage = nil
-        do {
-            let result = try await VendorsAPI().list(
-                q: q.nilIfBlank,
-                category: category.nilIfBlank,
-                active: activeQuery,
-                page: page,
-                pageSize: pageSize
-            )
-            guard request == requestID else { return }
-            data = result
-        } catch {
-            guard request == requestID else { return }
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not load vendors."
-        }
-        loading = false
-    }
 }
 
 private struct VendorListRow: View {
+    @EnvironmentObject private var i18n: I18nStore
     let vendor: Vendor
 
     private var contactLine: String {
@@ -210,7 +148,8 @@ private struct VendorListRow: View {
 
     private var countsLine: String? {
         guard let counts = vendor.counts else { return nil }
-        return "Costs \(counts.costs) - Expenses \(counts.expenses) - Refunds \(counts.refunds)"
+        return i18n.plan("Costs \(counts.costs) · Expenses \(counts.expenses) · Refunds \(counts.refunds)",
+                         "成本 \(counts.costs) · 费用 \(counts.expenses) · 退款 \(counts.refunds)")
     }
 
     var body: some View {
@@ -224,7 +163,7 @@ private struct VendorListRow: View {
                 VendorStatusBadge(active: vendor.active)
             }
 
-            Text(VendorLabels.category(vendor.category))
+            Text(VendorLabels.category(vendor.category, using: i18n))
                 .font(.subheadline)
                 .foregroundStyle(Theme.muted)
 
@@ -245,10 +184,11 @@ private struct VendorListRow: View {
 }
 
 private struct VendorStatusBadge: View {
+    @EnvironmentObject private var i18n: I18nStore
     let active: Bool
 
     var body: some View {
-        Text(active ? "Active" : "Inactive")
+        Text(active ? i18n.plan("Active", "已启用") : i18n.plan("Inactive", "已停用"))
             .font(.caption2)
             .fontWeight(.bold)
             .padding(.horizontal, Theme.Space.sm)
@@ -377,7 +317,7 @@ struct VendorDetailNativeView: View {
                             .foregroundStyle(Theme.text)
                         VendorStatusBadge(active: vendor.active)
                     }
-                    Text(VendorLabels.category(vendor.category))
+                    Text(VendorLabels.category(vendor.category, using: i18n))
                         .font(.subheadline)
                         .foregroundStyle(Theme.muted)
                 }
@@ -851,6 +791,16 @@ private struct VendorRefundList: View {
 
 struct VendorEditorView: View {
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var auth: AuthStore
+    @EnvironmentObject private var i18n: I18nStore
+    @State private var accounts: [NewVendorBankDraft] = []
+    private var canAddBank: Bool {
+        !isEditing && auth.has("paymentapps.bank.manage") && auth.user?.isDemo != true
+    }
+    private var canSave: Bool {
+        guard !saving, auth.has("vendors.manage"), name.nilIfBlank != nil else { return false }
+        return accounts.isEmpty || (canAddBank && NewVendorBankDraft.validated(accounts) != nil)
+    }
 
     let vendor: VendorDetail?
     let onSaved: () -> Void
@@ -892,7 +842,7 @@ struct VendorEditorView: View {
                     Picker("Category", selection: $category) {
                         Text("Uncategorized").tag("")
                         ForEach(VendorLabels.categories, id: \.0) { option in
-                            Text(option.1).tag(option.0)
+                            Text(VendorLabels.category(option.0, using: i18n)).tag(option.0)
                         }
                     }
 
@@ -902,6 +852,8 @@ struct VendorEditorView: View {
                     AppTextField(label: "Address", text: $address, textContentType: .fullStreetAddress)
                     Toggle("Active", isOn: $active)
                 }
+
+                if canAddBank { NewVendorBanksSection(accounts: $accounts, vendor: name) }
 
                 Section("Notes") {
                     TextEditor(text: $notes)
@@ -916,10 +868,14 @@ struct VendorEditorView: View {
                     }
                 }
             }
+            .disabled(saving)
+            .interactiveDismissDisabled(saving)
+            .onChange(of: AppSessionIdentity(auth)) { dismiss() }
+            .onChange(of: canAddBank) { if !canAddBank { accounts = [] } }
             .navigationTitle(isEditing ? "Edit Vendor" : "New Vendor")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") { dismiss() }.disabled(saving)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -931,7 +887,7 @@ struct VendorEditorView: View {
                             Text("Save")
                         }
                     }
-                    .disabled(saving || name.nilIfBlank == nil)
+                    .disabled(!canSave)
                 }
             }
         }
@@ -939,7 +895,8 @@ struct VendorEditorView: View {
 
     @MainActor
     private func save() async {
-        guard let cleanName = name.nilIfBlank else { return }
+        guard canSave, let cleanName = name.nilIfBlank else { return }
+        let session = AppSessionIdentity(auth)
         saving = true
         errorMessage = nil
 
@@ -952,6 +909,7 @@ struct VendorEditorView: View {
             address: address.nilIfBlank,
             notes: notes.nilIfBlank,
             active: active,
+            bankAccounts: canAddBank ? NewVendorBankDraft.validated(accounts) : nil,
             encodeNulls: isEditing
         )
 
@@ -959,8 +917,9 @@ struct VendorEditorView: View {
             if let vendor {
                 _ = try await VendorsAPI().update(id: vendor.id, body: input)
             } else {
-                _ = try await VendorsAPI().create(input)
+                _ = try await VendorsAPI().create(input, server: session.server)
             }
+            guard session.isCurrent(auth) else { return }
             onSaved()
             dismiss()
         } catch {
@@ -1109,5 +1068,146 @@ struct VendorRefundEditorView: View {
         }
 
         saving = false
+    }
+}
+
+struct NewVendorBankDraft: Identifiable {
+    let id = UUID()
+    var label = ""
+    var beneficiary: String
+    var bankName = ""
+    var number = ""
+    var country = "US"
+    var currency = "USD"
+    var routing = ""
+    var swift = ""
+    var email = ""
+    var isDefault = false
+
+    var countryCode: String { country.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
+    var denomination: String { currency.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
+    var fingerprint: String { number.filter { !$0.isWhitespace && $0 != "-" } }
+
+    enum Issue { case required, number, duplicate, routing, swiftCode, email, length }
+    func issue(in accounts: [Self]) -> Issue? {
+        guard beneficiary.nilIfBlank != nil, bankName.nilIfBlank != nil,
+              Locale.Region.isoRegions.contains(where: { $0.identifier == countryCode }),
+              denomination.range(of: "^[A-Z]{3}$", options: .regularExpression) != nil else { return .required }
+        guard label.utf16.count <= 80, beneficiary.utf16.count <= 120, bankName.utf16.count <= 120,
+              number.utf16.count <= 64 else { return .length }
+        guard number.filter({ $0.isASCII && $0.isNumber }).count >= 4 else { return .number }
+        guard !accounts.contains(where: { $0.id != id && $0.fingerprint == fingerprint }) else { return .duplicate }
+        if countryCode == "US" {
+            guard routing.filter({ !$0.isWhitespace }).range(of: "^[0-9]{9}$", options: .regularExpression) != nil else { return .routing }
+        } else {
+            guard swift.filter({ !$0.isWhitespace }).uppercased()
+                .range(of: "^[A-Z0-9]{8}([A-Z0-9]{3})?$", options: .regularExpression) != nil else { return .swiftCode }
+        }
+        if let email = email.nilIfBlank, email.range(of: #"^[^\s@]+@[^\s@]+\.[^\s@]+$"#, options: .regularExpression) == nil {
+            return .email
+        }
+        return nil
+    }
+
+    static func validated(_ accounts: [Self]) -> [VendorBankAccountCreateInput]? {
+        guard (1...10).contains(accounts.count), accounts.allSatisfy({ $0.issue(in: accounts) == nil }) else { return nil }
+        let defaults = accounts.filter(\.isDefault).map(\.denomination)
+        guard Set(defaults).count == defaults.count else { return nil }
+        return accounts.map { row in
+            VendorBankAccountCreateInput(
+                label: row.label.nilIfBlank, beneficiaryName: row.beneficiary.nilIfBlank ?? "",
+                bankName: row.bankName.nilIfBlank ?? "", accountNumber: row.number.nilIfBlank ?? "",
+                bankCountry: row.countryCode, currency: row.denomination,
+                routingNumber: row.countryCode == "US" ? row.routing.filter { !$0.isWhitespace } : nil,
+                swift: row.countryCode == "US" ? nil : row.swift.filter { !$0.isWhitespace }.uppercased(),
+                bankAddress: nil, intermediaryBankName: nil, intermediarySwift: nil,
+                intermediaryAccount: nil, financeContactName: nil, financeContactEmail: row.email.nilIfBlank,
+                isDefault: row.isDefault, note: nil)
+        }
+    }
+
+    static func normalizeDefaults(_ rows: inout [Self], preferred: UUID? = nil) {
+        var defaults: [String: UUID] = [:]
+        for item in rows where defaults[item.denomination] == nil || item.isDefault {
+            defaults[item.denomination] = item.id
+        }
+        if let preferred, let row = rows.first(where: { $0.id == preferred }) {
+            defaults[row.denomination] = preferred
+        }
+        for index in rows.indices {
+            let selected = defaults[rows[index].denomination] == rows[index].id
+            rows[index].isDefault = selected
+        }
+    }
+}
+
+private struct NewVendorBanksSection: View {
+    @EnvironmentObject private var i18n: I18nStore
+    @Binding var accounts: [NewVendorBankDraft]
+    let vendor: String
+
+    var body: some View {
+        ForEach($accounts) { $row in
+            Section {
+                TextField(i18n.plan("Label (optional)", "标签（选填）"), text: $row.label)
+                TextField(i18n.plan("Beneficiary", "收款人"), text: $row.beneficiary)
+                TextField(i18n.plan("Bank name", "开户行"), text: $row.bankName)
+                TextField(i18n.plan("Account number", "银行账号"), text: $row.number)
+                    .privacySensitive().autocorrectionDisabled().textInputAutocapitalization(.characters)
+                TextField(i18n.plan("Country code (US, CN…)", "国家代码（US、CN 等）"), text: $row.country)
+                    .autocorrectionDisabled().textInputAutocapitalization(.characters)
+                TextField(i18n.plan("Currency (USD, CNY…)", "币种（USD、CNY 等）"), text: $row.currency)
+                    .autocorrectionDisabled().textInputAutocapitalization(.characters)
+                    .onChange(of: row.denomination) { NewVendorBankDraft.normalizeDefaults(&accounts) }
+                if row.countryCode == "US" {
+                    TextField(i18n.plan("Routing number", "银行路由号"), text: $row.routing).keyboardType(.numberPad)
+                } else {
+                    TextField("SWIFT", text: $row.swift).autocorrectionDisabled().textInputAutocapitalization(.characters)
+                }
+                TextField(i18n.plan("Finance email (optional)", "财务邮箱（选填）"), text: $row.email)
+                    .autocorrectionDisabled().textInputAutocapitalization(.never).keyboardType(.emailAddress)
+                Button {
+                    let preferred = row.id
+                    NewVendorBankDraft.normalizeDefaults(&accounts, preferred: preferred)
+                } label: {
+                    Label(i18n.plan("Default for \(row.denomination)", "\(row.denomination) 默认账户"),
+                          systemImage: row.isDefault ? "checkmark.circle.fill" : "circle")
+                }.disabled(row.isDefault)
+                Button(i18n.plan("Remove account", "移除账户"), role: .destructive) {
+                    let id = row.id
+                    accounts.removeAll { $0.id == id }
+                    NewVendorBankDraft.normalizeDefaults(&accounts)
+                }
+            } header: {
+                Text(i18n.plan("Bank account", "银行账户"))
+            } footer: {
+                if let issue = row.issue(in: accounts) {
+                    Text(message(issue)).foregroundStyle(issue == .required ? Theme.muted : Theme.danger)
+                }
+            }
+        }
+        Section {
+            Button {
+                accounts.append(NewVendorBankDraft(beneficiary: vendor))
+                NewVendorBankDraft.normalizeDefaults(&accounts)
+            } label: {
+                Label(i18n.plan("Add bank account", "添加银行账户"), systemImage: "plus.circle")
+            }.disabled(accounts.count >= 10)
+        } footer: {
+            Text(i18n.plan("Save up to ten accounts with this vendor.", "可与供应商资料一起保存最多十个银行账户。"))
+        }
+    }
+
+    private func message(_ issue: NewVendorBankDraft.Issue) -> String {
+        switch issue {
+        case .required: return i18n.plan("Enter a beneficiary, bank name, two-letter country and three-letter currency.",
+                                         "请填写收款人、银行名称、两位国家代码及三位币种代码。")
+        case .number: return i18n.plan("Enter an account number with at least four digits.", "账号需包含至少四位数字。")
+        case .duplicate: return i18n.plan("This account number is already listed.", "该账号已添加。")
+        case .routing: return i18n.plan("Enter a nine-digit routing number.", "请输入九位银行路由号。")
+        case .swiftCode: return i18n.plan("Enter an 8- or 11-character SWIFT code.", "请输入 8 或 11 位 SWIFT 代码。")
+        case .email: return i18n.plan("Check the finance email address.", "请核对财务邮箱地址。")
+        case .length: return i18n.plan("Check field lengths.", "请检查输入长度。")
+        }
     }
 }

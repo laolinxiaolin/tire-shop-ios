@@ -1,16 +1,40 @@
 # iOS ⇄ Web UI Feature Parity — Progress Tracker
 
-Goal: bring the native SwiftUI app (`TireShop/`) to feature parity with the web UI (`apps/web`).
-Backend (shared): `https://awstire.tail263731.ts.net/api`.
-Full plan: `~/.claude/plans/let-s-enrich-the-feature-vectorized-oasis.md`.
+## December 29, 2026
 
-**Status legend:** ⬜ not started · 🟨 in progress · ✅ done · ⏭️ deferred
+This pass compared controls and data within the [staff web console at 06ec87b](https://github.com/laolinxiaolin/tire-shop/tree/06ec87b3580898c76027146da4f5406889e20428/apps/web). The page count stayed at 79. Permissions and warehouse access determine which actions appear.
 
-**Web UI reference clone:** `…/scratchpad/web-repo` (ephemeral — re-clone
-`https://github.com/laolinxiaolin/tire-shop` if gone). Spec source: `apps/web/lib/api.ts` +
-`apps/web/app/<route>`.
+| Where to check | What to try |
+| --- | --- |
+| Inventory and SKU Management | Configure columns independently for each list. Inspect stock subtotals and select loaded rows. Edit item and product codes, notes, tire attributes and price tiers. Check the generated SKU preview on a new item. |
+| Accounting → Monthly Sales | Reorder, hide and restore fields. Check salesperson, fulfillment, FET, address and tax source. The column lists follow the web keys for all 23 report fields, 13 inventory fields and 21 SKU fields. |
+| Sales, Orders and Customer Relations | Select invoices and export lines, review fees and FET, request or perform a void, review partial handoffs and substitutions, edit follow-ups and interactions, and preview return values. |
+| Purchasing and Suppliers | Filter and export the register, review shipment details, receive multiple contract lines, correct receipts, and inspect voided bills separately from open costs. Check the supplier directory and bank details on a draft vendor. |
+| Payables, Receivables and Accounting | Apply store credit, review partial collections, inspect transfers and approval records, export cash accounts, and inspect FET sources and reversals. |
+| Replenishment | Save filters, inspect the captured SKU scope, compare planned and baseline daily projections, review allocations and sales evidence, and verify substitution direction before approval. Live status refresh checks the original warehouse and snapshot. |
+| Dashboard, More and Profile | Open notifications from the bell. Check unread counts and authorized links while the app is active. Review staff password generation and MFA recovery tools. |
 
----
+Run the route comparison below and the TireShop test scheme. The simulator coverage uses fixture responses, including populated catalog, report and column editor screens. The route comparison cannot detect every action within an existing page. Confirm saved preferences across devices, role-specific access, and external integrations on a configured test shop before release. The one-cent overpayment guard remains for older server versions.
+
+## December 28, 2026
+
+The baseline is [tire-shop at 06ec87b](https://github.com/laolinxiaolin/tire-shop/commit/06ec87b3580898c76027146da4f5406889e20428). Run `node scripts/verify-web-routes.mjs /path/to/tire-shop/apps/web` to compare the current web route list with the iOS entry points. This covers 79 pages, including 49 menu destinations, 28 additional screens or actions, and the privacy and support links in Profile. The app also has a Tap to Pay destination.
+
+| Area | Workflows added or extended |
+| --- | --- |
+| Storefront | Retail inquiries, pickup, order substitutions, storefront settings, visitor reports and contact directory |
+| Sales and CRM | Freight, delivery fees, tax previews and overrides, price tiers, line exports, customer duplicates and follow-ups |
+| Inventory | Workbook import, count worksheets, count entry, variance, approvals, posting, reversal and draft deletion |
+| Purchasing | Suppliers, replenishment settings, run review, backtests, substitutions, warehouse access, order contracts, receipt corrections, SKU and batch links |
+| Payments and returns | Invoice history, manual reversal approvals, card refunds, reader checks, return and exchange posting, warranty claims and supplier payments |
+| Accounting | Period closing and reopening, warehouse performance, Stripe clearing, FET ledger and sources, statements and supporting documents |
+| Administration | Profile, password rotation, email and authenticator MFA, recovery codes, QR upload links, tax data and approval history |
+
+**Verification scope**. The route check detects changes to the page list. XCTest covers selected workflows using local data, including outer, unfolded and shared-window sizes on iPhone Duo. Compare each changed page's controls, permissions and API payloads when updating the baseline. Advanced replenishment settings include a JSON editor for complex records. Live server writes, external payment processing, camera capture and physical printing require separate integration checks.
+
+## Earlier implementation notes
+
+The dated notes below describe earlier versions. The December comparison above supersedes older limitations.
 
 ## How to add a module (repeatable pattern)
 1. `TireShop/Destinations.swift` → flip `isBuilt: true` on the destination key.
@@ -20,12 +44,12 @@ Full plan: `~/.claude/plans/let-s-enrich-the-feature-vectorized-oasis.md`.
 4. `TireShop/Models.swift` → add `Codable` structs mirroring `apps/web/lib/api.ts`.
 5. UI from `SharedViews.swift` (`AsyncContentView`, `StatGrid`, `RowLine`, `AppTextField`,
    `PrimaryButton`) + `NativeComponents.swift` (`FilterChips`, `PaymentSheetNativeView`).
-6. i18n keys → `TireShop/I18nMessages.swift` (EN + zh-CN).
+6. Edit `localization/messages.json`, then regenerate with `node scripts/generate-i18n-swift.mjs`.
 
 ---
 
 ## Phase 0 — Tooling fixes (do first)
-- ✅ `generate-i18n-swift.mjs` — NOT fixed; feature screens use plain strings (not i18n keys), so the broken generator isn't a blocker. New screens follow the plain-string convention.
+- ✅ Verify generated translations with `node scripts/generate-i18n-swift.mjs --check`.
 - ✅ Fixed `scripts/generate-xcodeproj.mjs` paths. This script hand-writes `project.pbxproj` with an explicit file list — **must rerun after adding any .swift file**.
 - ✅ Rewrote `scripts/verify-swift-conversion.mjs` — dropped obsolete RN-source comparisons (src/ gone); kept braces/forced-cast/built-destination/pbxproj checks.
 - ✅ Confirmed the committed pbxproj is the real build input. Loop each change: `node scripts/generate-xcodeproj.mjs && node scripts/verify-swift-conversion.mjs`.
@@ -42,7 +66,7 @@ Full plan: `~/.claude/plans/let-s-enrich-the-feature-vectorized-oasis.md`.
 - ✅ **Employees** — `EmployeesListNativeView` + `EmployeeDetailNativeView` + `EmployeeEditorView` (search/status filter, create/edit, linked user picker for admins, commission summary, recent commission links, payout history, pay-out action). Models `Employee`/`CommissionPayout` + `EmployeesAPI`.
 - ✅ **Vendors** — `VendorsListNativeView` + `VendorDetailNativeView` + `VendorEditorView` + `VendorRefundEditorView` (search/category/status filters, create/edit/deactivate, detail summary, recent costs/expenses/refunds, refund record/reverse). Models `Vendor`/`VendorDetail`/refund rows + `VendorsAPI`.
 
-> Naming flag: web `tiers/` = **Price Tiers**, NOT Tire Attributes → surface in Customer Account tab (Phase B), not a top-level module.
+> Price Tiers is available from the menu. Tire Attributes is a separate destination.
 
 ## Phase B — Admin edit/action flows (read-only → CRUD)
 (✱ = endpoints already in `Services.swift`, UI only)
@@ -65,10 +89,10 @@ Full plan: `~/.claude/plans/let-s-enrich-the-feature-vectorized-oasis.md`.
 ## Phase D — Payments & invoices
 - ✅ **Invoice PDF** — `SaleDetailNativeView` invoice section "View invoice PDF" downloads via `InvoicesAPI.downloadPDF` ✱ and previews with shared `QuickLookSheet` (moved to `SharedViews.swift` + `PreviewFile`). Also "Print invoice" via `DocumentPrinter` (`UIPrintInteractionController` AirPrint sheet).
 - ✅ **Invoice email** — `InvoiceEmailView` modal via `InvoicesAPI.email` ✱ (optional recipient, defaults to customer email; gated on `sales.manage`).
-- ⬜ **Quote PDF/email** — NEW `/sales/:id/quote-pdf`, `/sales/:id/quote-email`
-- ⬜ **Payment reverse/refund** ✱ — `PaymentsAPI.reverse` (manual) / `refundProcessor` (card) buttons, gated `payments.reverse`
-- ⬜ **Pay-link** — NEW `POST /invoices/:id/payment-link {email}` → share hosted Checkout URL
-- ⏭️ **Stripe Terminal Tap-to-Pay** — heaviest; needs StripeTerminal SPM dep in `project.yml` + entitlement + on-device collect/confirm. Do LAST.
+- ✅ **Quote PDF and email** — preview, print, share or email a saved quote.
+- ✅ **Payment reversal and refund** — review invoice payments, request a manual reversal, or issue an authorized refund to the original card.
+- ✅ **Payment links** — create and share a hosted checkout link from an invoice.
+- ✅ **Stripe Terminal Tap to Pay** — in-person collection uses the Stripe Terminal SDK on a supported device.
 
 ## Backend follow-up — PR #355 multi-warehouse parity
 - ✅ **Warehouses** — list/create/edit, set default, deactivate/reactivate, permission gating, and user home/storefront warehouse settings.
@@ -81,10 +105,10 @@ Full plan: `~/.claude/plans/let-s-enrich-the-feature-vectorized-oasis.md`.
 ## Verification each phase
 1. `node scripts/verify-swift-conversion.mjs` + `node scripts/generate-xcodeproj.mjs` (after Phase 0 path fixes).
 2. Diff each screen's endpoints/fields against `apps/web/lib/api.ts` + the web page.
-3. Build in Xcode (iOS 17+ sim), smoke-test vs live backend.
+3. Build and test the TireShop scheme in Xcode, then check integrations in a test environment.
 4. Permission gating matches web (`auth.has(...)` / `canActOrRequest`).
 
-> Current Mac verification used iPhone 17 simulator because iPhone 16 is not installed.
+> The December 28 checks use the iPhone Duo simulator on iOS 27.3.
 
 ---
 

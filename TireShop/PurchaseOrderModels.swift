@@ -127,10 +127,12 @@ struct PurchaseOrder: Codable, Identifiable, Equatable {
     let paymentTerms: String?
     let notes: String?
     let orderedAt: String?
+    let archivedAt: String?
     let version: Int
     let createdAt: String
     let updatedAt: String
     let summary: PurchaseOrderSummary
+    let execution: PurchaseExecution?
     let containers: [PurchaseOrderContainer]
     let attachments: [PurchaseOrderAttachment]?
     let auditHistory: [PurchaseOrderAuditEntry]?
@@ -138,7 +140,7 @@ struct PurchaseOrder: Codable, Identifiable, Equatable {
     enum CodingKeys: String, CodingKey {
         case id, ref, supplierId, supplier, supplierReference, plannedContainerCount
         case agreedGoodsAmount, paymentTerms, notes, orderedAt, version, createdAt, updatedAt
-        case summary, containers, attachments, auditHistory
+        case summary, execution, containers, attachments, auditHistory, archivedAt
     }
 
     init(from decoder: Decoder) throws {
@@ -160,10 +162,12 @@ struct PurchaseOrder: Codable, Identifiable, Equatable {
         paymentTerms = try values.decodeIfPresent(String.self, forKey: .paymentTerms)
         notes = try values.decodeIfPresent(String.self, forKey: .notes)
         orderedAt = try values.decodeIfPresent(String.self, forKey: .orderedAt)
+        archivedAt = try values.decodeIfPresent(String.self, forKey: .archivedAt)
         version = try values.decode(Int.self, forKey: .version)
         createdAt = try values.decode(String.self, forKey: .createdAt)
         updatedAt = try values.decode(String.self, forKey: .updatedAt)
         summary = try values.decode(PurchaseOrderSummary.self, forKey: .summary)
+        execution = try values.decodeIfPresent(PurchaseExecution.self, forKey: .execution)
         containers = try values.decode([PurchaseOrderContainer].self, forKey: .containers)
         attachments = try values.decodeIfPresent([PurchaseOrderAttachment].self, forKey: .attachments)
         auditHistory = try values.decodeIfPresent([PurchaseOrderAuditEntry].self, forKey: .auditHistory)

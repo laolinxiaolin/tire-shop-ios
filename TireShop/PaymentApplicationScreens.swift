@@ -745,7 +745,7 @@ struct PaymentApplicationDetailNativeView: View {
     }
     private var canPay: Bool { auth.has("paymentapps.pay") }
     private var canRegister: Bool { canPay && auth.has("payables.pay") }
-    private var canSend: Bool { auth.has("paymentapps.send") }
+    private var canSend: Bool { auth.has("paymentapps.send") && auth.user?.isDemo != true }
     private var canVoid: Bool { auth.has("paymentapps.void") }
 
     var body: some View {
@@ -796,11 +796,10 @@ struct PaymentApplicationDetailNativeView: View {
                 }
             }
         }
-        .sheet(isPresented: $emailPresented) {
-            if let application {
+        .sheet(isPresented: $emailPresented, onDismiss: { Task { await load() } }) {
+            if let application, canSend {
                 PaymentApplicationEmailSheet(application: application) {
                     emailPresented = false
-                    Task { await load() }
                 }
             }
         }
@@ -998,20 +997,8 @@ struct PaymentApplicationDetailNativeView: View {
                     }
                 }
 
-                PaymentApplicationInfoCard(title: "Payee bank", systemImage: "building.columns") {
-                    if application.bank.bankName == nil {
-                        Text("Bank details are selected and frozen when the draft is submitted.")
-                            .font(.subheadline)
-                            .foregroundStyle(Theme.muted)
-                    } else {
-                        paymentApplicationInfoRow("Beneficiary", application.bank.beneficiaryName ?? "—")
-                        paymentApplicationInfoRow("Bank", application.bank.bankName ?? "—")
-                        paymentApplicationInfoRow("Account", application.bank.accountNumber ?? application.bank.accountMasked ?? "—")
-                        paymentApplicationInfoRow("Routing", application.bank.routingNumber ?? "—")
-                        paymentApplicationInfoRow("SWIFT", application.bank.swift ?? "—")
-                        paymentApplicationInfoRow("Finance email", application.bank.financeEmail ?? "—")
-                    }
-                }
+                PaymentApplicationBankCard(bank: application.bank)
+                    .id(application.id)
 
                 SectionHeader("Bills")
                 VStack(spacing: 0) {
@@ -1090,6 +1077,10 @@ struct PaymentApplicationDetailNativeView: View {
             }
 
             if canChangeAttachments(application) {
+                RemoteUploadButton(target: .application, recordID: application.id, onAttached: { _ in
+                    Task { await load() }
+                })
+                .disabled(actionLoading || preparingAttachment || pendingAttachment != nil)
                 Button(i18n.t("pa.fromPurchasing")) { relatedDocumentsPresented = true }
                     .disabled(actionLoading || preparingAttachment || pendingAttachment != nil)
                 Text(i18n.t("pa.copyEvidenceNote"))
@@ -1407,7 +1398,96 @@ private func paymentApplicationInfoRow(_ label: String, _ value: String) -> some
     }
 }
 
+enum BankAccountPresentation {
+    static func number(_ full: String?, mask: String?, canView: Bool, revealed: Bool) -> String? {
+        if canView, revealed, let number = full?.nilIfBlank { return number }
+        guard let mask = mask?.nilIfBlank else { return full?.nilIfBlank == nil ? nil : "****" }
+        // Never expose a malformed unmasked value in the fallback field.
+        guard mask.hasPrefix("****"), mask.count <= 8 else { return "****" }
+        return mask
+    }
+
+    static func mayClear(_ account: VendorBankAccount?, canView: Bool) -> Bool {
+        canView && account?.intermediaryAccount?.nilIfBlank != nil
+    }
+}
+
+private struct BankDisclosureButton: View {
+    @EnvironmentObject private var lang: I18nStore
+    @Environment(\.scenePhase) private var phase
+    @Binding var revealed: Bool
+
+    var body: some View {
+        Button { revealed.toggle() } label: {
+            Label(revealed ? lang.accounting("Hide account numbers", "隐藏完整账号")
+                           : lang.accounting("Show full account numbers", "显示完整账号"),
+                  systemImage: revealed ? "eye.slash" : "eye")
+                .font(.subheadline.weight(.semibold))
+        }
+        .onChange(of: phase) { if phase != .active { revealed = false } }
+        .onDisappear { revealed = false }
+    }
+}
+
+private struct PaymentApplicationBankCard: View {
+    @EnvironmentObject private var auth: AuthStore
+    @EnvironmentObject private var lang: I18nStore
+    @State private var revealed = false
+    let bank: PaymentApplicationBankSnapshot
+
+    private var canView: Bool { auth.has("paymentapps.bank.view") }
+
+    var body: some View {
+        PaymentApplicationInfoCard(title: lang.accounting("Payee bank", "收款银行"), systemImage: "building.columns") {
+            if bank.bankName == nil && bank.beneficiaryName == nil {
+                Text("Bank details are selected and frozen when the draft is submitted.")
+                    .font(.subheadline).foregroundStyle(Theme.muted)
+            } else {
+                if canView && (bank.accountNumber != nil || bank.intermediaryAccount != nil) {
+                    BankDisclosureButton(revealed: $revealed)
+                }
+                row("Beneficiary", "收款人", bank.beneficiaryName)
+                row("Bank", "银行", bank.bankName)
+                row("Account", "银行账号", number(bank.accountNumber, bank.accountMasked))
+                    .privacySensitive()
+                row("Country", "国家", bank.bankCountry)
+                row("Routing", "路由号码", bank.routingNumber)
+                row("SWIFT", "SWIFT", bank.swift)
+                row("Bank address", "银行地址", bank.bankAddress)
+                row("Intermediary bank", "中转银行", bank.intermediary)
+                row("Intermediary account", "中转银行账号", number(bank.intermediaryAccount, bank.intermediaryAccountMasked))
+                    .privacySensitive()
+                row("Finance email", "财务邮箱", bank.financeEmail)
+                if let date = bank.snapshotAt {
+                    row("Frozen at submission", "提交时锁定", AppFormat.dateTime(date))
+                }
+            }
+        }
+    }
+
+    private func number(_ full: String?, _ mask: String?) -> String? {
+        BankAccountPresentation.number(full, mask: mask, canView: canView, revealed: revealed)
+    }
+
+    @ViewBuilder
+    private func row(_ label: String, _ chinese: String, _ value: String?) -> some View {
+        if let value = value?.nilIfBlank { paymentApplicationInfoRow(lang.accounting(label, chinese), value) }
+    }
+}
+
+extension PaymentApplicationLine {
+    // A blank description is part of the signed document. A later bill edit
+    // must never change what an approver sees here or on the PDF.
+    var documentDescription: String { description?.nilIfBlank ?? paymentApplicationLabel(category) }
+    var documentReference: String {
+        let company = companyRef?.nilIfBlank ?? String(containerCostId.prefix(8))
+        let references: [String?] = [company, purchaseOrderRef, poReference, vendorRef]
+        return references.compactMap { $0?.nilIfBlank }.joined(separator: " · ")
+    }
+}
+
 private struct PaymentApplicationLineRow: View {
+    @EnvironmentObject private var lang: I18nStore
     let line: PaymentApplicationLine
     let currency: String
 
@@ -1415,9 +1495,9 @@ private struct PaymentApplicationLineRow: View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
             AdaptiveStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(line.description?.nilIfBlank ?? line.cost.description?.nilIfBlank ?? paymentApplicationLabel(line.category))
+                    Text(line.documentDescription)
                         .font(.subheadline.weight(.semibold))
-                    Text([line.companyRef, line.purchaseOrderRef, line.poReference, line.vendorRef].compactMap { $0?.nilIfBlank }.joined(separator: " · "))
+                    Text(line.documentReference)
                         .font(.caption)
                         .foregroundStyle(Theme.muted)
                 }
@@ -1425,6 +1505,8 @@ private struct PaymentApplicationLineRow: View {
                 Text(paymentApplicationMoney(line.amount, currency: currency))
                     .font(.subheadline.weight(.semibold))
             }
+            paymentApplicationInfoRow(lang.accounting("Bill amount", "账单金额"),
+                                      paymentApplicationMoney(line.billAmount, currency: currency))
             if line.paidAmount > 0 {
                 ProgressView(value: min(1, line.paidAmount / max(line.amount, 0.01)))
                     .tint(Theme.success)
@@ -1567,6 +1649,12 @@ private struct PaymentApplicationPaymentSheet: View {
                         filenamePrefix: "Payment proof",
                         allowedContentTypes: paymentApplicationUploadTypes
                     )
+                    RemoteUploadButton(target: .proof, recordID: application.id, onProof: { document in
+                        guard !saving else { return }
+                        proof = document
+                        errorMessage = nil
+                    })
+                    .disabled(preparingProof || saving)
                 } header: {
                     Text("Payment proof")
                 } footer: {
@@ -1692,7 +1780,26 @@ private struct PaymentApplicationEmailSheet: View {
     @State private var variant = "application"
     @State private var subject = ""
     @State private var message = ""
-    @State private var selectedDocumentIDs = Set<String>()
+    @State private var selectedDocumentIDs: [String] = []
+    @State private var documents: [PaymentApplicationEmailDocument] = []
+    @State private var truncated = false
+    @State private var preparing = false
+    @State private var updatingDocuments = false
+    @State private var awaitingRefreshIDs: [String] = []
+    @EnvironmentObject private var lang: I18nStore
+
+    private var canSend: Bool {
+        auth.has("paymentapps.view") && auth.has("paymentapps.send") && auth.user?.isDemo != true
+    }
+    private var busy: Bool { saving || preparing || updatingDocuments }
+    private var selectedSize: Int {
+        documents.filter { selectedDocumentIDs.contains($0.id) }.reduce(0) { $0 + $1.sizeBytes }
+    }
+    private var overBudget: Bool { selectedSize > (preview?.maxAttachmentBytes ?? Int.max) }
+    private var canUpload: Bool {
+        canSend && auth.has("paymentapps.manage") && preview?.documents != nil
+    }
+
     @State private var loading = true
     @State private var saving = false
     @State private var errorMessage: String?
@@ -1722,8 +1829,9 @@ private struct PaymentApplicationEmailSheet: View {
                                 .lineLimit(5...12)
                         }
 
-                        if let documents = preview?.documents, !documents.isEmpty {
+                        if preview?.documents != nil {
                             Section {
+                                documentActions
                                 ForEach(documents) { document in
                                     Button { toggle(document.id) } label: {
                                         HStack {
@@ -1737,6 +1845,7 @@ private struct PaymentApplicationEmailSheet: View {
                                             }
                                         }
                                     }
+                                    .disabled(busy || (!selectedDocumentIDs.contains(document.id) && selectedDocumentIDs.count >= (preview?.maxAttachments ?? 20)))
                                 }
                             } header: {
                                 Text("Supporting documents")
@@ -1745,7 +1854,7 @@ private struct PaymentApplicationEmailSheet: View {
                             }
                         }
 
-                        if preview?.documentsTruncated == true {
+                        if truncated {
                             Text("Only the newest supporting documents are shown.")
                                 .font(.caption)
                                 .foregroundStyle(.orange)
@@ -1760,15 +1869,15 @@ private struct PaymentApplicationEmailSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }.disabled(saving)
+                    Button("Cancel") { dismiss() }.disabled(busy)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(saving ? "Sending..." : "Send") { Task { await send() } }
-                        .disabled(saving || loading)
+                        .disabled(busy || loading || !canSend || preview == nil || overBudget || !awaitingRefreshIDs.isEmpty)
                 }
             }
         }
-        .interactiveDismissDisabled(saving)
+        .interactiveDismissDisabled(busy)
         .task { await loadPreview() }
     }
 
@@ -1786,7 +1895,10 @@ private struct PaymentApplicationEmailSheet: View {
             variant = result.variant
             subject = result.subject
             message = result.body
-            selectedDocumentIDs = selectedDocumentIDs.intersection(Set((result.documents ?? []).map(\.id)))
+            documents = result.documents ?? []
+            truncated = result.documentsTruncated == true
+            let visibleIDs = Set(documents.map(\.id))
+            selectedDocumentIDs.removeAll { !visibleIDs.contains($0) }
             errorMessage = nil
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not prepare the email."
@@ -1794,26 +1906,99 @@ private struct PaymentApplicationEmailSheet: View {
         loading = false
     }
 
+    @ViewBuilder private var documentActions: some View {
+        if canUpload {
+            DocumentUploadSourcePicker(
+                disabled: busy || !awaitingRefreshIDs.isEmpty,
+                preparing: $preparing,
+                onPrepared: { file in Task { await updateDocuments(upload: file) } },
+                onError: { errorMessage = $0 },
+                titleKey: "pa.uploadAttachment",
+                filenamePrefix: "Payment application document",
+                allowedContentTypes: paymentApplicationUploadTypes
+            )
+            RemoteUploadButton(target: .application, recordID: application.id, onAttached: { ids in
+                guard canUpload, !busy else { return }
+                awaitingRefreshIDs = ids
+                Task { await updateDocuments(upload: nil) }
+            })
+            .disabled(busy || !awaitingRefreshIDs.isEmpty)
+            Text(lang.accounting("New uploads stay on the application even if you cancel this email.", "取消邮件后，新上传的文件仍会保留在付款申请中。"))
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        Button {
+            Task { await updateDocuments(upload: nil) }
+        } label: {
+            Label(lang.accounting("Refresh documents", "刷新附件"), systemImage: "arrow.clockwise")
+        }.disabled(busy)
+        if updatingDocuments { ProgressView() }
+        if let preview {
+            let size = ByteCountFormatter.string(fromByteCount: Int64(selectedSize), countStyle: .file)
+            let limit = preview.maxAttachmentBytes.map { ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) }
+            Text("\(selectedDocumentIDs.count) / \(preview.maxAttachments ?? 20) · " + [size, limit].compactMap { $0 }.joined(separator: " / "))
+                .font(.caption).foregroundColor(overBudget ? .red : .secondary)
+            if overBudget { Text(lang.accounting("Remove an attachment to fit the email size limit.", "请减少附件，避免超过邮件大小限制。")).foregroundStyle(.red) }
+        }
+    }
+
+    @MainActor private func updateDocuments(upload: DocumentUploadDraft?) async {
+        guard canSend, !saving, !updatingDocuments, upload == nil || canUpload else { return }
+        let identity = AppSessionIdentity(auth)
+        updatingDocuments = true
+        errorMessage = nil
+        defer { updatingDocuments = false }
+        do {
+            if let upload {
+                defer { withExtendedLifetime(upload) {} }
+                let created = try await PaymentApplicationsAPI().uploadAttachment(
+                    id: application.id, fileURL: upload.url, fileName: upload.filename, mimeType: upload.mimeType
+                )
+                guard identity.isCurrent(auth), canSend else { return }
+                awaitingRefreshIDs = [created.id]
+            }
+            let response: AccountingEmailDocuments = try await APIClient.shared.request(
+                "/payment-applications", pathSegments: [application.id, "email-documents"],
+                cachePolicy: .reloadIgnoringLocalCacheData
+            )
+            guard identity.isCurrent(auth), canSend else { return }
+            let ids = Set(response.documents.map(\.id))
+            let removed = selectedDocumentIDs.contains { !ids.contains($0) }
+            selectedDocumentIDs.removeAll { !ids.contains($0) }
+            documents = response.documents
+            truncated = response.truncated
+            if removed { errorMessage = lang.accounting("A selected file is no longer available. Review the attachments.", "部分附件已不可用，请检查选择。") }
+            for id in awaitingRefreshIDs where !selectedDocumentIDs.contains(id) {
+                if ids.contains(id), selectedDocumentIDs.count < (preview?.maxAttachments ?? 20) {
+                    selectedDocumentIDs.append(id)
+                } else {
+                    errorMessage = lang.accounting("The file was saved to the application. Select it separately for this email.", "文件已保存在申请中，请另行选择邮件附件。")
+                }
+            }
+            awaitingRefreshIDs.removeAll()
+        } catch {
+            if identity.isCurrent(auth) {
+                errorMessage = (awaitingRefreshIDs.isEmpty ? "" : lang.accounting("File uploaded. Refresh the document list. ", "已上传文件，请刷新附件列表。")) + error.localizedDescription
+            }
+        }
+    }
+
     private func toggle(_ id: String) {
         if selectedDocumentIDs.contains(id) {
-            selectedDocumentIDs.remove(id)
+            selectedDocumentIDs.removeAll { $0 == id }
         } else if selectedDocumentIDs.count < (preview?.maxAttachments ?? 20) {
-            selectedDocumentIDs.insert(id)
+            selectedDocumentIDs.append(id)
         }
     }
 
     @MainActor
     private func send() async {
+        guard !busy, canSend, preview != nil, !overBudget, awaitingRefreshIDs.isEmpty else { return }
         guard to.nilIfBlank != nil else { errorMessage = "Enter the payee's email address."; return }
         guard let subject = subject.nilIfBlank else { errorMessage = "Enter an email subject."; return }
         guard let message = message.nilIfBlank else { errorMessage = "Enter an email message."; return }
         saving = true
         do {
-            let attachmentIds = selectedDocumentIDs.isEmpty
-                ? nil
-                : (preview?.documents ?? [])
-                    .filter { selectedDocumentIDs.contains($0.id) }
-                    .map(\.id)
+            let attachmentIds = selectedDocumentIDs.isEmpty ? nil : selectedDocumentIDs
             let fingerprint = PaymentApplicationEmailFingerprint(
                 to: to.nilIfBlank,
                 cc: cc.nilIfBlank,
@@ -1890,9 +2075,12 @@ private struct PaymentApplicationEmailFingerprint: Codable {
 
 struct VendorBankAccountsSection: View {
     @EnvironmentObject private var auth: AuthStore
+    @EnvironmentObject private var lang: I18nStore
 
     let vendorId: String
 
+    @State private var revealed = false
+    @State private var loadID = UUID()
     @State private var accounts: [VendorBankAccount] = []
     @State private var loaded = false
     @State private var busy = false
@@ -1901,26 +2089,35 @@ struct VendorBankAccountsSection: View {
     @State private var deactivateTarget: VendorBankAccount?
 
     private var canManage: Bool { auth.has("paymentapps.bank.manage") }
+    private var canView: Bool { auth.has("paymentapps.bank.view") }
+
+    private func number(_ full: String?, _ mask: String?) -> String? {
+        BankAccountPresentation.number(full, mask: mask, canView: canView, revealed: revealed)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             AdaptiveStack {
-                SectionHeader("Pay to")
+                SectionHeader(lang.accounting("Bank accounts", "银行账户"))
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if canManage {
                     Button { editing = VendorBankAccountEditorTarget(account: nil) } label: {
                         Label("Add account", systemImage: "plus")
                     }
                     .font(.subheadline.weight(.semibold))
-                    .disabled(busy)
+                    .disabled(!loaded || busy)
                 }
+            }
+
+            if canView && accounts.contains(where: { $0.accountNumber != nil || $0.intermediaryAccount != nil }) {
+                BankDisclosureButton(revealed: $revealed)
             }
 
             if !loaded {
                 HStack { ProgressView(); Text("Loading bank accounts...") }
                     .font(.subheadline)
                     .foregroundStyle(Theme.muted)
-            } else if accounts.isEmpty {
+            } else if accounts.isEmpty && errorMessage == nil {
                 Text(canManage
                     ? "Add an active bank account before creating a payment application for this payee."
                     : "No bank accounts are on file.")
@@ -1928,66 +2125,26 @@ struct VendorBankAccountsSection: View {
                     .foregroundStyle(Theme.muted)
             }
 
-            ForEach(accounts) { account in
-                Button { editing = VendorBankAccountEditorTarget(account: account) } label: {
-                    AdaptiveStack(alignment: .top, spacing: Theme.Space.md) {
-                        Image(systemName: "building.columns")
-                            .foregroundStyle(account.active ? Theme.primary : Theme.muted)
-                            .frame(minWidth: 24)
-                        VStack(alignment: .leading, spacing: 3) {
-                            AdaptiveStack {
-                                Text(account.label?.nilIfBlank ?? account.bankName)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(Theme.text)
-                                if account.isDefault {
-                                    Text("DEFAULT")
-                                        .font(.caption2.weight(.bold))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .foregroundStyle(Theme.primary)
-                                        .background(Theme.primary.opacity(0.1))
-                                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-                                }
-                            }
-                            Text("\(account.beneficiaryName) · \(account.accountMasked)")
-                                .font(.caption)
-                                .foregroundStyle(Theme.muted)
-                            Text("\(account.currency) · \(account.bankCountry ?? "—")\(account.swift.map { " · SWIFT \($0)" } ?? "")")
-                                .font(.caption2)
-                                .foregroundStyle(Theme.muted)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        if !account.active {
-                            Text("INACTIVE")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(Theme.muted)
-                        }
-                    }
-                    .padding(Theme.Space.md)
-                    .background(Theme.card)
-                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
-                    .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm).stroke(Theme.border))
-                }
-                .buttonStyle(.plain)
-                .disabled(!canManage)
-                .contextMenu {
-                    if canManage && account.active && !account.isDefault {
-                        Button("Make default") { Task { await setDefault(account) } }
-                    }
-                    if canManage && account.active {
-                        Button("Deactivate", role: .destructive) { deactivateTarget = account }
-                    }
-                }
-                .opacity(account.active ? 1 : 0.55)
-            }
+            ForEach(accounts) { account in accountRow(account) }
 
             if let errorMessage {
                 Text(errorMessage)
                     .font(.subheadline)
                     .foregroundStyle(Theme.danger)
+                Button(lang.t("common.retry")) { Task { await load() } }
+                    .disabled(busy)
             }
         }
-        .task { if !loaded { await load() } }
+        .task(id: vendorId) {
+            loaded = false
+            accounts = []
+            revealed = false
+            editing = nil
+            deactivateTarget = nil
+            await load()
+        }
+        .onChange(of: canView) { revealed = false }
+        .onChange(of: canManage) { editing = nil; deactivateTarget = nil }
         .sheet(item: $editing) { target in
             VendorBankAccountEditor(vendorId: vendorId, account: target.account) {
                 editing = nil
@@ -1997,20 +2154,95 @@ struct VendorBankAccountsSection: View {
         .alert("Deactivate bank account?", isPresented: Binding(
             get: { deactivateTarget != nil },
             set: { if !$0 { deactivateTarget = nil } }
-        )) {
+        ), presenting: deactivateTarget) { account in
             Button("Cancel", role: .cancel) { deactivateTarget = nil }
-            Button("Deactivate", role: .destructive) { Task { await deactivate() } }
-        } message: {
+            Button("Deactivate", role: .destructive) { Task { await deactivate(account) } }
+        } message: { _ in
             Text("Existing payment applications keep their frozen bank snapshot. New applications cannot select this account.")
         }
     }
 
+    private func accountRow(_ account: VendorBankAccount) -> some View {
+        HStack(alignment: .top, spacing: Theme.Space.sm) {
+            Button { editing = VendorBankAccountEditorTarget(account: account) } label: {
+                AdaptiveStack(alignment: .top, spacing: Theme.Space.md) {
+                    Image(systemName: "building.columns")
+                        .foregroundStyle(account.active ? Theme.primary : Theme.muted)
+                        .frame(minWidth: 24)
+                    VStack(alignment: .leading, spacing: 3) {
+                        AdaptiveStack {
+                            Text(account.label?.nilIfBlank ?? account.bankName)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Theme.text)
+                            if account.isDefault {
+                                Text("DEFAULT")
+                                    .font(.caption2.weight(.bold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .foregroundStyle(Theme.primary)
+                                    .background(Theme.primary.opacity(0.1))
+                                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
+                            }
+                        }
+                        Text("\(account.beneficiaryName) · \(number(account.accountNumber, account.accountMasked) ?? "—")")
+                            .font(.caption)
+                            .foregroundStyle(Theme.muted)
+                            .privacySensitive()
+                        if let intermediary = number(account.intermediaryAccount, account.intermediaryAccountMasked) {
+                            Text(lang.accounting("Intermediary account", "中转银行账号") + " · " + intermediary)
+                                .font(.caption).foregroundStyle(Theme.muted)
+                                .privacySensitive()
+                        }
+                        Text("\(account.currency) · \(account.bankCountry ?? "—")\(account.swift.map { " · SWIFT \($0)" } ?? "")")
+                            .font(.caption2)
+                            .foregroundStyle(Theme.muted)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if !account.active {
+                        Text("INACTIVE")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(Theme.muted)
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(!canManage || !account.active || busy)
+            if canManage && account.active {
+                Menu {
+                    Button { editing = VendorBankAccountEditorTarget(account: account) } label: {
+                        Label(lang.accounting("Edit", "编辑"), systemImage: "pencil")
+                    }
+                    if !account.isDefault {
+                        Button("Make default") { Task { await setDefault(account) } }
+                    }
+                    Button("Deactivate", role: .destructive) { deactivateTarget = account }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .accessibilityLabel(lang.t("common.actions") + " · " + (account.label?.nilIfBlank ?? account.bankName))
+                .disabled(busy)
+            }
+        }
+        .padding(Theme.Space.md)
+        .background(Theme.card)
+        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
+        .overlay(RoundedRectangle(cornerRadius: Theme.Radius.sm).stroke(Theme.border))
+        .opacity(account.active ? 1 : 0.55)
+    }
+
     @MainActor
     private func load() async {
+        let session = AppSessionIdentity(auth)
+        let request = UUID()
+        loadID = request
         do {
-            accounts = try await VendorBankAccountsAPI().list(vendorId: vendorId)
+            let rows = try await VendorBankAccountsAPI().list(vendorId: vendorId)
+            guard loadID == request, !Task.isCancelled, session.isCurrent(auth) else { return }
+            accounts = rows
             errorMessage = nil
         } catch {
+            guard loadID == request, !Task.isCancelled, session.isCurrent(auth) else { return }
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not load bank accounts."
         }
         loaded = true
@@ -2018,6 +2250,7 @@ struct VendorBankAccountsSection: View {
 
     @MainActor
     private func setDefault(_ account: VendorBankAccount) async {
+        guard canManage, !busy, account.active, account.vendorId == vendorId, !account.isDefault else { return }
         busy = true
         do {
             _ = try await VendorBankAccountsAPI().setDefault(vendorId: vendorId, id: account.id)
@@ -2029,8 +2262,8 @@ struct VendorBankAccountsSection: View {
     }
 
     @MainActor
-    private func deactivate() async {
-        guard let target = deactivateTarget else { return }
+    private func deactivate(_ target: VendorBankAccount) async {
+        guard canManage, !busy, target.active, target.vendorId == vendorId else { return }
         deactivateTarget = nil
         busy = true
         do {
@@ -2048,8 +2281,46 @@ private struct VendorBankAccountEditorTarget: Identifiable {
     let account: VendorBankAccount?
 }
 
+enum VendorBankCountry {
+    static let codes = Locale.Region.isoRegions.map(\.identifier).filter { $0.count == 2 }.sorted()
+
+    // Only legacy accounts contain free text. Apple and the web can use
+    // different regional names for the same ISO code.
+    private static let legacyNames: [String: String] = {
+        var names = [
+            "USA": "US", "U.S.": "US", "U.S.A.": "US", "UNITED STATES OF AMERICA": "US",
+            "UK": "GB", "U.K.": "GB", "中国": "CN", "中国大陆": "CN", "CHINA": "CN",
+            "香港": "HK", "HONG KONG": "HK", "澳门": "MO", "MACAO": "MO"
+        ]
+        for locale in [Locale(identifier: "en"), Locale(identifier: "zh-Hans-CN")] {
+            for code in codes {
+                if let name = locale.localizedString(forRegionCode: code)?.nilIfBlank {
+                    names[name.uppercased()] = code
+                }
+            }
+        }
+        return names
+    }()
+
+    static func normalized(_ input: String?) -> String {
+        guard let value = input?.nilIfBlank?.uppercased() else { return "" }
+        if codes.contains(value) { return value }
+        return legacyNames[value] ?? ""
+    }
+
+    static func validCoordinates(country: String, routing: String, swift: String) -> Bool {
+        if country == "US" {
+            return routing.filter { !$0.isWhitespace }.range(of: "^[0-9]{9}$", options: .regularExpression) != nil
+        }
+        return codes.contains(country) && swift.filter { !$0.isWhitespace }.uppercased()
+            .range(of: "^[A-Z0-9]{8}([A-Z0-9]{3})?$", options: .regularExpression) != nil
+    }
+}
+
 private struct VendorBankAccountEditor: View {
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var auth: AuthStore
+    @EnvironmentObject private var lang: I18nStore
 
     let vendorId: String
     let account: VendorBankAccount?
@@ -2067,6 +2338,7 @@ private struct VendorBankAccountEditor: View {
     @State private var intermediaryBankName: String
     @State private var intermediarySwift: String
     @State private var intermediaryAccount = ""
+    @State private var clearIntermediaryAccount = false
     @State private var financeContactName: String
     @State private var financeContactEmail: String
     @State private var isDefault: Bool
@@ -2081,7 +2353,7 @@ private struct VendorBankAccountEditor: View {
         _label = State(initialValue: account?.label ?? "")
         _beneficiaryName = State(initialValue: account?.beneficiaryName ?? "")
         _bankName = State(initialValue: account?.bankName ?? "")
-        _bankCountry = State(initialValue: account?.bankCountry ?? "US")
+        _bankCountry = State(initialValue: account == nil ? "US" : VendorBankCountry.normalized(account?.bankCountry))
         _currency = State(initialValue: account?.currency ?? "USD")
         _routingNumber = State(initialValue: account?.routingNumber ?? "")
         _swift = State(initialValue: account?.swift ?? "")
@@ -2094,6 +2366,21 @@ private struct VendorBankAccountEditor: View {
         _note = State(initialValue: account?.note ?? "")
     }
 
+    private var canClear: Bool {
+        BankAccountPresentation.mayClear(account, canView: auth.has("paymentapps.bank.view"))
+    }
+
+    private var countryPicker: some View {
+        let locale = Locale(identifier: lang.language == .zh ? "zh_CN" : "en")
+        return Picker(lang.accounting("Bank country", "银行所在国家或地区"), selection: $bankCountry) {
+            if bankCountry.isEmpty { Text(lang.accounting("Choose a country", "请选择国家或地区")).tag("") }
+            ForEach(VendorBankCountry.codes, id: \.self) { code in
+                Text("\(code) · \(locale.localizedString(forRegionCode: code) ?? code)").tag(code)
+            }
+        }
+        .pickerStyle(.navigationLink)
+    }
+
     var body: some View {
         NavigationStack {
             Form {
@@ -2103,24 +2390,24 @@ private struct VendorBankAccountEditor: View {
                     TextField("Bank name", text: $bankName)
                     TextField(account == nil ? "Account number" : "New account number (blank keeps current)", text: $accountNumber)
                         .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                        .privacySensitive()
                     if let account {
-                        LabeledContent("Current account", value: account.accountNumber ?? account.accountMasked)
+                        LabeledContent("Current account", value: BankAccountPresentation.number(nil, mask: account.accountMasked, canView: false, revealed: false) ?? "—")
                     }
-                    AdaptiveStack {
-                        TextField("Country", text: $bankCountry)
-                            .textInputAutocapitalization(.characters)
-                            .onChange(of: bankCountry) { _, value in bankCountry = String(value.uppercased().prefix(2)) }
-                        TextField("Currency", text: $currency)
-                            .textInputAutocapitalization(.characters)
-                            .onChange(of: currency) { _, value in currency = String(value.uppercased().prefix(8)) }
-                    }
+                    countryPicker
+                    TextField("Currency", text: $currency)
+                        .textInputAutocapitalization(.characters)
+                        .onChange(of: currency) { _, value in currency = String(value.uppercased().prefix(8)) }
                     Toggle("Default for this currency", isOn: $isDefault)
                 }
 
                 Section("Routing") {
-                    TextField("Routing number", text: $routingNumber)
-                    TextField("SWIFT / BIC", text: $swift)
+                    TextField(bankCountry == "US" ? lang.accounting("Routing number (9 digits)", "路由号码（9 位数字）") : lang.accounting("Routing number", "路由号码"), text: $routingNumber)
+                        .autocorrectionDisabled()
+                    TextField(bankCountry == "US" ? "SWIFT / BIC" : lang.accounting("SWIFT / BIC (8 or 11 characters)", "SWIFT / BIC（8 或 11 位）"), text: $swift)
                         .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
                     TextField("Bank address", text: $bankAddress, axis: .vertical)
                         .lineLimit(2...5)
                 }
@@ -2129,7 +2416,18 @@ private struct VendorBankAccountEditor: View {
                     TextField("Bank name", text: $intermediaryBankName)
                     TextField("SWIFT / BIC", text: $intermediarySwift)
                         .textInputAutocapitalization(.characters)
-                    TextField(account == nil ? "Account number" : "New account number (blank keeps current)", text: $intermediaryAccount)
+                    if let mask = BankAccountPresentation.number(account?.intermediaryAccount, mask: account?.intermediaryAccountMasked, canView: false, revealed: false) {
+                        LabeledContent("Current account", value: mask)
+                    }
+                    if canClear && intermediaryAccount.nilIfBlank == nil {
+                        Toggle(lang.accounting("Remove intermediary account number", "清除中转银行账号"), isOn: $clearIntermediaryAccount)
+                    }
+                    if !clearIntermediaryAccount {
+                        TextField(account == nil ? "Account number" : "New account number (blank keeps current)", text: $intermediaryAccount)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.characters)
+                            .privacySensitive()
+                    }
                 }
 
                 Section("Finance contact") {
@@ -2146,10 +2444,11 @@ private struct VendorBankAccountEditor: View {
                     Text(errorMessage).font(.subheadline).foregroundStyle(Theme.danger)
                 }
             }
+            .disabled(saving)
             .navigationTitle(account == nil ? "Add bank account" : "Edit bank account")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(saving) }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(saving ? "Saving..." : "Save") { Task { await save() } }
                         .disabled(saving)
@@ -2157,14 +2456,25 @@ private struct VendorBankAccountEditor: View {
             }
         }
         .interactiveDismissDisabled(saving)
+        .onChange(of: AppSessionIdentity(auth)) { dismiss() }
+        .onChange(of: canClear) { if !canClear { clearIntermediaryAccount = false } }
     }
 
     @MainActor
     private func save() async {
-        guard beneficiaryName.nilIfBlank != nil else { errorMessage = "Beneficiary name is required."; return }
-        guard bankName.nilIfBlank != nil else { errorMessage = "Bank name is required."; return }
-        guard bankCountry.count == 2 else { errorMessage = "Use a two-letter bank country code."; return }
-        guard currency.nilIfBlank != nil else { errorMessage = "Currency is required."; return }
+        guard !saving, auth.has("paymentapps.bank.manage"), account?.active != false,
+              account == nil || account?.vendorId == vendorId,
+              !clearIntermediaryAccount || canClear else { return }
+        guard let beneficiaryName = beneficiaryName.nilIfBlank else { errorMessage = "Beneficiary name is required."; return }
+        guard let bankName = bankName.nilIfBlank else { errorMessage = "Bank name is required."; return }
+        guard VendorBankCountry.codes.contains(bankCountry) else { errorMessage = lang.accounting("Choose the bank country.", "请选择银行所在国家或地区。"); return }
+        guard let currency = currency.nilIfBlank?.uppercased() else { errorMessage = "Currency is required."; return }
+        guard VendorBankCountry.validCoordinates(country: bankCountry, routing: routingNumber, swift: swift) else {
+            errorMessage = bankCountry == "US"
+                ? lang.accounting("Enter the 9-digit routing number.", "请输入 9 位路由号码。")
+                : lang.accounting("Enter an 8- or 11-character SWIFT code.", "请输入 8 或 11 位 SWIFT 代码。")
+            return
+        }
         if account == nil, accountNumber.nilIfBlank == nil {
             errorMessage = "Account number is required."
             return
@@ -2192,7 +2502,8 @@ private struct VendorBankAccountEditor: View {
                         financeContactName: financeContactName.nilIfBlank,
                         financeContactEmail: financeContactEmail.nilIfBlank,
                         isDefault: isDefault,
-                        note: note.nilIfBlank
+                        note: note.nilIfBlank,
+                        clearIntermediaryAccount: clearIntermediaryAccount
                     )
                 )
             } else {
@@ -2202,7 +2513,7 @@ private struct VendorBankAccountEditor: View {
                         label: label.nilIfBlank,
                         beneficiaryName: beneficiaryName,
                         bankName: bankName,
-                        accountNumber: accountNumber,
+                        accountNumber: accountNumber.nilIfBlank ?? "",
                         bankCountry: bankCountry,
                         currency: currency,
                         routingNumber: routingNumber.nilIfBlank,

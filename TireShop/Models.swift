@@ -125,9 +125,7 @@ enum SaleFulfillment: String, Codable, CaseIterable, Identifiable {
     case pickup = "PICKUP"
     case freight = "FREIGHT"
 
-    // Freight drafts also require destination, fees, and manual-tax evidence.
-    // Installed clients can view them while their complete editor remains on web.
-    static let editableCases: [SaleFulfillment] = [.delivery, .pickup]
+    static let editableCases = allCases
 
     var reportingLabel: String {
         switch self {
@@ -172,6 +170,12 @@ struct TireAttribute: Codable, Identifiable, Equatable {
     let sortOrder: Int
     let active: Bool
     let usageCount: Int
+    var labelEn: String? = nil
+    var labelZh: String? = nil
+
+    func displayLabel(_ language: AppLanguage) -> String {
+        (language == .zh ? labelZh : labelEn)?.nilIfBlank ?? label
+    }
 }
 
 struct TireSkuInventory: Codable, Identifiable, Equatable {
@@ -207,6 +211,20 @@ struct TireSku: Codable, Identifiable, Equatable {
     let descriptionEn: String?
     let descriptionZh: String?
     let inventory: [TireSkuInventory]
+    var purchasingStatus: String? = nil
+    var purchasingStatusVersion: Int? = nil
+    var itemCode: String? = nil
+    var productCode: String? = nil
+    var notes: String? = nil
+    var _count: Counts? = nil
+
+    struct Counts: Codable, Equatable { let images: Int }
+}
+
+/// POST and PATCH return the catalog record, without the list's warehouse joins.
+struct SavedSku: Decodable {
+    let id, sku, size, model: String
+    let plyRating: String?
 }
 
 struct StorefrontSkuInventory: Codable, Equatable {
@@ -272,6 +290,7 @@ struct InventorySkuPage: Codable {
     let page: Int
     let pageSize: Int
     let totals: InventoryTotals?
+    var warehouses: [Warehouse]? = nil
 }
 
 struct SkuInput: Codable {
@@ -294,6 +313,9 @@ struct SkuInput: Codable {
     var priceCost: Double?
     var reorderPoint: Int?
     var active: Bool?
+    var itemCode: String?
+    var productCode: String?
+    var notes: String?
 }
 
 struct InventoryItem: Codable, Identifiable, Equatable {
@@ -606,6 +628,7 @@ struct CustomerSummary: Codable, Identifiable, Equatable {
     let id: String
     let name: String
     let company: String?
+    var email: String? = nil
 }
 
 struct SaleLineSku: Codable, Equatable {
@@ -669,6 +692,7 @@ struct SaleLine: Codable, Identifiable, Equatable {
     let priceOverrideAt: String?
     let discount: String
     let lineTotal: String
+    let customerFetPerUnit: String?
     let sku: SaleLineSku?
     let skuCode: String?
     let brand: String?
@@ -691,6 +715,7 @@ struct SaleLine: Codable, Identifiable, Equatable {
         case priceOverrideAt
         case discount
         case lineTotal
+        case customerFetPerUnit
         case sku
         case skuCode
         case tireSku
@@ -718,6 +743,7 @@ struct SaleLine: Codable, Identifiable, Equatable {
         priceOverrideAt = try container.decodeIfPresent(String.self, forKey: .priceOverrideAt)
         discount = try container.decode(String.self, forKey: .discount)
         lineTotal = try container.decode(String.self, forKey: .lineTotal)
+        customerFetPerUnit = try container.decodeIfPresent(String.self, forKey: .customerFetPerUnit)
 
         let embeddedSku = Self.decodeSku(from: container, forKey: .sku)
             ?? Self.decodeSku(from: container, forKey: .tireSku)
@@ -752,6 +778,7 @@ struct SaleLine: Codable, Identifiable, Equatable {
         try container.encodeIfPresent(priceOverrideAt, forKey: .priceOverrideAt)
         try container.encode(discount, forKey: .discount)
         try container.encode(lineTotal, forKey: .lineTotal)
+        try container.encodeIfPresent(customerFetPerUnit, forKey: .customerFetPerUnit)
         try container.encodeIfPresent(sku, forKey: .sku)
         try container.encodeIfPresent(skuCode, forKey: .skuCode)
         try container.encodeIfPresent(brand, forKey: .brand)
@@ -840,6 +867,7 @@ struct Sale: Codable, Identifiable, Equatable {
     let ref: String?
     let status: SaleStatus
     let location: String
+    var channel: String? = nil
     let customer: CustomerSummary
     let customerId: String
     let priceLevelAtQuote: PriceLevel?
@@ -847,6 +875,10 @@ struct Sale: Codable, Identifiable, Equatable {
     let taxRate: String
     let fulfillment: SaleFulfillment?
     let taxResolutionId: String?
+    var deliveryAddressData: SaleDestinationAddress? = nil
+    var deliveryFee: String? = nil
+    var estimatedDeliveryAt: String? = nil
+    var manualTaxRateReason: String? = nil
     let taxEvidence: SaleTaxEvidence?
     let taxRateSource: String?
     let taxAmount: String
@@ -862,6 +894,7 @@ struct Sale: Codable, Identifiable, Equatable {
         case ref
         case status
         case location
+        case channel
         case customer
         case customerId
         case priceLevelAtQuote
@@ -869,6 +902,10 @@ struct Sale: Codable, Identifiable, Equatable {
         case taxRate
         case fulfillment
         case taxResolutionId
+        case deliveryAddressData
+        case deliveryFee
+        case estimatedDeliveryAt
+        case manualTaxRateReason
         case taxEvidence
         case taxRateSource
         case taxAmount
@@ -931,6 +968,7 @@ struct Sale: Codable, Identifiable, Equatable {
         ref = try container.decodeIfPresent(String.self, forKey: .ref)
         status = try container.decode(SaleStatus.self, forKey: .status)
         location = try container.decode(String.self, forKey: .location)
+        channel = try container.decodeIfPresent(String.self, forKey: .channel)
         customer = try container.decode(CustomerSummary.self, forKey: .customer)
         customerId = try container.decode(String.self, forKey: .customerId)
         priceLevelAtQuote = try container.decodeIfPresent(PriceLevel.self, forKey: .priceLevelAtQuote)
@@ -938,6 +976,10 @@ struct Sale: Codable, Identifiable, Equatable {
         taxRate = try container.decode(String.self, forKey: .taxRate)
         fulfillment = try container.decodeIfPresent(SaleFulfillment.self, forKey: .fulfillment)
         taxResolutionId = try container.decodeIfPresent(String.self, forKey: .taxResolutionId)
+        deliveryAddressData = try container.decodeIfPresent(SaleDestinationAddress.self, forKey: .deliveryAddressData)
+        deliveryFee = try container.decodeIfPresent(String.self, forKey: .deliveryFee)
+        estimatedDeliveryAt = try container.decodeIfPresent(String.self, forKey: .estimatedDeliveryAt)
+        manualTaxRateReason = try container.decodeIfPresent(String.self, forKey: .manualTaxRateReason)
         taxEvidence = try container.decodeIfPresent(SaleTaxEvidence.self, forKey: .taxEvidence)
         taxRateSource = try container.decodeIfPresent(String.self, forKey: .taxRateSource)
         taxAmount = try container.decode(String.self, forKey: .taxAmount)
@@ -962,6 +1004,7 @@ struct Sale: Codable, Identifiable, Equatable {
         try container.encodeIfPresent(ref, forKey: .ref)
         try container.encode(status, forKey: .status)
         try container.encode(location, forKey: .location)
+        try container.encodeIfPresent(channel, forKey: .channel)
         try container.encode(customer, forKey: .customer)
         try container.encode(customerId, forKey: .customerId)
         try container.encodeIfPresent(priceLevelAtQuote, forKey: .priceLevelAtQuote)
@@ -969,6 +1012,10 @@ struct Sale: Codable, Identifiable, Equatable {
         try container.encode(taxRate, forKey: .taxRate)
         try container.encodeIfPresent(fulfillment, forKey: .fulfillment)
         try container.encodeIfPresent(taxResolutionId, forKey: .taxResolutionId)
+        try container.encodeIfPresent(deliveryAddressData, forKey: .deliveryAddressData)
+        try container.encodeIfPresent(deliveryFee, forKey: .deliveryFee)
+        try container.encodeIfPresent(estimatedDeliveryAt, forKey: .estimatedDeliveryAt)
+        try container.encodeIfPresent(manualTaxRateReason, forKey: .manualTaxRateReason)
         try container.encodeIfPresent(taxEvidence, forKey: .taxEvidence)
         try container.encodeIfPresent(taxRateSource, forKey: .taxRateSource)
         try container.encode(taxAmount, forKey: .taxAmount)
@@ -986,6 +1033,7 @@ struct SaleListItem: Codable, Identifiable, Equatable {
     let ref: String?
     let status: SaleStatus
     let location: String
+    let channel: String?
     let customer: CustomerSummary
     let customerId: String
     let subtotal: String
@@ -993,6 +1041,8 @@ struct SaleListItem: Codable, Identifiable, Equatable {
     let fulfillment: SaleFulfillment?
     let taxAmount: String
     let total: String
+    let surchargeTotal: String?
+    let chargedTotal: String?
     let createdAt: String
     let lines: [SaleLine]
     let invoice: SaleInvoice?
@@ -1009,6 +1059,7 @@ struct SaleListItem: Codable, Identifiable, Equatable {
         case ref
         case status
         case location
+        case channel
         case customer
         case customerId
         case subtotal
@@ -1016,6 +1067,8 @@ struct SaleListItem: Codable, Identifiable, Equatable {
         case fulfillment
         case taxAmount
         case total
+        case surchargeTotal
+        case chargedTotal
         case createdAt
         case lines
         case invoice
@@ -1035,6 +1088,7 @@ struct SaleListItem: Codable, Identifiable, Equatable {
         ref = try container.decodeIfPresent(String.self, forKey: .ref)
         status = try container.decode(SaleStatus.self, forKey: .status)
         location = try container.decode(String.self, forKey: .location)
+        channel = try container.decodeIfPresent(String.self, forKey: .channel)
         customer = try container.decode(CustomerSummary.self, forKey: .customer)
         customerId = try container.decode(String.self, forKey: .customerId)
         subtotal = try container.decode(String.self, forKey: .subtotal)
@@ -1042,6 +1096,8 @@ struct SaleListItem: Codable, Identifiable, Equatable {
         fulfillment = try container.decodeIfPresent(SaleFulfillment.self, forKey: .fulfillment)
         taxAmount = try container.decode(String.self, forKey: .taxAmount)
         total = try container.decode(String.self, forKey: .total)
+        surchargeTotal = try container.decodeIfPresent(String.self, forKey: .surchargeTotal)
+        chargedTotal = try container.decodeIfPresent(String.self, forKey: .chargedTotal)
         createdAt = try container.decode(String.self, forKey: .createdAt)
         lines = try container.decode([SaleLine].self, forKey: .lines)
         invoice = try container.decodeIfPresent(SaleInvoice.self, forKey: .invoice)
@@ -1066,6 +1122,7 @@ struct SaleListItem: Codable, Identifiable, Equatable {
         try container.encodeIfPresent(ref, forKey: .ref)
         try container.encode(status, forKey: .status)
         try container.encode(location, forKey: .location)
+        try container.encodeIfPresent(channel, forKey: .channel)
         try container.encode(customer, forKey: .customer)
         try container.encode(customerId, forKey: .customerId)
         try container.encode(subtotal, forKey: .subtotal)
@@ -1073,6 +1130,8 @@ struct SaleListItem: Codable, Identifiable, Equatable {
         try container.encodeIfPresent(fulfillment, forKey: .fulfillment)
         try container.encode(taxAmount, forKey: .taxAmount)
         try container.encode(total, forKey: .total)
+        try container.encodeIfPresent(surchargeTotal, forKey: .surchargeTotal)
+        try container.encodeIfPresent(chargedTotal, forKey: .chargedTotal)
         try container.encode(createdAt, forKey: .createdAt)
         try container.encode(lines, forKey: .lines)
         try container.encodeIfPresent(invoice, forKey: .invoice)
@@ -1092,6 +1151,8 @@ struct SalesSummary: Codable, Equatable {
     let taxAmount: String
     let grossProfit: String
     let total: String
+    var chargedTotal: String? = nil
+    var surchargeTotal: String? = nil
 }
 
 struct SalesListResponse: Codable, Equatable {
@@ -1201,6 +1262,7 @@ struct Customer: Codable, Identifiable, Equatable {
     let accountEnabled: Bool
     let creditLimit: String?
     var priceLevel: PriceLevel? = nil
+    var retailOnlinePaymentEnabled: Bool? = nil
     let priceTierId: String?
     let priceTier: PriceTier?
     let salespersonId: String?
@@ -1225,6 +1287,8 @@ struct NewCustomerInput: Codable {
     var taxExempt: Bool?
     var taxExemptNumber: String?
     var priceLevel: PriceLevel? = nil
+    var taxExemptExpiresAt: String? = nil
+    var salespersonId: String? = nil
 }
 
 struct CustomerProfilePatch: Encodable {
@@ -1371,6 +1435,7 @@ struct CustomerSalespersonPatch: Encodable {
 }
 
 struct PriceTier: Codable, Identifiable, Equatable {
+    var customerCount: Int? = nil
     let id: String
     let name: String
     let percentOffRetail: String?
@@ -1544,9 +1609,10 @@ struct NewSaleLine: Codable, Equatable {
     let qty: Int
     let unitPrice: Double
     let discount: Double?
+    var customerFetPerUnit: Decimal? = nil
 }
 
-struct SaleUpsertInput: Codable {
+struct SaleUpsertInput: Encodable {
     let customerId: String
     let taxRate: Double?
     let taxAmount: Double?
@@ -1555,6 +1621,36 @@ struct SaleUpsertInput: Codable {
     let taxResolutionId: String?
     let overrideTaxRate: Bool
     let lines: [NewSaleLine]
+    var deliveryAddress: SaleDestinationAddress?
+    var deliveryFee: Double?
+    var estimatedDeliveryAt: String?
+    var manualTaxRateReason: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case customerId, taxRate, taxAmount, location, fulfillment, taxResolutionId, overrideTaxRate, lines
+        case deliveryAddress, deliveryFee, estimatedDeliveryAt, manualTaxRateReason
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(customerId, forKey: .customerId)
+        try values.encodeIfPresent(taxRate, forKey: .taxRate)
+        try values.encodeIfPresent(taxAmount, forKey: .taxAmount)
+        try values.encodeIfPresent(location, forKey: .location)
+        try values.encode(fulfillment, forKey: .fulfillment)
+        try values.encodeIfPresent(taxResolutionId, forKey: .taxResolutionId)
+        if manualTaxRateReason == nil { try values.encode(overrideTaxRate, forKey: .overrideTaxRate) }
+        try values.encode(lines, forKey: .lines)
+        try values.encodeIfPresent(deliveryFee, forKey: .deliveryFee)
+        if fulfillment != .pickup {
+            try values.encodeIfPresent(deliveryAddress, forKey: .deliveryAddress)
+            if deliveryAddress != nil {
+                // A JSON null clears a previously scheduled date on a draft.
+                try values.encode(estimatedDeliveryAt, forKey: .estimatedDeliveryAt)
+            }
+            try values.encodeIfPresent(manualTaxRateReason, forKey: .manualTaxRateReason)
+        }
+    }
 
     init(
         customerId: String,
@@ -1735,10 +1831,12 @@ struct InvoicePayment: Codable, Identifiable, Equatable {
     let processor: String?
     let paymentMethod: Method?
     var plannedDepositDate: String? = nil
+    var surchargeAmount: String? = nil
 }
 
 struct ReverseResult: Codable, Equatable {
     let approvalRequest: ApprovalRequestRef?
+    var status: String? = nil
 }
 
 struct WorkOrderTask: Codable, Identifiable, Equatable {
@@ -1799,6 +1897,8 @@ struct Returnable: Codable, Equatable {
     let originalPaymentMethodId: String?
     let originalPaymentMethodName: String?
     let lines: [Line]
+    var customerId: String? = nil
+    var remainingDeliveryFee: Double? = nil
 }
 
 struct ReturnLine: Codable, Identifiable, Equatable {
@@ -1854,6 +1954,7 @@ struct ReturnRecord: Codable, Identifiable, Equatable {
     let sale: SaleInfo?
     let replacementSale: ReplacementSale?
     let lines: [ReturnLine]
+    var deliveryFeeRefund: String? = nil
 }
 
 struct ReturnLineInput: Codable, Equatable {
@@ -1879,6 +1980,7 @@ struct CreateReturnInput: Codable, Equatable {
     let replacementLines: [ReplacementLineInput]?
     let warrantyDisposition: WarrantyDisposition?
     let supplierId: String?
+    var deliveryFeeRefund: Double? = nil
 }
 
 struct PostReturnInput: Codable, Equatable {
@@ -1984,6 +2086,7 @@ struct ReceivableCustomerDetail: Codable, Equatable {
     let customer: Customer
     let totalBalance: Double
     let openInvoices: [OpenInvoice]
+    var storeCredit: Double? = nil
 }
 
 struct PayableVendorDetail: Codable, Equatable {
@@ -2012,6 +2115,11 @@ struct PayableVendorDetail: Codable, Equatable {
         let amount: Double
         let amountPaid: Double
         let remaining: Double
+        var committed: Double? = nil
+        var available: Double? = nil
+        var availableForDirectPayment: Double {
+            max(0, available ?? ((remaining - (committed ?? 0)) * 100).rounded() / 100)
+        }
         let description: String?
         let reference: String?
         let createdAt: String
@@ -2369,6 +2477,7 @@ struct SupplierPaymentRow: Codable, Identifiable, Equatable {
     let reference: String?
     let paidBy: String?
     let paidAt: String
+    var createdAt: String?
     let fundingAccount: FundingAccount?
     let lines: [Line]
 }
@@ -2528,6 +2637,14 @@ struct ContainerLine: Codable, Identifiable, Equatable {
     let landedTotal: String?
     let prevPriceCost: String?
     let sku: Sku
+    var fetQuoteBasis, fetResponsibility, fetReason, fetEvidence, fetAttachmentId: String?
+    var fetConfirmedAt, fetConfirmedBy: String?
+    struct BookedReceipt: Codable, Equatable {
+        let qty: Int
+        let landed, supplierGoods, deferred: Double
+    }
+    var bookedReceipt: BookedReceipt? = nil
+    var feeWeightUnitCost: String? = nil
     var contractLineId: String? = nil
     var contractPlanId: String? = nil
     var actualReceivedQty: Int? = nil
@@ -2562,6 +2679,20 @@ struct ContainerCost: Codable, Identifiable, Equatable {
     let attachmentId: String?
     let attachment: ContainerAttachment?
     let createdAt: String
+    struct OpeningReview: Codable, Equatable { let evidence, reviewedAt: String }
+    var openingCostReviewable: Bool?
+    var openingCostReview: OpeningReview?
+    var costTreatment, allocationMethod: String?
+    var cleanupVersion, requestId: String?
+
+    var isEditableBill: Bool {
+        status != "VOID" && requestId == nil && costTreatment == nil
+    }
+}
+
+struct ContainerCostCleanupResult: Decodable {
+    let ok: Bool
+    let outcome: String?
 }
 
 struct ContainerListItem: Codable, Identifiable, Equatable {
@@ -2597,6 +2728,8 @@ struct ContainerListItem: Codable, Identifiable, Equatable {
     let totalTires: Int?
     let createdAt: String
     let count: Counts?
+    var execution, logistics: ContainerLogistics?
+    var updatedAt: String?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -2617,7 +2750,7 @@ struct ContainerListItem: Codable, Identifiable, Equatable {
         case notes
         case costs
         case totalTires
-        case createdAt
+        case createdAt, updatedAt, execution, logistics
         case count = "_count"
     }
 }
@@ -2660,6 +2793,13 @@ struct Container: Codable, Identifiable, Equatable {
     let createdAt: String
     let updatedAt: String?
     let count: Counts?
+    var logistics: ContainerLogistics?
+    var cancellation: ContainerCancellation?
+    var bookingNumber, containerNumber, expectedDepartureDate, expectedWarehouseArrivalDate: String?
+    var portEtaConfirmed, actualPortArrivalConfirmed: Bool?
+    var warehouseSaleableDate, warehouseSaleableEvidence: String?
+    var warehouseSaleableVersion: Int?
+    var warehouseSaleableConfirmed: Bool?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -2683,8 +2823,11 @@ struct Container: Codable, Identifiable, Equatable {
         case lines
         case costs
         case attachments
-        case createdAt
+        case createdAt, logistics, cancellation
         case updatedAt
+        case bookingNumber, containerNumber, expectedDepartureDate, expectedWarehouseArrivalDate
+        case warehouseSaleableVersion, warehouseSaleableDate, warehouseSaleableConfirmed, warehouseSaleableEvidence
+        case portEtaConfirmed, actualPortArrivalConfirmed
         case count = "_count"
     }
 }
@@ -3375,6 +3518,7 @@ struct FetQuarter: Codable, Equatable {
     let formDueDate: String
     let fetDue: Double
     let depositRequired: Bool
+    var needsFiling: Bool? = nil
 }
 
 struct FetStatus: Codable, Equatable {
@@ -3390,6 +3534,17 @@ struct FetStatus: Codable, Equatable {
     let quarters: [FetQuarter]
     let payments: [Payment]
     let paidPerQuarter: [String: Double]
+    var legacyPayable: Double? = nil
+    var hasSourceLedger: Bool? = nil
+    var timezone: String? = nil
+
+    var directPaymentBalance: Double {
+        hasSourceLedger == true ? (legacyPayable ?? 0) : payable
+    }
+
+    var allowsDirectPayment: Bool {
+        hasSourceLedger != true || directPaymentBalance > 0
+    }
 }
 
 struct EodReport: Codable, Equatable {
@@ -3582,7 +3737,7 @@ struct UserAccount: Codable, Identifiable, Equatable {
         case active
         case homeWarehouse
         case mfaMethod
-        case demo
+        case demo, demoMode
         case createdAt
     }
 
@@ -3621,7 +3776,8 @@ struct UserAccount: Codable, Identifiable, Equatable {
         active = try container.decode(Bool.self, forKey: .active)
         homeWarehouse = try container.decodeIfPresent(String.self, forKey: .homeWarehouse)
         mfaMethod = try container.decodeIfPresent(String.self, forKey: .mfaMethod)
-        demo = try container.decodeIfPresent(Bool.self, forKey: .demo)
+        demo = try container.decodeIfPresent(Bool.self, forKey: .demoMode)
+            ?? container.decodeIfPresent(Bool.self, forKey: .demo)
         createdAt = try container.decode(String.self, forKey: .createdAt)
     }
 
@@ -3635,7 +3791,7 @@ struct UserAccount: Codable, Identifiable, Equatable {
         try container.encode(active, forKey: .active)
         try container.encodeIfPresent(homeWarehouse, forKey: .homeWarehouse)
         try container.encodeIfPresent(mfaMethod, forKey: .mfaMethod)
-        try container.encodeIfPresent(demo, forKey: .demo)
+        try container.encodeIfPresent(demo, forKey: .demoMode)
         try container.encode(createdAt, forKey: .createdAt)
     }
 }
@@ -3826,7 +3982,7 @@ struct AppNotification: Codable, Identifiable, Equatable {
     let body: String?
     let entityType: String?
     let entityId: String?
-    let readAt: String?
+    var readAt: String?
     let createdAt: String
 }
 
@@ -3925,6 +4081,9 @@ struct MonthlySalesRow: Codable, Identifiable, Equatable {
     let paymentMethod: String
     let unitFet: Double
     let totalFet: Double
+    var salesperson: String? = nil
+    var address: String? = nil
+    var rateSource: String? = nil
 
     var id: String { "\(invoiceNo)-\(itemCode)-\(date)" }
 }
@@ -4007,8 +4166,11 @@ struct CommissionEntry: Codable, Identifiable, Equatable {
     let payoutId: String?
     let paidAt: String?
     let createdAt: String
+    var saleDate: String? = nil
     let employee: CommissionEmployeeRef?
     let sale: CommissionSaleRef?
+
+    var ledgerDate: String { saleDate ?? createdAt }
 }
 
 // MARK: - Numbered commission payouts
@@ -4228,27 +4390,6 @@ struct PayLinkCreateInput: Codable, Equatable {
     /// What the customer's card is charged, fee included. Omitted bills the
     /// whole balance plus its fee.
     let grossAmount: Double?
-}
-
-// MARK: - Monthly Sales preferences
-
-/// Configurable, ordered columns for the Monthly Sales report, persisted through
-/// `/users/me/preferences`.
-struct MonthlySalesPreference: Codable, Equatable {
-    let key: String
-    let label: String
-}
-
-struct MonthlySalesPreferences: Codable, Equatable {
-    let columns: [MonthlySalesPreference]
-}
-
-struct UserPreferences: Codable, Equatable {
-    let monthlySalesColumns: [String]?
-}
-
-struct UserPreferencesPatch: Encodable {
-    let monthlySalesColumns: [String]?
 }
 
 // MARK: - Sale salesperson assignment

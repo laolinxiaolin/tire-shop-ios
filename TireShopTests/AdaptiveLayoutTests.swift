@@ -72,6 +72,42 @@ final class AdaptiveLayoutTests: XCTestCase {
         }
     }
 
+    func testFoldingKeepsOneSelectedDetailAndClearingReturnsToTheList() async throws {
+        let host = try AdaptiveFixtureHost(content: .browsing)
+        defer { host.close() }
+
+        // Compact navigation can remember a record without showing a second detail.
+        try await host.resize(to: 382)
+        host.model.selection = "sale-1"
+        try await host.settle()
+        XCTAssertTrue(host.textFields.isEmpty)
+        XCTAssertNotNil(host.probe.frames["list"])
+
+        try await host.resize(to: 867)
+        let field = try XCTUnwrap(host.textFields.first)
+        let list = try XCTUnwrap(host.probe.frames["list"])
+        let detail = try XCTUnwrap(host.probe.frames["detail"])
+        assertNoOverlap(list, detail)
+        XCTAssertTrue(field.becomeFirstResponder())
+        field.text = "220."
+        field.sendActions(for: .editingChanged)
+        try await host.settle()
+
+        for width: CGFloat in [382, 867, 360] {
+            try await host.resize(to: width)
+            XCTAssertEqual(host.textFields.count, 1)
+            XCTAssertTrue(host.textFields.first === field)
+            XCTAssertEqual(field.text, "220.")
+            XCTAssertEqual(host.probe.frames["list"] != nil, width == 867)
+            let visible = try XCTUnwrap(host.probe.frames["detail"])
+            XCTAssertLessThanOrEqual(visible.maxX, width)
+        }
+        host.model.selection = nil
+        try await host.settle()
+        XCTAssertTrue(host.textFields.isEmpty)
+        XCTAssertNotNil(host.probe.frames["list"])
+    }
+
     func testPriceEditorKeepsIdentityFocusAndDraftAcrossReflow() async throws {
         let host = try AdaptiveFixtureHost()
         defer { host.close() }
@@ -240,6 +276,7 @@ private final class AdaptiveFixtureHost {
 }
 
 private final class AdaptiveFixtureModel: ObservableObject {
+    @Published var selection: String?
     @Published var price = "215.00"
     @Published var tabs = ["Orders", "Containers", "Incoming", "Suppliers"]
     @Published var tab = "Orders"
@@ -269,7 +306,7 @@ private struct AdaptiveFrameReporter: View {
 }
 
 private struct AdaptiveLayoutFixture: View {
-    enum Content { case editor, tabs, directory }
+    enum Content { case editor, tabs, directory, browsing }
 
     @ObservedObject var model: AdaptiveFixtureModel
     let probe: AdaptiveFrameProbe
@@ -330,6 +367,20 @@ private struct AdaptiveLayoutFixture: View {
                     .background(AdaptiveFrameReporter(name: "tabs"))
             case .editor:
                 editor
+            case .browsing:
+                BrowsingWorkspaceColumns(
+                    selectionID: model.selection,
+                    clearSelection: { _ in model.selection = nil }
+                ) { _ in
+                    Text("Sales")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(AdaptiveFrameReporter(name: "list"))
+                } detail: {
+                    TextField("Price", text: $model.price)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(AdaptiveFrameReporter(name: "detail"))
+                }
+                .environment(\.horizontalSizeClass, .regular)
             }
         }
         .padding(16)

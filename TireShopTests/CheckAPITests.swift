@@ -101,6 +101,8 @@ final class CheckAPITests: XCTestCase {
         XCTAssertNil(transfer.createdByName)
         let detail = try await cash.transfer(id: "transfer-1")
         XCTAssertEqual(detail, transfer)
+        XCTAssertEqual(detail.checkTotal, 125.50)
+        XCTAssertEqual(detail.checkTotal - detail.fee, detail.netAmount)
     }
 
     func testReschedulingUsesPatchAndPublishesRefreshAfterSuccess() async throws {

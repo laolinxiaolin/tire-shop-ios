@@ -2,6 +2,7 @@ import Foundation
 
 enum PurchaseOrderListView: String, CaseIterable, Identifiable, Hashable {
     case pending
+    case ordered
     case history
     case all
 
@@ -9,10 +10,19 @@ enum PurchaseOrderListView: String, CaseIterable, Identifiable, Hashable {
     var localizationKey: String { "purchasing.po.view.\(rawValue)" }
 }
 
+enum PurchaseOrderSort: String, CaseIterable {
+    case portArrival, contractDate
+}
+
+enum PurchaseOrderExportFormat: String, CaseIterable {
+    case xlsx, csv, json
+}
+
 struct PurchaseOrderListFilter: Hashable {
     var search: String? = nil
     var supplierId: String? = nil
     var view: PurchaseOrderListView = .pending
+    var sort: PurchaseOrderSort = .portArrival
 }
 
 struct PurchaseOrdersAPI {
@@ -22,16 +32,17 @@ struct PurchaseOrdersAPI {
         q: String? = nil,
         supplierId: String? = nil,
         view: PurchaseOrderListView = .pending,
+        sort: PurchaseOrderSort = .portArrival,
         sortBy: String? = nil,
         sortOrder: String? = nil,
         page: Int? = nil,
         pageSize: Int? = nil
     ) async throws -> Paged<PurchaseOrder> {
-        try await client.request("/purchase-orders\(Self.query(q: q, supplierId: supplierId, view: view, sortBy: sortBy, sortOrder: sortOrder, page: page, pageSize: pageSize))")
+        try await client.request("/purchase-orders\(Self.query(q: q, supplierId: supplierId, view: view, sort: sort, sortBy: sortBy, sortOrder: sortOrder, page: page, pageSize: pageSize))")
     }
 
     func get(id: String) async throws -> PurchaseOrder {
-        try await client.request("/purchase-orders/\(id)")
+        try await client.request("/purchase-orders", pathSegments: [id])
     }
 
     func create(body: PurchaseOrderCreateInput) async throws -> PurchaseOrder {
@@ -106,14 +117,19 @@ struct PurchaseOrdersAPI {
         try await client.request("/purchase-orders/\(id)/attachments/\(attachmentId)", method: "DELETE")
     }
 
-    func export(q: String? = nil, supplierId: String? = nil, view: PurchaseOrderListView = .pending, ids: [String]? = nil) async throws -> URL {
-        try await client.download("/purchase-orders/export\(Self.query(q: q, supplierId: supplierId, view: view, ids: ids))", fileName: "purchase-orders.xlsx")
+    func export(q: String? = nil, supplierId: String? = nil, view: PurchaseOrderListView = .pending,
+                sort: PurchaseOrderSort = .portArrival, format: PurchaseOrderExportFormat = .xlsx,
+                ids: [String]? = nil) async throws -> URL {
+        let suffix = Self.query(q: q, supplierId: supplierId, view: view, sort: sort, format: format, ids: ids)
+        return try await client.download("/purchase-orders/export" + suffix, fileName: "purchase-orders.\(format.rawValue)")
     }
 
     private static func query(
         q: String? = nil,
         supplierId: String? = nil,
         view: PurchaseOrderListView? = nil,
+        sort: PurchaseOrderSort? = nil,
+        format: PurchaseOrderExportFormat? = nil,
         sortBy: String? = nil,
         sortOrder: String? = nil,
         page: Int? = nil,
@@ -121,7 +137,8 @@ struct PurchaseOrdersAPI {
         ids: [String]? = nil
     ) -> String {
         let parameters: [(String, String?)] = [
-            ("q", q), ("supplierId", supplierId), ("view", view?.rawValue), ("sortBy", sortBy), ("sortOrder", sortOrder),
+            ("q", q), ("supplierId", supplierId), ("view", view?.rawValue),
+            ("sort", sort?.rawValue), ("format", format?.rawValue), ("sortBy", sortBy), ("sortOrder", sortOrder),
             ("page", page.map(String.init)), ("pageSize", pageSize.map(String.init)),
             ("ids", ids.map { $0.joined(separator: ",") })
         ]

@@ -253,6 +253,8 @@ private final class FleetSnapshotProtocol: URLProtocol {
         let path = url.path
         let json: String?
         switch (request.httpMethod ?? "GET", path) {
+        case ("GET", "/api/tire-attributes"):
+            json = #"[{"id":"c","kind":"CATEGORY","value":"TBR","label":"Truck","sortOrder":0,"usageCount":1,"active":true},{"id":"p","kind":"POSITION","value":"ALL_POSITION","label":"All positions","labelZh":"全轮位","sortOrder":0,"usageCount":1,"active":true}]"#
         case ("GET", "/api/customers/visual-fleet-customer"):
             json = """
             {"id":"visual-fleet-customer","name":"North Coast Fleet","company":"北岸车队服务",

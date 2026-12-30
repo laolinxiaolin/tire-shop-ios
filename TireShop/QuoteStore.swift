@@ -35,6 +35,7 @@ struct QuoteCustomer: Equatable {
     let taxExempt: Bool
     let taxExemptExpiresAt: String?
     let address: String?
+    let address2: String?
     private let addressIsKnown: Bool
     let priceLevel: PriceLevel?
     let state: String?
@@ -49,6 +50,7 @@ struct QuoteCustomer: Equatable {
         taxExempt = customer.taxExempt
         taxExemptExpiresAt = customer.taxExemptExpiresAt
         address = customer.address
+        address2 = customer.address2
         addressIsKnown = true
         priceLevel = customer.priceLevel
         state = customer.state
@@ -64,6 +66,7 @@ struct QuoteCustomer: Equatable {
         self.taxExempt = taxExempt
         self.taxExemptExpiresAt = taxExemptExpiresAt
         address = nil
+        address2 = nil
         addressIsKnown = false
         priceLevel = nil
         state = nil
@@ -79,6 +82,7 @@ struct QuoteCustomer: Equatable {
         self.taxExempt = taxExempt
         taxExemptExpiresAt = customer.taxExemptExpiresAt
         address = customer.address
+        address2 = customer.address2
         addressIsKnown = customer.addressIsKnown
         priceLevel = customer.priceLevel
         state = customer.state
@@ -117,6 +121,23 @@ struct QuoteLine: Identifiable, Equatable {
     var priceVersion: String? = nil
     var resolvedUnitPrice: Double? = nil
     var resolvedPriceSource: String? = nil
+    // nil leaves the component unspecified. Clearing a previously entered
+    // amount must send zero or the API recovers the old amount on draft edits.
+    var customerFetText: String? = nil
+
+    var customerFet: Decimal? {
+        guard let customerFetText else { return nil }
+        if customerFetText.isEmpty { return 0 }
+        return FETValue.parse(customerFetText)
+    }
+
+    var hasValidCustomerFet: Bool {
+        guard customerFetText != nil else { return true }
+        guard itemType == "SKU", let amount = customerFet, amount >= 0, qty > 0,
+              let price = Decimal(string: String(unitPrice)),
+              let adjustment = Decimal(string: String(discount ?? 0)) else { return false }
+        return amount * Decimal(qty) <= price * Decimal(qty) - adjustment
+    }
 
     var lineTotal: Double {
         unitPrice * Double(qty) - (discount ?? 0)
@@ -133,7 +154,7 @@ final class QuoteStore: ObservableObject {
     private var defaultTaxPct = 7.0
     private var taxLookupGeneration = 0
     private var taxRateIsExplicit = false
-    private let taxRateLoader: TaxRateLoader
+    private let taxRateLoader: TaxRateLoader?
     private let pricingPolicyLoader: PricingPolicyLoader
     private let pricingPreviewLoader: PricingPreviewLoader
     private var pricingContextGeneration = 0
@@ -141,6 +162,27 @@ final class QuoteStore: ObservableObject {
     private var pricingPolicyTask: Task<FleetPricingPolicy, Error>?
 
     @Published private(set) var generation = UUID()
+
+    // A fold or navigation change can recreate the checkout view while the
+    // same cart is submitting. Keep its intent and lock with the cart.
+    enum Submission { case saveDraft, primary }
+    @Published private(set) var submission: Submission?
+
+    var canSaveNewDraft: Bool {
+        editingSaleId == nil && pendingConfirmationSaleId == nil
+            && pendingCreationIdempotencyKey == nil && pendingCreationInput == nil
+    }
+
+    func beginSubmission(_ intent: Submission) -> Bool {
+        guard submission == nil, !hasUnconfirmedCreation,
+              intent != .saveDraft || canSaveNewDraft else { return false }
+        submission = intent
+        return true
+    }
+
+    func endSubmission(for submittedGeneration: UUID) {
+        if isCurrent(submittedGeneration) { submission = nil }
+    }
 
     func isCurrent(_ submittedGeneration: UUID) -> Bool {
         generation == submittedGeneration
@@ -168,13 +210,30 @@ final class QuoteStore: ObservableObject {
     @Published var location = ""
     @Published var fulfillment: SaleFulfillment = .delivery
 
-    init(taxRateLoader: @escaping TaxRateLoader = { customerId, fulfillment, location in
-        try await CustomersAPI().taxRate(
-            customerId: customerId,
-            fulfillment: fulfillment,
-            location: location
-        )
-    }, pricingPolicyLoader: @escaping PricingPolicyLoader = { try await FleetPricingAPI().policy() },
+    @Published private(set) var shipment = SaleShipment()
+    var manualFreight: Bool { shipment.manualTax(for: fulfillment) }
+    var deliveryFee: Double { fulfillment == .pickup ? 0 : shipment.amount ?? 0 }
+    var shipmentIssue: String? {
+        if let issue = shipment.validation(for: fulfillment) { return issue }
+        if manualFreight && !overrideTaxRate && customer?.taxExempt != true { return "shipment.invalidRate" }
+        return nil
+    }
+
+    func updateShipment(_ value: SaleShipment, rate: Double?) {
+        let old = shipment
+        var next = value
+        next.address = value.address.normalized
+        shipment = next
+        if next.amount != old.amount { taxOverride = nil }
+        if next.address != old.address || manualFreight {
+            invalidateAutomaticTax()
+            if manualFreight, customer?.taxExempt != true, let rate, SaleTaxPercentage.isValid(rate) {
+                setTaxRate(rate, isAdmin: false)
+            }
+        }
+    }
+
+    init(taxRateLoader: TaxRateLoader? = nil, pricingPolicyLoader: @escaping PricingPolicyLoader = { try await FleetPricingAPI().policy() },
        pricingPreviewLoader: @escaping PricingPreviewLoader = { customerId, skuIds in
         try await FleetPricingAPI().preview(customerId: customerId, skuIds: skuIds)
     }) {
@@ -184,7 +243,7 @@ final class QuoteStore: ObservableObject {
     }
 
     var subtotal: Double {
-        lines.reduce(0) { $0 + $1.lineTotal }
+        Self.roundMoney(lines.reduce(0) { $0 + Self.roundMoney($1.lineTotal) } + deliveryFee)
     }
 
     var taxAmount: Double {
@@ -295,7 +354,7 @@ final class QuoteStore: ObservableObject {
         if let index = lines.firstIndex(where: {
             $0.itemType == "SKU" && $0.itemId == sku.id && $0.savedLineId == nil
                 && $0.priceVersion == price.version && $0.unitPrice == selectedPrice
-                && $0.standardUnitPrice == standard && ($0.discount ?? 0) == 0
+                && $0.standardUnitPrice == standard && ($0.discount ?? 0) == 0 && $0.customerFetText == nil
         }) {
             lines[index].qty += max(1, qty)
         } else {
@@ -388,6 +447,7 @@ final class QuoteStore: ObservableObject {
             guard let savedIndex = unmatched.firstIndex(where: {
                 $0.itemType == line.itemType && $0.itemId == line.itemId && $0.qty == line.qty
                     && Double($0.unitPrice) == line.unitPrice && Double($0.discount) == (line.discount ?? 0)
+                    && ($0.customerFetPerUnit.flatMap { Decimal(string: $0) } ?? 0) == (line.customerFet ?? 0)
                     && $0.standardUnitPrice.flatMap(Double.init) == line.standardUnitPrice
                     && $0.priceSource == line.priceSource
             }) else { return }
@@ -452,16 +512,19 @@ final class QuoteStore: ObservableObject {
         taxOverride = nil
         overrideTaxRate = false
         taxRate = defaultTaxPct
-        taxLookupInProgress = customer != nil
         taxLookupError = nil
         taxLookupMessage = nil
         taxResolutionId = nil
+        if self.customer?.id != customer?.id {
+            shipment = SaleShipment(address: SaleDestinationAddress(customer: customer).normalized)
+        }
         self.customer = customer.map { $0.withTaxExempt($0.hasActiveTaxExemption) }
+        taxLookupInProgress = customer != nil && !manualFreight
         taxContextRevision += 1
     }
 
     func setTaxRate(_ pct: Double, isAdmin: Bool) {
-        guard isAdmin, SaleTaxPercentage.isValid(pct) else { return }
+        guard isAdmin || manualFreight, SaleTaxPercentage.isValid(pct) else { return }
         taxLookupGeneration += 1
         taxRateIsExplicit = true
         overrideTaxRate = true
@@ -476,7 +539,8 @@ final class QuoteStore: ObservableObject {
     func setLocation(_ code: String) {
         guard location != code else { return }
         location = code
-        guard fulfillment == .pickup || overrideTaxRate else { return }
+        guard fulfillment == .pickup || overrideTaxRate || manualFreight else { return }
+        shipment.reason = ""
         invalidateAutomaticTax()
     }
 
@@ -485,7 +549,8 @@ final class QuoteStore: ObservableObject {
         overrideTaxRate = false
         taxOverride = nil
         taxRateIsExplicit = false
-        taxLookupInProgress = customer != nil
+        if manualFreight { taxRate = 0 }
+        taxLookupInProgress = customer != nil && !manualFreight
         taxLookupError = nil
         taxLookupMessage = nil
         taxResolutionId = nil
@@ -495,6 +560,7 @@ final class QuoteStore: ObservableObject {
     func setFulfillment(_ fulfillment: SaleFulfillment) {
         guard self.fulfillment != fulfillment else { return }
         self.fulfillment = fulfillment
+        shipment.reason = ""
         invalidateAutomaticTax()
     }
 
@@ -505,7 +571,7 @@ final class QuoteStore: ObservableObject {
 
     func applyCustomerTaxRate() async {
         // A queued view callback must not replace an administrator's newer edit.
-        guard !overrideTaxRate else { return }
+        guard !overrideTaxRate && !manualFreight else { return }
         taxLookupGeneration += 1
         let generation = taxLookupGeneration
         let requestedFulfillment = fulfillment
@@ -533,11 +599,17 @@ final class QuoteStore: ObservableObject {
         }
 
         do {
-            let result = try await taxRateLoader(
-                customer.id,
-                requestedFulfillment,
-                requestedFulfillment == .pickup ? requestedLocation.nilIfBlank : nil
-            )
+            let result: CustomerTaxRateResponse
+            if let taxRateLoader {
+                result = try await taxRateLoader(customer.id, requestedFulfillment,
+                    requestedFulfillment == .pickup ? requestedLocation.nilIfBlank : nil)
+            } else {
+                let address = shipment.address.normalized
+                let input = SaleTaxPreviewInput(customerId: customer.id, fulfillment: requestedFulfillment,
+                    location: requestedLocation.nilIfBlank,
+                    deliveryAddress: requestedFulfillment != .pickup && address.complete ? address : nil)
+                result = try await APIClient.shared.request("/sales/tax-preview", method: "POST", body: input)
+            }
             guard generation == taxLookupGeneration, self.customer?.id == customer.id else { return }
             guard let rate = result.rate else {
                 taxRateIsExplicit = false
@@ -590,7 +662,7 @@ final class QuoteStore: ObservableObject {
         // Preserve explicit price choices and any existing line discount.
         if let index = lines.firstIndex(where: {
             $0.itemType == itemType && $0.itemId == itemId
-                && $0.unitPrice == unitPrice && ($0.discount ?? 0) == 0
+                && $0.unitPrice == unitPrice && ($0.discount ?? 0) == 0 && $0.customerFetText == nil
         }) {
             lines[index].qty += quantity
             return
@@ -614,6 +686,12 @@ final class QuoteStore: ObservableObject {
         guard lines[index].qty != nextQuantity else { return }
         taxOverride = nil
         lines[index].qty = nextQuantity
+        capDiscount(at: index)
+    }
+
+    func updateCustomerFet(_ lineId: String, text: String) {
+        guard let index = lines.firstIndex(where: { $0.id == lineId && $0.itemType == "SKU" }) else { return }
+        lines[index].customerFetText = text
     }
 
     func updatePrice(_ lineId: String, unitPrice: Double) {
@@ -622,6 +700,7 @@ final class QuoteStore: ObservableObject {
         guard lines[index].unitPrice != nextPrice else { return }
         taxOverride = nil
         lines[index].unitPrice = nextPrice
+        capDiscount(at: index)
         updatePriceSource(at: index)
     }
 
@@ -640,11 +719,18 @@ final class QuoteStore: ObservableObject {
         lines.removeAll { $0.id == lineId }
     }
 
+    private func capDiscount(at index: Int) {
+        let line = lines[index]
+        if let amount = line.discount {
+            lines[index].discount = min(amount, Self.roundMoney(line.unitPrice * Double(line.qty)))
+        }
+    }
+
     func roundTotal(to target: Double) {
         let target = Self.roundMoney(target)
-        guard target > 0 else { return }
+        guard target.isFinite && target > 0 && target <= 9_999_999_999.99 else { return }
         let effectiveRate = effectiveTaxRate / 100
-        guard let plan = Self.roundTotalPlan(lines: lines, taxRate: effectiveRate, target: target) else { return }
+        guard let plan = Self.roundTotalPlan(lines: lines, taxRate: effectiveRate, target: target, fee: deliveryFee) else { return }
         for (index, planned) in zip(lines.indices, plan.lines) {
             lines[index].unitPrice = planned.unitPrice
             lines[index].discount = planned.discount
@@ -655,11 +741,16 @@ final class QuoteStore: ObservableObject {
 
     func seed(from sale: Sale, customer: QuoteCustomer) {
         generation = UUID()
+        submission = nil
         pricingContextGeneration += 1
         priceLevelAtQuote = sale.priceLevelAtQuote
         taxLookupGeneration += 1
         taxRateIsExplicit = true
-        overrideTaxRate = sale.taxEvidence?.type == "SALE_RATE_OVERRIDE"
+        overrideTaxRate = sale.taxEvidence?.type == "SALE_RATE_OVERRIDE" ||
+            (sale.taxEvidence?.type == "FREIGHT_MANUAL_RATE" && !customer.hasActiveTaxExemption)
+        shipment = SaleShipment(address: (sale.deliveryAddressData ?? SaleDestinationAddress(customer: customer)).normalized,
+            fee: sale.deliveryFee ?? "0", estimatedDay: String(sale.estimatedDeliveryAt?.prefix(10) ?? ""),
+            reason: sale.manualTaxRateReason ?? "")
         self.customer = customer.withTaxExempt(customer.hasActiveTaxExemption)
         lines = sale.lines.map { line in
             let unitPrice = Double(line.unitPrice) ?? 0
@@ -676,7 +767,8 @@ final class QuoteStore: ObservableObject {
                 standardUnitPrice: line.standardUnitPrice.flatMap(Double.init),
                 priceSource: line.priceSource,
                 resolvedUnitPrice: unitPrice,
-                resolvedPriceSource: line.priceSource
+                resolvedPriceSource: line.priceSource,
+                customerFetText: line.customerFetPerUnit
             )
         }
         taxRate = SaleTaxPercentage.fromFraction(Double(sale.taxRate) ?? 0)
@@ -692,7 +784,7 @@ final class QuoteStore: ObservableObject {
         location = sale.location
         fulfillment = sale.fulfillment ?? .delivery
 
-        let needsAutomaticRefresh = !overrideTaxRate && (
+        let needsAutomaticRefresh = !overrideTaxRate && !manualFreight && (
             sale.taxRateSource == "DEFAULT"
                 || sale.taxEvidence?.type == "SHOP_DEFAULT_PICKUP"
                 || sale.taxEvidence?.type == "SHOP_DEFAULT_MISSING_CUSTOMER_ADDRESS"
@@ -711,6 +803,7 @@ final class QuoteStore: ObservableObject {
 
     func clear() {
         generation = UUID()
+        submission = nil
         pricingContextGeneration += 1
         pricingPolicyTask?.cancel()
         pricingPolicyTask = nil
@@ -736,11 +829,15 @@ final class QuoteStore: ObservableObject {
         pendingCreationInput = nil
         location = ""
         fulfillment = .delivery
+        shipment = SaleShipment()
     }
 
     func saleInput() throws -> SaleUpsertInput {
-        guard fulfillment != .freight else {
-            throw APIError(status: 400, message: "sales.freightEditInWeb")
+        if let issue = shipment.validation(for: fulfillment, requireAddress: false) {
+            throw APIError(status: 400, message: issue)
+        }
+        if manualFreight && !overrideTaxRate && customer?.taxExempt != true {
+            throw APIError(status: 400, message: "shipment.invalidRate")
         }
         guard !hasUnconfirmedCreation else { throw QuotePricingError.unconfirmedCreation }
         guard let customer else {
@@ -756,6 +853,9 @@ final class QuoteStore: ObservableObject {
         if pricingEnabled == true, hasUnresolvedPrices {
             throw QuotePricingError.reviewRequired
         }
+        guard lines.allSatisfy(\.hasValidCustomerFet) else {
+            throw APIError(status: 400, message: "saleForm.invalidCustomerFet")
+        }
         if pricingEnabled == true, lines.contains(where: { line in
             !Self.validMoney(line.unitPrice, allowZero: true) || line.qty < 1
                 || !Self.validMoney(line.discount ?? 0, allowZero: true)
@@ -764,7 +864,10 @@ final class QuoteStore: ObservableObject {
             throw QuotePricingError.invalidPrice
         }
 
-        return SaleUpsertInput(
+        // ID-less edits of repeated SKUs need an explicit component on each
+        // occurrence when one of the tires already has a customer FET amount.
+        let componentSKUs = Set(lines.filter { $0.customerFetText != nil }.map(\.itemId))
+        var input = SaleUpsertInput(
             customerId: customer.id,
             taxRate: (effectiveTaxRate * 10_000).rounded() / 1_000_000,
             taxAmount: customer.taxExempt && !overrideTaxRate ? nil : taxOverride,
@@ -781,10 +884,20 @@ final class QuoteStore: ObservableObject {
                     description: $0.description,
                     qty: $0.qty,
                     unitPrice: $0.unitPrice,
-                    discount: $0.discount
+                    discount: $0.discount,
+                    customerFetPerUnit: $0.itemType == "SKU" && componentSKUs.contains($0.itemId)
+                        ? ($0.customerFet ?? 0) : nil
                 )
             }
         )
+        input.deliveryFee = deliveryFee
+        if fulfillment != .pickup {
+            let address = shipment.address.normalized
+            input.deliveryAddress = address.complete ? address : nil
+            input.estimatedDeliveryAt = shipment.estimatedDay.nilIfBlank
+            input.manualTaxRateReason = manualFreight ? shipment.reason.nilIfBlank : nil
+        }
+        return input
     }
 
     private static func roundMoney(_ value: Double) -> Double {
@@ -797,7 +910,7 @@ final class QuoteStore: ObservableObject {
             ? lines[index].resolvedPriceSource : "OVERRIDE"
     }
 
-    private static func roundTotalPlan(lines: [QuoteLine], taxRate: Double, target: Double) -> (lines: [QuoteLine], taxAmount: Double)? {
+    private static func roundTotalPlan(lines: [QuoteLine], taxRate: Double, target: Double, fee: Double) -> (lines: [QuoteLine], taxAmount: Double)? {
         let base = lines.reduce(0) { $0 + $1.unitPrice * Double($1.qty) }
         guard base > 0 else { return nil }
 
@@ -813,7 +926,9 @@ final class QuoteStore: ObservableObject {
             }
         }
 
-        let factor = targetSubtotal / base
+        let items = roundMoney(targetSubtotal - fee)
+        guard items >= 0 else { return nil }
+        let factor = items / base
         var adjusted = lines.map { line in
             var next = line
             next.unitPrice = Foundation.ceil(line.unitPrice * factor * 100) / 100
@@ -822,11 +937,18 @@ final class QuoteStore: ObservableObject {
         }
 
         let sum = roundMoney(adjusted.reduce(0) { $0 + roundMoney($1.unitPrice * Double($1.qty)) })
-        let discount = roundMoney(sum - targetSubtotal)
+        let discount = roundMoney(sum - items)
         if discount > 0, let index = adjusted.indices.max(by: {
             adjusted[$0].unitPrice * Double(adjusted[$0].qty) < adjusted[$1].unitPrice * Double(adjusted[$1].qty)
         }) {
-            adjusted[index].discount = discount
+            var cents = Int((discount * 100).rounded())
+            for position in [index] + adjusted.indices.filter({ $0 != index }) where cents > 0 {
+                let capacity = Int((adjusted[position].unitPrice * Double(adjusted[position].qty) * 100).rounded())
+                let applied = min(cents, max(0, capacity))
+                adjusted[position].discount = Double(applied) / 100
+                cents -= applied
+            }
+            guard cents == 0 else { return nil }
         }
 
         return (adjusted, roundMoney(target - targetSubtotal))

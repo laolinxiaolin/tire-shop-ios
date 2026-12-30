@@ -34,7 +34,7 @@ private enum CustomerDocumentKinds {
     }
 }
 
-private enum CustomerCrmLabels {
+enum CustomerCrmLabels {
     static let interactionTypes: [(InteractionType, String)] = [
         ("CALL", "Call"),
         ("VISIT", "Visit"),
@@ -92,7 +92,15 @@ struct CustomerDetailNativeView: View {
     @State private var salespersonOptions: [CustomerSalesperson] = []
     @State private var relationship: RelationshipSummary?
     @State private var interactions: [CustomerInteraction] = []
-    @State private var followUps: [CustomerFollowUp] = []
+    @State private var followUpFilter = CustomerFollowUpFilter.open
+    @StateObject private var followUpPages = PagedListStore<CustomerFollowUp, CustomerFollowUpQuery> { query, page, size in
+        try await CrmAPI().followUps(status: query.filter.status, overdue: query.filter.overdueOnly,
+                                     customerId: query.customerId, page: page, pageSize: size)
+    }
+    @State private var editingRecord: CustomerRelationshipRecord?
+    @State private var interactionToDelete: CustomerInteraction?
+    @State private var relationshipProblem: String?
+    @State private var relationshipRequest = UUID()
     @State private var assignableUsers: [AssignableUser] = []
 
     @State private var loading = false
@@ -480,6 +488,12 @@ struct CustomerDetailNativeView: View {
                     Label(uploadingDocument ? "Uploading..." : "Upload document", systemImage: "doc.badge.plus")
                 }
                 .disabled(uploadingDocument)
+
+                RemoteUploadButton(target: .customer, recordID: customer.id, metadata: ["kind": uploadKind], onAttached: { ids in
+                    guard !ids.isEmpty, canManageCustomers else { return }
+                    Task { await reloadCustomer() }
+                })
+                .disabled(uploadingDocument)
             }
 
             let docs = customer.documents ?? []
@@ -656,6 +670,8 @@ struct CustomerDetailNativeView: View {
                                             .font(.caption)
                                     }
 
+                                    CounterReaderLink(invoice: invoice.id, reference: invoice.sale.ref,
+                                                      customer: customer.company ?? customer.name).font(.caption)
                                     Button {
                                         paymentContext = CustomerPaymentContext(invoice: invoice, customerId: customer.id)
                                     } label: {
@@ -670,6 +686,10 @@ struct CustomerDetailNativeView: View {
                 }
             }
 
+            CustomerRetailPaymentSection(customer: customer) { approved in
+                guard self.customer?.id == customer.id else { return }
+                self.customer?.retailOnlinePaymentEnabled = approved
+            }
             priceTierSection(customer)
 
             if canViewEmployees {
@@ -806,6 +826,10 @@ struct CustomerDetailNativeView: View {
         Form {
             messageSections
 
+            if let relationshipProblem {
+                InlineErrorText(message: relationshipProblem)
+                Button(i18n.t("common.retry")) { Task { await loadRelationshipData() } }
+            }
             if let relationship {
                 Section {
                     RowLine(title: "Last purchase", subtitle: relationship.lastPurchaseAt.map(AppFormat.shortDate) ?? "Never")
@@ -824,6 +848,18 @@ struct CustomerDetailNativeView: View {
             interactionsSection(customer)
             followUpsSection(customer)
         }
+        .sheet(item: $editingRecord) { entry in
+            CustomerRelationshipEditor(record: entry, staff: assignableUsers) {
+                Task { await loadRelationshipData() }
+            }
+        }
+        .alert(i18n.shop("Delete interaction?", "删除互动记录？"), isPresented: Binding(
+            get: { interactionToDelete != nil }, set: { if !$0 { interactionToDelete = nil } }
+        ), presenting: interactionToDelete) { record in
+            Button(i18n.t("common.cancel"), role: .cancel) {}
+            Button(i18n.shop("Delete", "删除"), role: .destructive) { Task { await deleteInteraction(record) } }
+        } message: { Text($0.summary) }
+        .onChange(of: followUpFilter) { Task { await loadFollowUps() } }
     }
 
     private func interactionsSection(_ customer: Customer) -> some View {
@@ -882,13 +918,17 @@ struct CustomerDetailNativeView: View {
                                 .foregroundStyle(Theme.muted)
                         }
                         if canManageCrm {
-                            Button(role: .destructive) {
-                                Task { await deleteInteraction(interaction) }
-                            } label: {
-                                Label(deletingInteractionId == interaction.id ? "Deleting..." : "Delete", systemImage: "trash")
+                            AdaptiveStack {
+                                Button { editingRecord = .interaction(interaction) } label: {
+                                    Label(i18n.shop("Edit", "编辑"), systemImage: "pencil")
+                                }
+                                Button(role: .destructive) { interactionToDelete = interaction } label: {
+                                    Label(i18n.shop("Delete", "删除"), systemImage: "trash")
+                                }
                             }
+                            .buttonStyle(.bordered)
                             .font(.caption)
-                            .disabled(deletingInteractionId == interaction.id)
+                            .disabled(deletingInteractionId != nil)
                         }
                     }
                     .padding(.vertical, Theme.Space.xs)
@@ -922,11 +962,13 @@ struct CustomerDetailNativeView: View {
                 .disabled(savingFollowUp || followUpTitle.nilIfBlank == nil)
             }
 
-            if followUps.isEmpty {
+            SectionTabs(i18n.shop("Follow-ups", "跟进"), selection: $followUpFilter,
+                        options: CustomerFollowUpFilter.allCases, style: .filter) { $0.title(i18n) }
+            if followUpPages.items.isEmpty && !followUpPages.loading && followUpPages.errorMessage == nil {
                 Text("No follow-ups.")
                     .foregroundStyle(Theme.muted)
             } else {
-                ForEach(followUps) { followUp in
+                ForEach(followUpPages.items) { followUp in
                     VStack(alignment: .leading, spacing: Theme.Space.xs) {
                         AdaptiveStack {
                             Text(followUp.title)
@@ -951,6 +993,8 @@ struct CustomerDetailNativeView: View {
                         }
                         if canManageCrm {
                             AdaptiveStack {
+                                Button(i18n.shop("Edit", "编辑")) { editingRecord = .followUp(followUp) }
+                                    .buttonStyle(.bordered)
                                 if followUp.status == "OPEN" {
                                     Button("Complete") {
                                         Task { await setFollowUp(followUp, status: "DONE") }
@@ -974,6 +1018,7 @@ struct CustomerDetailNativeView: View {
                     .padding(.vertical, Theme.Space.xs)
                 }
             }
+            PagedListFooter(store: followUpPages)
         } header: {
             Text("Follow-Ups")
         }
@@ -1095,22 +1140,33 @@ struct CustomerDetailNativeView: View {
     }
 
     @MainActor
+    private func loadFollowUps() async {
+        guard canViewCrm else { return }
+        await followUpPages.reload(scope: CustomerFollowUpQuery(customerId: id, filter: followUpFilter))
+    }
+
+    @MainActor
     private func loadRelationshipData() async {
+        guard canViewCrm else { return }
+        let request = UUID()
+        relationshipRequest = request
+        relationshipProblem = nil
+        let session = AppSessionIdentity(auth)
+        async let page: Void = loadFollowUps()
         do {
             async let summaryTask = CrmAPI().relationshipSummary(customerId: id)
             async let interactionsTask = CrmAPI().interactions(customerId: id)
-            async let followUpsTask = CrmAPI().followUps(customerId: id, pageSize: 200)
-            relationship = try await summaryTask
-            interactions = try await interactionsTask
-            followUps = try await followUpsTask.items
-            if canManageCrm {
-                assignableUsers = (try? await CrmAPI().assignableUsers()) ?? []
-            }
+            let staff = canManageCrm ? (try? await CrmAPI().assignableUsers()) ?? [] : []
+            let (summary, entries) = try await (summaryTask, interactionsTask)
+            guard session.isCurrent(auth), relationshipRequest == request, !Task.isCancelled else { return }
+            relationship = summary
+            interactions = entries
+            assignableUsers = staff
         } catch {
-            relationship = nil
-            interactions = []
-            followUps = []
+            guard session.isCurrent(auth), relationshipRequest == request, !Task.isCancelled else { return }
+            relationshipProblem = error.localizedDescription
         }
+        await page
     }
 
     @MainActor
@@ -1431,6 +1487,7 @@ struct CustomerDetailNativeView: View {
 
     @MainActor
     private func deleteInteraction(_ interaction: CustomerInteraction) async {
+        guard canManageCrm, deletingInteractionId == nil, interaction.customerId == id else { return }
         deletingInteractionId = interaction.id
         clearMessages()
         do {

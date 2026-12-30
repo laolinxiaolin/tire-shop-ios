@@ -26,34 +26,130 @@ enum BrowsingRecords {
     }
 }
 
+extension GeometryProxy {
+    /// The SDK adds this query in iOS 27.1. Xcode 27.0 ships SwiftUI 8.0.84.
+    var activeDivision: CGRect? {
+        #if canImport(SwiftUI, _version: 8.0.85)
+        if #available(iOS 27.1, *) {
+            return reservedRegions(kind: .division).first?.frame
+        }
+        #endif
+        return nil
+    }
+}
+
 enum BrowsingWorkspaceLayout {
-    /// Leaves enough room for a useful scan column and a readable detail pane.
-    /// The outer app sidebar can collapse independently before this workspace
-    /// falls back to the compact push-navigation workflow.
+    static let minimumSplitWidth: CGFloat = 760
+    static let sidebarWidth: CGFloat = 280
+
+    /// Keep the same tab shell when a phone opens, closes or enters side-by-side
+    /// multitasking. A persistent sidebar must leave both working panes usable.
+    static func usesSidebar(width: CGFloat, horizontalSizeClass: UserInterfaceSizeClass?) -> Bool {
+        horizontalSizeClass == .regular && width >= minimumSplitWidth + sidebarWidth + 1
+    }
+
     static func usesSplitView(
         width: CGFloat,
         horizontalSizeClass: UserInterfaceSizeClass?,
         textSize: DynamicTypeSize = .large
     ) -> Bool {
-        horizontalSizeClass == .regular && width >= 760 && !textSize.isAccessibilitySize
+        horizontalSizeClass == .regular && width >= minimumSplitWidth && !textSize.isAccessibilitySize
+    }
+
+    struct Split: Equatable {
+        let axis: Axis
+        let listLength: CGFloat
+        let gap: CGFloat
+    }
+
+    static func split(
+        size: CGSize,
+        division: CGRect?,
+        horizontalSizeClass: UserInterfaceSizeClass?,
+        textSize: DynamicTypeSize
+    ) -> Split? {
+        guard horizontalSizeClass == .regular, !textSize.isAccessibilitySize else { return nil }
+        if let division, !division.isEmpty, division.intersects(CGRect(origin: .zero, size: size)) {
+            // The fold can be off center because a vertical system bar occupies
+            // just one side. Its coordinates are local to the working area.
+            if division.height > division.width {
+                guard division.minX >= 320, size.width - division.maxX >= 320 else { return nil }
+                return Split(axis: .horizontal, listLength: division.minX, gap: division.width)
+            }
+            guard size.width >= 320, division.minY >= 320, size.height - division.maxY >= 320 else { return nil }
+            return Split(axis: .vertical, listLength: division.minY, gap: division.height)
+        }
+        guard usesSplitView(width: size.width, horizontalSizeClass: horizontalSizeClass, textSize: textSize)
+        else { return nil }
+        return Split(axis: .horizontal, listLength: min(420, max(320, size.width * 0.38)), gap: 0)
     }
 }
 
-/// The app shell already owns navigation. These panes share that stack so a
-/// second split-view toolbar doesn't consume another row above the filters.
+/// Keep an active detail and its sheets mounted through a fold. A compact
+/// launch still uses the list's native NavigationLinks. Only an inline selection
+/// that was visible in a split is retained when that split collapses.
 struct BrowsingWorkspaceColumns<ListPane: View, DetailPane: View>: View {
-    let width: CGFloat
-    @ViewBuilder let list: () -> ListPane
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.dynamicTypeSize) private var textSize
+    @State private var retainedID: String?
+
+    let selectionID: String?
+    var allowsSplit = true
+    let clearSelection: (String) -> Void
+    @ViewBuilder let list: (Bool) -> ListPane
     @ViewBuilder let detail: () -> DetailPane
 
     var body: some View {
-        HStack(spacing: 0) {
-            list()
-                .frame(width: min(420, max(320, width * 0.38)))
-                .frame(maxHeight: .infinity, alignment: .top)
-            Divider()
-            detail()
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        GeometryReader { proxy in
+            let split = allowsSplit ? BrowsingWorkspaceLayout.split(
+                size: proxy.size,
+                division: proxy.activeDivision,
+                horizontalSizeClass: sizeClass,
+                textSize: textSize
+            ) : nil
+            let detailOnly = split == nil && retainedID != nil && retainedID == selectionID
+            let vertical = split?.axis == .vertical
+            let layout = vertical
+                ? AnyLayout(VStackLayout(spacing: 0))
+                : AnyLayout(HStackLayout(spacing: 0))
+
+            layout {
+                if !detailOnly {
+                    list(split != nil)
+                        .frame(width: vertical ? nil : split?.listLength, height: vertical ? split?.listLength : nil)
+                }
+                if let split {
+                    if split.gap > 0 {
+                        Color.clear
+                            .frame(width: vertical ? nil : split.gap, height: vertical ? split.gap : nil)
+                    } else {
+                        Divider()
+                    }
+                }
+                if split != nil || detailOnly {
+                    detail()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                }
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .onChange(of: split != nil, initial: true) { _, expanded in
+                if expanded { retainedID = selectionID }
+            }
+            .onChange(of: selectionID) { _, selection in
+                retainedID = split == nil ? nil : selection
+            }
+            .navigationBarBackButtonHidden(detailOnly)
+            .toolbar {
+                if detailOnly, let retainedID {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            clearSelection(retainedID)
+                        } label: {
+                            Label("Back", systemImage: "chevron.backward")
+                        }
+                    }
+                }
+            }
         }
     }
 }

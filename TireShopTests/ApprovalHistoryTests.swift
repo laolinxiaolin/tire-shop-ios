@@ -11,6 +11,36 @@ final class ApprovalHistoryTests: XCTestCase {
         """.utf8))
     }
 
+    func testPendingQueueUsesServerPageSizeAndDeduplicatesOverlappingPages() async throws {
+        var visited: [Int] = []
+        let rows: [ApprovalRequest] = try await ApprovalHistoryLoader.allPages { page, _ in
+            visited.append(page)
+            let ids = page == 1 ? ["one", "two"] : ["two", "three"]
+            return Paged(items: try ids.map { try self.request($0, status: "PENDING", decidedAt: "") },
+                         total: 4, page: page, pageSize: 2)
+        }
+        XCTAssertEqual(visited, [1, 2])
+        XCTAssertEqual(rows.map(\.id), ["one", "two", "three"])
+    }
+
+    func testNestedApprovalDetailsShowEachBillAndItsAmount() {
+        let rows = ApprovalContextFields.rows(.object(["bills": .array([
+            .object(["amount": .number(1.23), "description": .string("Freight")]),
+            .object(["amount": .number(50), "description": .string("Supplier")])
+        ])]))
+        XCTAssertEqual(rows.count, 4)
+        XCTAssertEqual(rows.first?.0, "Bills 1 · Amount")
+        XCTAssertEqual(rows.first?.1, AppFormat.money(1.23))
+        XCTAssertEqual(rows.last?.1, "Supplier")
+    }
+
+    func testGeneralSettingsOnlyPatchFieldsChangedByThisOperator() throws {
+        let settings = GeneralSettings(timezone: "UTC", defaultTaxRate: 0.08, storefrontLocation: "MAIN", storefrontHideOutOfStock: false)
+        let patch = settings.changes(timezone: "UTC", tax: 0.08, location: "MAIN", hideSoldOut: true)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(patch)) as? [String: Bool])
+        XCTAssertEqual(payload, ["storefrontHideOutOfStock": true])
+    }
+
     func testHistoryFetchesEveryDecidedStatusAndLaterPagesInDecisionOrder() async throws {
         var requests: [String: [Int]] = [:]
         let rows = try await ApprovalHistoryLoader.load { status, page, size in

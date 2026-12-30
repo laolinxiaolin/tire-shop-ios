@@ -38,6 +38,50 @@ final class AuthStoreTests: XCTestCase {
         SavedSession(token: token, serverURL: Server.baseURL.absoluteString)
     }
 
+    func testPasswordChangeRotatesSessionAndHandlesWrongPassword() async throws {
+        let (api, stub) = sessionClient([
+            .http(200, Self.currentUserJSON),
+            .http(401, #"{"message":"Invalid password"}"#),
+            .http(200, #"{"ok":true,"accessToken":"new-test-token"}"#)
+        ])
+        let storage = MemorySessionStorage(session: savedSession())
+        let auth = AuthStore(api: api, storage: storage)
+        await auth.restore()
+        let identity = AppSessionIdentity(auth)
+        do {
+            try await auth.changePassword(current: "incorrect", new: "replacement")
+            XCTFail("Wrong password should fail")
+        } catch {
+            XCTAssertEqual((error as? APIError)?.status, 401)
+        }
+        XCTAssertTrue(identity.isCurrent(auth))
+        try await auth.changePassword(current: "test-password", new: "replacement")
+        XCTAssertFalse(identity.isCurrent(auth))
+        XCTAssertEqual(storage.session?.token, "new-test-token")
+        XCTAssertEqual(api.token, "new-test-token")
+        XCTAssertEqual(stub.requests.last?.url?.path, "/api/auth/change-password")
+        XCTAssertEqual(stub.requests.last?.httpMethod, "POST")
+    }
+
+    func testLatePasswordChangeCannotUndoSignOut() async {
+        let (api, stub) = sessionClient([.http(200, Self.currentUserJSON), .deferred])
+        let started = expectation(description: "Password request started")
+        stub.onDeferredRequest = { started.fulfill() }
+        let storage = MemorySessionStorage(session: savedSession())
+        let auth = AuthStore(api: api, storage: storage)
+        await auth.restore()
+        let request = Task { try await auth.changePassword(current: "test-password", new: "replacement") }
+        await fulfillment(of: [started], timeout: 2)
+        auth.signOut()
+        stub.completeDeferred(with: .http(200, #"{"ok":true,"accessToken":"new-test-token"}"#))
+        do {
+            try await request.value
+            XCTFail("Changed the active session")
+        } catch { XCTAssertTrue(error is CancellationError) }
+        XCTAssertNil(storage.session)
+        XCTAssertNil(api.token)
+    }
+
     func testPasswordLoginPersistsSession() async throws {
         let api = loginClient()
         let storage = MemorySessionStorage()

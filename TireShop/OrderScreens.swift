@@ -16,44 +16,134 @@ final class OrdersListStore: PagedListStore<Order, String> {
     }
 }
 
+private struct StaffOrderSummary: Codable, Identifiable {
+    let id, status, fulfillment, createdAt, total: String
+    let ref, handoffState, paidAt, fulfillmentStatus, retailPickupAt, retailPickupTimeZone: String?
+    let customer: OrderCustomerRef?
+    let storefrontPrepaid: Bool?
+    struct Sale: Codable {
+        let id: String
+        let ref, status, handoffInvoiceVoidedAt: String?
+    }
+    let customerUser: OrderUserRef?
+    let sale: Sale?
+    let remainingQty: Int?
+    var closed: Bool {
+        status == "CANCELLED" || sale?.handoffInvoiceVoidedAt != nil ||
+            (status == "CONFIRMED" && sale == nil) || ["DRAFT", "QUOTE", "CANCELLED"].contains(sale?.status ?? "")
+    }
+}
+
+private struct StaffOrderQuery: Equatable {
+    var queue = "ACTIVE"
+    var status = ""
+    var method = ""
+}
+
 struct OrdersListNativeView: View {
-    @State private var status = "PENDING"
-    @StateObject private var store = OrdersListStore()
-    private let statuses = ["PENDING", "CONFIRMED", "CANCELLED"]
+    @EnvironmentObject private var auth: AuthStore
+    @EnvironmentObject private var i18n: I18nStore
+    @State private var filter = StaffOrderQuery()
+    @StateObject private var store = PagedListStore<StaffOrderSummary, StaffOrderQuery> { scope, page, size in
+        var path = "/orders?queue=\(scope.queue)&page=\(page)&pageSize=\(size)"
+        if !scope.status.isEmpty { path += "&status=\(scope.status)" }
+        if !scope.method.isEmpty { path += "&method=\(scope.method)" }
+        return try await APIClient.shared.request(path, cachePolicy: .reloadIgnoringLocalCacheData)
+    }
 
     var body: some View {
-        AdaptiveFilterList(onRefresh: { await store.reload(status: status) }) {
-            SectionTabs("Status", selection: $status, options: statuses, label: \.capitalized)
-                .padding(.horizontal, Theme.Space.lg)
-                .padding(.bottom, Theme.Space.sm)
+        AdaptiveFilterList(onRefresh: { await store.reload(scope: filter) }) {
+            VStack(alignment: .leading) {
+                SectionTabs(i18n.shop("Queue", "队列"), selection: $filter.queue,
+                            options: ["ACTIVE","FULFILLED","REVIEW","ALL"], label: { i18n.orderLabel($0) })
+                ViewThatFits(in: .horizontal) {
+                    HStack { filters }
+                    VStack(alignment: .leading) { filters }
+                }
+            }.padding(.horizontal, Theme.Space.lg)
         } rows: {
-            if !store.loaded {
-                LoadingView(label: "Loading...")
-            } else {
+            if !store.loaded { LoadingView(label: i18n.t("common.loading")) }
+            else {
                 ForEach(store.items) { order in
                     NavigationLink(value: AppRoute.orderDetail(order.id)) {
-                        RowLine(
-                            title: "\(order.ref ?? "Order") - \(order.customer.company ?? order.customer.name)",
-                            subtitle: "\(order.fulfillment.capitalized) - \(AppFormat.dateTime(order.createdAt))",
-                            trailing: AppFormat.money(order.total)
-                        )
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(order.ref ?? order.id).font(.headline)
+                            Text(order.customer?.company ?? order.customer?.name ?? "")
+                            if let user = order.customerUser {
+                                Text(user.email).font(.subheadline).foregroundStyle(.secondary)
+                            }
+                            if auth.has("sales.view"), let ref = order.sale?.ref {
+                                Label(ref, systemImage: "doc.text").font(.caption)
+                            }
+                            LabeledContent(i18n.orderLabel(order.fulfillment), value: AppFormat.money(order.total))
+                            if !order.closed, let remaining = order.remainingQty {
+                                Text(i18n.shop("\(remaining) remaining", "剩余 \(remaining) 件")).font(.caption)
+                            }
+                            if order.fulfillment == "PICKUP", let date = AppFormat.date(order.retailPickupAt) {
+                                let zone = order.retailPickupTimeZone.flatMap(TimeZone.init(identifier:)) ?? ShopClock.timeZone
+                                Text(AppFormat.dateTime(date, locale: .current, timeZone: zone) + " · " + zone.identifier)
+                                    .font(.footnote)
+                            }
+                            Text([i18n.orderLabel(order.status), order.handoffState.map { i18n.orderLabel($0) },
+                                  AppFormat.dateTime(order.createdAt)].compactMap { $0 }.joined(separator: " · "))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    .contextMenu {
+                        if auth.has("sales.view"), let sale = order.sale {
+                            NavigationLink(value: AppRoute.saleDetail(sale.id)) {
+                                Label(i18n.shop("View sale", "查看销售单"), systemImage: "doc.text")
+                            }
+                        }
                     }
                 }
                 if store.items.isEmpty && !store.loading && store.errorMessage == nil {
-                    Text("No \(status.lowercased()) orders.").foregroundStyle(Theme.muted)
+                    Text(i18n.shop("No orders", "暂无订单")).foregroundStyle(Theme.muted)
                 }
                 PagedListFooter(store: store)
             }
         }
         .background(Theme.background)
-        .task(id: status) { await store.reload(status: status) }
+        .onChange(of: filter.queue) { _, _ in filter.status = "" }
+        .task(id: filter) { if auth.canOperateShopOrders { await store.reload(scope: filter) } }
+        .modifier(ShopReadTracking(section: "orders", ids: placedOrderIDs))
+    }
+
+    private var placedOrderIDs: [String] {
+        guard store.scope == filter, let latest = store.latestPage else { return [] }
+        return latest.items.filter {
+            ShopUnreadCounts.isPlaced(prepaid: $0.storefrontPrepaid, paidAt: $0.paidAt)
+        }.map(\.id)
+    }
+
+    @ViewBuilder private var filters: some View {
+        Menu {
+            Picker(i18n.shop("Status", "状态"), selection: $filter.status) {
+                Text(i18n.orderLabel("ALL")).tag("")
+                ForEach(["PENDING","CONFIRMED","CANCELLED"], id: \.self) { Text(i18n.orderLabel($0)).tag($0) }
+            }
+            Picker(i18n.shop("Method", "方式"), selection: $filter.method) {
+                Text(i18n.orderLabel("ALL")).tag("")
+                ForEach(["PICKUP","DELIVERY","FREIGHT"], id: \.self) { Text(i18n.orderLabel($0)).tag($0) }
+            }
+        } label: {
+            let active = [filter.status, filter.method].filter { !$0.isEmpty }.map { i18n.orderLabel($0) }
+            Label(active.isEmpty ? i18n.shop("Filters", "筛选") : active.joined(separator: " · "), systemImage: "line.3.horizontal.decrease")
+        }
+        if auth.canOperateShopOrders {
+            NavigationLink(i18n.shop("Retail inquiries", "零售询价")) { RetailInquiriesView() }
+        }
     }
 }
 
 struct OrderDetailNativeView: View {
     let id: String
+    @EnvironmentObject private var auth: AuthStore
 
     @State private var order: Order?
+    @State private var operations: ShopOrderOperations?
+    @EnvironmentObject private var i18n: I18nStore
+    @State private var confirmAction: Bool?
     @State private var loaded = false
     @State private var errorMessage: String?
     @State private var working = false
@@ -61,14 +151,14 @@ struct OrderDetailNativeView: View {
     var body: some View {
         Group {
             if !loaded {
-                LoadingView(label: "Loading...")
+                LoadingView(label: i18n.shop("Loading...", "正在加载…"))
             } else if let order {
                 content(order)
             } else {
-                RetryView(message: errorMessage ?? "Order not found.") { Task { await load() } }
+                RetryView(message: errorMessage ?? i18n.shop("Order not found.", "找不到订单。")) { Task { await load() } }
             }
         }
-        .navigationTitle(order?.ref ?? "Order")
+        .navigationTitle(order?.ref ?? i18n.shop("Order", "订单"))
         .navigationBarTitleDisplayMode(.inline)
         .task { if !loaded { await load() } }
     }
@@ -76,43 +166,62 @@ struct OrderDetailNativeView: View {
     private func content(_ order: Order) -> some View {
         List {
             Section {
-                RowLine(title: "Status", subtitle: nil, trailing: order.status.capitalized)
-                RowLine(title: "Customer", subtitle: order.customer.company, trailing: order.customer.name)
-                RowLine(title: "Warehouse", subtitle: nil, trailing: order.location)
+                RowLine(title: i18n.shop("Status", "状态"), subtitle: nil, trailing: i18n.orderLabel(order.status))
+                RowLine(title: i18n.shop("Placed", "下单时间"), trailing: AppFormat.dateTime(order.createdAt))
+                RowLine(title: i18n.shop("Customer", "客户"), subtitle: order.customer.company, trailing: order.customer.name)
+                RowLine(title: i18n.shop("Warehouse", "仓库"), subtitle: nil, trailing: order.location)
                 if let email = order.customerUser?.email {
-                    RowLine(title: "Placed by", subtitle: nil, trailing: email)
+                    RowLine(title: i18n.shop("Placed by", "下单人"), subtitle: nil, trailing: email)
                 }
-                RowLine(title: "Fulfillment", subtitle: order.deliveryAddress, trailing: order.fulfillment.capitalized)
+                RowLine(title: i18n.shop("Fulfillment", "配送方式"), subtitle: order.deliveryAddress?.nilIfBlank ?? operations?.facts.deliveryAddressData?.display, trailing: i18n.orderLabel(order.fulfillment))
+                if let eta = operations?.facts.estimatedDeliveryAt {
+                    RowLine(title: i18n.shop("Estimated delivery", "预计送达"), trailing: AppFormat.dateTime(eta))
+                }
                 if let notes = order.notes, !notes.isEmpty {
-                    RowLine(title: "Notes", subtitle: notes, trailing: nil)
+                    RowLine(title: i18n.shop("Notes", "备注"), subtitle: notes, trailing: nil)
                 }
             }
 
-            Section("Lines") {
+            if let operations {
+                ShopOrderActions(order: order, details: operations) { await load() }
+                    .id(operations.handoffVersion)
+            }
+            NavigationLink(i18n.shop("Substitution authorization", "替代品授权")) {
+                ShopSubstitutionsView(orderID: order.id, pending: order.status == "PENDING")
+            }
+            Section(i18n.shop("Lines", "明细")) {
                 ForEach(order.lines) { line in
                     RowLine(
                         title: line.description,
-                        subtitle: "Qty \(line.qty) @ \(AppFormat.money(line.unitPrice))",
+                        subtitle: [operations?.lineNames[line.id].flatMap { $0 == line.description ? nil : $0 },
+                                   "\(line.qty) × \(AppFormat.money(line.unitPrice))"].compactMap { $0 }.joined(separator: " · "),
                         trailing: AppFormat.money(line.lineTotal)
                     )
                 }
-                RowLine(title: "Subtotal", subtitle: nil, trailing: AppFormat.money(order.subtotal))
-                RowLine(title: "Total", subtitle: nil, trailing: AppFormat.money(order.total))
+                RowLine(title: i18n.shop("Subtotal", "小计"), subtitle: nil, trailing: AppFormat.money(order.subtotal))
+                if let fee = operations?.facts.deliveryFee {
+                    RowLine(title: i18n.shop("Delivery fee", "配送费"), trailing: AppFormat.money(fee))
+                }
+                RowLine(title: i18n.shop("Total", "合计"), subtitle: nil, trailing: AppFormat.money(order.total))
             }
 
             if order.status == "PENDING" {
                 Section {
-                    PrimaryButton(title: "Confirm into Sale", loading: working) {
-                        Task { await act(confirm: true) }
+                    PrimaryButton(title: i18n.shop("Confirm into Sale", "确认并转为销售单"), loading: working) {
+                        confirmAction = true
                     }
-                    SecondaryButton(title: "Cancel order", disabled: working) {
-                        Task { await act(confirm: false) }
+                    SecondaryButton(title: i18n.shop("Cancel order", "取消订单"), disabled: working) {
+                        confirmAction = false
                     }
                 }
-            } else if let sale = order.sale ?? order.saleId.map({ OrderSaleRef(id: $0, ref: nil) }) {
+            } else if auth.has("sales.view"), let sale = order.sale ?? order.saleId.map({ OrderSaleRef(id: $0, ref: nil) }) {
                 Section {
                     NavigationLink(value: AppRoute.saleDetail(sale.id)) {
-                        RowLine(title: "View Sale", subtitle: nil, trailing: sale.ref)
+                        let payment = auth.has("payments.collect") && order.fulfillment == "PICKUP"
+                            && operations?.facts.retailPaymentMethod == "PAY_ON_FULFILLMENT"
+                            && operations?.closed == false && operations?.facts.paidAt == nil
+                        RowLine(title: payment ? i18n.shop("Record payment", "登记收款") : i18n.shop("View Sale", "查看销售单"),
+                                subtitle: nil, trailing: sale.ref)
                     }
                 }
             }
@@ -124,29 +233,44 @@ struct OrderDetailNativeView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .modifier(ShopReadTracking(section: "orders", ids: order.id == id && ShopUnreadCounts.isPlaced(
+            prepaid: operations?.facts.storefrontPrepaid, paidAt: operations?.facts.paidAt
+        ) ? [order.id] : []))
+        .alert(confirmAction == true ? i18n.shop("Confirm this order into a sale?", "将订单确认为销售单？") : i18n.shop("Cancel this order?", "取消订单？"),
+               isPresented: Binding(get: { confirmAction != nil }, set: { if !$0 { confirmAction = nil } }), presenting: confirmAction) { next in
+            Button(i18n.shop("Confirm", "确认")) { Task { await act(confirm: next) } }
+            Button(i18n.shop("Back", "返回"), role: .cancel) {}
+        }
     }
 
     @MainActor
     private func load() async {
         do {
-            order = try await OrdersAPI().get(id: id)
+            let data: ShopOrderOperations = try await APIClient.shared.request("/orders/" + id, cachePolicy: .reloadIgnoringLocalCacheData)
+            guard data.order.id == id else { throw URLError(.badServerResponse) }
+            order = data.order
+            operations = data
             errorMessage = nil
         } catch {
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not load order."
+            operations = nil
+            order = nil
+            errorMessage = (error as? LocalizedError)?.errorDescription ?? i18n.shop("Could not load order.", "无法加载订单。")
         }
         loaded = true
     }
 
     @MainActor
     private func act(confirm: Bool) async {
-        guard !working, order?.status == "PENDING" else { return }
+        guard auth.canOperateShopOrders, !working, order?.status == "PENDING" else { return }
         working = true
         defer { working = false }
         errorMessage = nil
         do {
             order = confirm ? try await OrdersAPI().confirm(id: id) : try await OrdersAPI().cancel(id: id)
+            NotificationCenter.default.post(name: .shopNotificationsChanged, object: nil)
+            await load()
         } catch {
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? "Action failed."
+            errorMessage = (error as? LocalizedError)?.errorDescription ?? i18n.shop("Action failed.", "操作失败。")
         }
     }
 }

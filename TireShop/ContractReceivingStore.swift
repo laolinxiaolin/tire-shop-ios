@@ -116,7 +116,7 @@ final class ContractReceivingStore: ObservableObject {
 
     private let container: Container
     private let api: ContractReceivingAPI
-    private var version: Int?
+    private(set) var version: Int?
 
     init(container: Container, api: ContractReceivingAPI = .init()) {
         self.container = container
@@ -243,3 +243,114 @@ final class ContractReceivingStore: ObservableObject {
         }
     }
 }
+
+struct ContractBatchRow: Codable, Equatable {
+    let lineId, shipmentId, containerLineId: String
+    let saleableQty, qcQty, damagedQty: Int
+    let cutoverDecision: String?
+    var total: Int { saleableQty + qcQty + damagedQty }
+}
+
+struct ContractBatchDraft: Identifiable, Equatable {
+    let source: ContractReceiptShipment
+    var id: String { source.id }
+    var saleable: String
+    var qc = "0"
+    var damaged = "0"
+    var decision = ""
+
+    init(_ shipment: ContractReceiptShipment) {
+        source = shipment
+        saleable = String(shipment.remainingQty)
+    }
+
+    var row: ContractBatchRow? {
+        guard let good = Int32(saleable), good >= 0, let held = Int32(qc), held >= 0,
+              let loss = Int32(damaged), loss >= 0, ["", "INCLUDED", "EXCLUDED"].contains(decision) else { return nil }
+        let row = ContractBatchRow(lineId: source.contractLineID, shipmentId: id, containerLineId: source.containerLineID,
+                                   saleableQty: Int(good), qcQty: Int(held), damagedQty: Int(loss),
+                                   cutoverDecision: decision.nilIfBlank)
+        return row.total <= source.remainingQty ? row : nil
+    }
+}
+
+struct ContractBatchSubmission: ContainerSubmissionPayload {
+    struct Body: Codable, Equatable {
+        let requestId: String
+        let expectedVersion: Int
+        let warehouseId, businessDate: String
+        let sourceEvidence: String?
+        let rows: [ContractBatchRow]
+        var previewHash: String?
+        var totalQty: Int { rows.reduce(0) { $0 + $1.total } }
+
+        static func preview(version: Int?, warehouse: String, day: String, evidence: String, drafts: [ContractBatchDraft],
+                            canConfirm: Bool) -> Self? {
+            guard let version, version > 0, let warehouse = warehouse.nilIfBlank, CheckDates.isValid(day),
+                  evidence.utf16.count <= 4000, Set(drafts.map(\.id)).count == drafts.count else { return nil }
+            var rows: [ContractBatchRow] = []
+            for draft in drafts {
+                guard let row = draft.row else { return nil }
+                if row.total == 0 { continue }
+                guard day >= draft.source.businessDate, day <= draft.source.currentBusinessDate,
+                      row.cutoverDecision == nil || (canConfirm && evidence.nilIfBlank != nil) else { return nil }
+                rows.append(row)
+            }
+            guard (1...200).contains(rows.count) else { return nil }
+            return Self(requestId: "receipt-impact-preview", expectedVersion: version, warehouseId: warehouse,
+                        businessDate: day, sourceEvidence: evidence.nilIfBlank, rows: rows)
+        }
+    }
+
+    struct Impact: Decodable {
+        struct Row: Decodable {
+            struct Bill: Decodable { let amount: Double; let vendor: String? }
+            let shipmentId, disposition: String
+            let qty: Int
+            let bill: Bill?
+        }
+        let allowed: Bool
+        let reasons: [String]
+        let previewHash, businessDate: String?
+        let totalQty, saleableQty, qcQty, damagedQty: Int?
+        let newPayableAmount, landedAmount: Double?
+        let rows: [Row]?
+
+        func authorizes(_ draft: Body) -> Bool {
+            guard allowed, reasons.isEmpty, previewHash?.nilIfBlank != nil, draft.businessDate == businessDate,
+                  draft.totalQty == totalQty, landedAmount != nil, newPayableAmount != nil else { return false }
+            return draft.rows.reduce(0) { $0 + $1.saleableQty } == saleableQty &&
+                draft.rows.reduce(0) { $0 + $1.qcQty } == qcQty &&
+                draft.rows.reduce(0) { $0 + $1.damagedQty } == damagedQty
+        }
+    }
+    struct Result: Decodable {
+        let requestId, containerId: String
+        let totalQty, version: Int
+    }
+    struct Lookup: Decodable {
+        let status: String
+        let result: Result?
+    }
+    static let storageName = "ContractBatchReceipts"
+    let orderId, containerId: String
+    let body: Body
+    var requestId: String { body.requestId }
+    var path: [String] { [orderId, "containers", containerId, "receipts"] }
+
+    init?(order: String, container: String, draft: Body, impact: Impact) {
+        guard impact.authorizes(draft) else { return nil }
+        orderId = order
+        containerId = container
+        body = Body(requestId: UUID().uuidString, expectedVersion: draft.expectedVersion,
+                    warehouseId: draft.warehouseId, businessDate: draft.businessDate,
+                    sourceEvidence: draft.sourceEvidence, rows: draft.rows, previewHash: impact.previewHash)
+    }
+
+    func confirms(_ result: Result) -> Bool {
+        result.containerId == containerId && result.requestId == body.requestId &&
+            result.totalQty == body.totalQty && result.version > body.expectedVersion
+    }
+}
+
+typealias ContractBatchJournal = ContainerSubmissionJournal<ContractBatchSubmission>

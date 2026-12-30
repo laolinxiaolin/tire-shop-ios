@@ -49,7 +49,7 @@ enum FinanceMoney {
         return difference > 0 ? difference : 0
     }
 
-    // The current manual-payment backend recognizes credit only when the
+    // Older manual-payment backends recognize credit only when the
     // excess is strictly greater than one cent. Preserve that tender in the
     // form and require correction instead of silently dropping or misbooking it.
     static func isUnsupportedCredit(_ excess: Double) -> Bool {
@@ -214,29 +214,49 @@ struct MoneyNativeView: View {
 
 private struct ReceivablesTabView: View {
     @EnvironmentObject private var i18n: I18nStore
+    @EnvironmentObject private var auth: AuthStore
     @StateObject private var balances = BalanceListStore<ReceivableCustomer> { page, size, q in
         try await MoneyAPI().receivables(page: page, pageSize: size, q: q)
     }
     @State private var query = ""
+    @State private var documentCustomer: ReceivableCustomer?
     @State private var collectTarget: ReceivableCustomer?
     @State private var emailTarget: ReceivableCustomer?
     @State private var statementPreview: PreviewFile?
     @State private var downloadingStatement = false
     @State private var failedStatement: ReceivableCustomer?
     @State private var statementError: String?
+    @State private var profile: AppRoute?
 
     var body: some View {
         MoneyBalanceList(kind: .receivables, balances: balances, query: $query) { row in
-            Button {
-                collectTarget = row
-            } label: {
-                MoneyBalanceRow(kind: .receivables, name: row.customer.company?.nilIfBlank ?? row.customer.name,
-                                amount: row.openBalance, itemCount: row.openCount, ageDays: row.ageDays)
+            HStack(spacing: Theme.Space.xs) {
+                Button {
+                    collectTarget = row
+                } label: {
+                    MoneyBalanceRow(kind: .receivables, name: row.customer.company?.nilIfBlank ?? row.customer.name,
+                                    amount: row.openBalance, itemCount: row.openCount, ageDays: row.ageDays, showsDetail: false)
+                }.buttonStyle(.plain)
+                Menu {
+                    Button { collectTarget = row } label: {
+                        Label(auth.has("payments.collect") ? i18n.accounting("Collect", "收款") : i18n.accounting("Open invoices", "未结发票"),
+                              systemImage: "banknote")
+                    }
+                    if auth.has("customers.view") {
+                        Button { profile = .customerDetail(id: row.id, name: row.customer.name) } label: {
+                            Label(i18n.accounting("Customer profile", "客户资料"), systemImage: "person.crop.circle")
+                        }
+                    }
+                    statementActions(row)
+                } label: {
+                    Label(i18n.t("common.actions") + " · " + row.customer.name, systemImage: "ellipsis.circle")
+                        .labelStyle(.iconOnly).frame(width: 44, height: 44)
+                }.buttonStyle(.borderless)
             }
-            .buttonStyle(.plain)
-            .swipeActions { statementActions(row) }
+            .swipeActions(allowsFullSwipe: false) { statementActions(row) }
             .contextMenu { statementActions(row) }
         }
+        .navigationDestination(item: $profile) { route in AppRouteDestinationView(route: route) }
         .overlay(alignment: .bottom) {
             if downloadingStatement {
                 ProgressView(i18n.t("money.preparingStatement"))
@@ -253,6 +273,10 @@ private struct ReceivablesTabView: View {
         } message: { _ in
             Text(statementError ?? "")
         }
+        .workbookExport(.receivables)
+        .sheet(item: $documentCustomer) { row in
+            AccountingDocuments(source: .customer(row.id), title: row.customer.company?.nilIfBlank ?? row.customer.name)
+        }
         .sheet(item: $collectTarget) { target in
             CollectReceivableSheet(customer: target.customer) {
                 Task { await balances.reload(query: query) }
@@ -268,6 +292,12 @@ private struct ReceivablesTabView: View {
 
     @ViewBuilder
     private func statementActions(_ row: ReceivableCustomer) -> some View {
+        if AccountingDocumentSource.customer(row.id).canRead(auth) {
+            Button { documentCustomer = row } label: {
+                Label(i18n.accounting("Documents", "附件"), systemImage: "paperclip")
+            }
+            .tint(.teal)
+        }
         Button {
             Task { await downloadStatement(row) }
         } label: {
@@ -275,12 +305,14 @@ private struct ReceivablesTabView: View {
         }
         .tint(Theme.primary)
         .disabled(downloadingStatement)
-        Button {
-            emailTarget = row
-        } label: {
-            Label(i18n.t("customerDetail.email"), systemImage: "envelope")
+        if auth.user?.isDemo != true {
+            Button {
+                emailTarget = row
+            } label: {
+                Label(i18n.accounting("Email statement", "发送对账单"), systemImage: "envelope")
+            }
+            .tint(.indigo)
         }
-        .tint(.indigo)
     }
 
     @MainActor
@@ -438,8 +470,83 @@ struct ReceivableCollectionDraft {
     }
 }
 
+/// Each line settles its own invoice. A short payment on one invoice never
+/// cancels out credit created on another, even if the grand totals match.
+struct ReceivableCollectionPlan: Equatable {
+    enum Problem: Equatable {
+        case invalidCredit, needsFullInvoice, unsupportedCent, redeemingCredit, insufficientCredit
+    }
+    private(set) var applications: [ReceivableApplication] = []
+    private(set) var invalidRows = Set<String>()
+    private(set) var invoiceCredit: [String: Double] = [:]
+    private(set) var totalApplied = 0.0
+    private(set) var totalShort = 0.0
+    private(set) var shortCount = 0
+    private(set) var credit = 0.0
+    private(set) var totalReceived = 0.0
+    private(set) var problem: Problem?
+    var canSubmit: Bool { !applications.isEmpty && invalidRows.isEmpty && problem == nil }
+    var needsConfirmation: Bool { shortCount > 0 || credit > 0 }
+
+    init(invoices: [(id: String, balance: Double)], draft: ReceivableCollectionDraft,
+         creditText: String, methodCode: String?, existingCredit: Double?) {
+        var applied: Int64 = 0, leftOpen: Int64 = 0, rowExcess: Int64 = 0
+        var target: Int?
+        var excessByInvoice: [String: Int64] = [:]
+        for invoice in invoices {
+            guard let text = draft.allocations[invoice.id]?.nilIfBlank else { continue }
+            let balance = draft.balance(invoiceId: invoice.id, original: invoice.balance)
+            guard let tender = CollectionMoney.cents(text), let due = CollectionMoney.cents(balance), due > 0 else {
+                invalidRows.insert(invoice.id)
+                continue
+            }
+            guard tender > 0 else { continue }
+            if tender >= due {
+                target = applications.count
+                let excess = tender - due
+                if excess > 0 {
+                    excessByInvoice[invoice.id] = excess
+                    invoiceCredit[invoice.id] = CollectionMoney.amount(cents: excess)
+                    rowExcess += excess
+                }
+            } else {
+                shortCount += 1
+                leftOpen += due - tender
+            }
+            applied += min(tender, due)
+            applications.append(.init(invoiceId: invoice.id, amount: CollectionMoney.amount(cents: tender)))
+        }
+        totalApplied = CollectionMoney.amount(cents: applied)
+        totalShort = CollectionMoney.amount(cents: leftOpen)
+        let extra = CollectionMoney.cents(creditText.nilIfBlank ?? "0")
+        credit = CollectionMoney.amount(cents: rowExcess + (extra ?? 0))
+        totalReceived = CollectionMoney.amount(cents: applied + rowExcess + (extra ?? 0))
+        guard let extra else { problem = .invalidCredit; return }
+        if methodCode == ReceivableOverpaymentPolicy.storeCreditAccountCode {
+            guard credit == 0 else { problem = .redeemingCredit; return }
+            if let existingCredit, totalReceived > existingCredit { problem = .insufficientCredit }
+            return
+        }
+        if extra > 0 {
+            // The API only accepts invoice lines. Folding additional credit
+            // onto a partially paid line would consume it as an invoice payment.
+            guard let target else { problem = .needsFullInvoice; return }
+            let line = applications[target]
+            guard let amount = CollectionMoney.cents(line.amount), amount <= CollectionMoney.maximumCents - extra else {
+                problem = .invalidCredit
+                return
+            }
+            excessByInvoice[line.invoiceId, default: 0] += extra
+            applications[target] = .init(invoiceId: line.invoiceId, amount: CollectionMoney.amount(cents: amount + extra))
+        }
+        // Evaluate the final submitted lines individually, after merging the
+        // explicit credit, because the legacy threshold applies per payment.
+        if excessByInvoice.values.contains(1) { problem = .unsupportedCent }
+    }
+}
+
 /// Receivables become one receipt line per invoice. Round each line's fee
-/// before adding them, including any credit carried on the final application.
+/// before adding them, including any credit carried on the application.
 enum ReceivableCollectionFee {
     static func total(
         applications: [ReceivableApplication], excess: Double,
@@ -502,12 +609,13 @@ struct CollectReceivableSheet: View {
     @State private var plannedDepositDate = ""
     @State private var bulkAmount = ""
     @State private var bulkFollowsFull = false
+    @State private var unappliedQuickAmount = false
     @State private var loadedSession: AppSessionIdentity?
     @State private var collectionDraft: ReceivableCollectionDraft
     @State private var policyEnabled: Bool?
     @State private var recovery = ReceivableCollectionRecovery()
     @State private var refreshing = false
-    @State private var overpaymentAmount = 0.0
+    @State private var creditText = ""
     @State private var busy = false
     @State private var errorMessage: String?
     @State private var postedRef: String?
@@ -515,7 +623,7 @@ struct CollectReceivableSheet: View {
     @State private var postedStoreCreditExpected = false
     @State private var submissionIdentity = FinanceSubmissionIdentity()
     @State private var submissionTask: Task<Void, Never>?
-    @State private var showOverpaymentConfirmation = false
+    @State private var review: ReceivableCollectionPlan?
 
     @MainActor
     init(
@@ -541,7 +649,7 @@ struct CollectReceivableSheet: View {
     }
 
     private var controlsLocked: Bool {
-        busy || postedRef != nil || recovery.needsRefresh || refreshing || showOverpaymentConfirmation
+        busy || postedRef != nil || recovery.needsRefresh || refreshing || review != nil
     }
 
     private var canCollect: Bool { auth.has("payments.collect") }
@@ -585,55 +693,24 @@ struct CollectReceivableSheet: View {
             : nil
     }
 
-    private var overpaymentError: String? {
-        if FinanceMoney.isUnsupportedCredit(overpaymentAmount) {
-            return i18n.t("payment.oneCentOverpaymentUnsupported")
-        }
-        guard !ReceivableOverpaymentPolicy.allowsStoreCredit(
-            excess: overpaymentAmount,
-            paymentMethodAccountCode: selectedMethod?.account.code
-        ) else { return nil }
-        return i18n.t("payment.storeCreditCannotCreateCredit")
+    private var allocationState: ReceivableCollectionPlan {
+        ReceivableCollectionPlan(
+            invoices: (detail?.openInvoices ?? []).map { ($0.id, $0.balance) },
+            draft: collectionDraft, creditText: creditText, methodCode: selectedMethod?.account.code,
+            existingCredit: detail?.storeCredit
+        )
     }
 
-    /// Parse once for the form so row validation and submissions use the
-    /// same amounts instead of rebuilding the allocation state for each row.
-    private struct AllocationState {
-        var applications: [ReceivableApplication] = []
-        var parsedAmounts = FinanceAllocationAmounts([:])
-        var overpaidRows: Set<String> = []
-        var totalApplied = 0.0
-        var impreciseRows: Set<String> = []
-
-        var invalidRows: Set<String> { parsedAmounts.invalidRows.union(impreciseRows) }
-    }
-
-    private var allocationState: AllocationState {
-        var state = AllocationState()
-        let invoices = detail?.openInvoices ?? []
-        state.parsedAmounts = FinanceAllocationAmounts(Dictionary(uniqueKeysWithValues:
-            invoices.map { ($0.id, collectionDraft.allocations[$0.id] ?? "") }))
-        var totalCents: Int64 = 0
-        for invoice in invoices {
-            let text = collectionDraft.allocations[invoice.id] ?? ""
-            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
-            guard let cents = CollectionMoney.cents(text) else {
-                state.impreciseRows.insert(invoice.id)
-                continue
-            }
-            guard cents > 0 else { continue }
-            let amount = CollectionMoney.amount(cents: cents)
-            state.applications.append(
-                ReceivableApplication(invoiceId: invoice.id, amount: amount)
-            )
-            totalCents += cents
-
-            if FinanceMoney.excess(amount: amount, balance: revisedBalance(invoice)) > 0 {
-                state.overpaidRows.insert(invoice.id)
-            }
+    private func collectionError(_ state: ReceivableCollectionPlan) -> String? {
+        switch state.problem {
+        case .invalidCredit: return i18n.t("payment.invalidAmount")
+        case .needsFullInvoice:
+            return i18n.accounting("Pay at least one invoice in full to add store credit.", "请至少结清一张发票，才能存入额外预存余额。")
+        case .unsupportedCent: return i18n.t("payment.oneCentOverpaymentUnsupported")
+        case .redeemingCredit: return i18n.t("payment.storeCreditCannotCreateCredit")
+        case .insufficientCredit: return i18n.t("payment.overCredit", ["amount": AppFormat.money(detail?.storeCredit)])
+        case nil: return nil
         }
-        state.totalApplied = CollectionMoney.amount(cents: totalCents)
-        return state
     }
 
     var body: some View {
@@ -654,7 +731,7 @@ struct CollectReceivableSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { Task { await close() } }
-                        .disabled(busy || refreshing || showOverpaymentConfirmation)
+                        .disabled(busy || refreshing || review != nil)
                 }
                 if canCollect {
                     ToolbarItem(placement: .confirmationAction) {
@@ -662,20 +739,22 @@ struct CollectReceivableSheet: View {
                             .disabled(
                                 controlsLocked
                                     || adjustmentError != nil
-                                    || !state.parsedAmounts.canSubmit
-                                    || !state.invalidRows.isEmpty
-                                    || paymentMethodId.isEmpty
-                                    || !state.overpaidRows.isEmpty
-                                    || overpaymentError != nil
+                                    || !state.canSubmit
+                                    || selectedMethod == nil
+                                    || unappliedQuickAmount
                             )
                     }
                 }
             }
-            .alert(i18n.t("payment.confirmOverpayment"), isPresented: $showOverpaymentConfirmation) {
+            .alert(i18n.accounting("Review payment", "核对收款"), isPresented: Binding(
+                get: { review != nil }, set: { if !$0 { review = nil } }
+            ), presenting: review) { plan in
                 Button(i18n.t("common.cancel"), role: .cancel) {}
-                Button(i18n.t("payment.confirmCollectCredit")) { startSubmission() }
-            } message: {
-                Text(overpaymentConfirmationMessage(state: state))
+                Button(plan.credit > 0 ? i18n.t("payment.confirmCollectCredit") : i18n.accounting("Collect", "收款")) {
+                    startSubmission(plan)
+                }
+            } message: { plan in
+                Text(confirmationMessage(state: plan))
             }
             .alert("Payment recorded", isPresented: Binding(
                 get: { postedRef != nil },
@@ -724,7 +803,7 @@ struct CollectReceivableSheet: View {
         }
     }
 
-    private func form(_ detail: ReceivableCustomerDetail, state: AllocationState) -> some View {
+    private func form(_ detail: ReceivableCustomerDetail, state: ReceivableCollectionPlan) -> some View {
         Form {
             if recovery.needsRefresh {
                 Section {
@@ -738,9 +817,18 @@ struct CollectReceivableSheet: View {
             }
             if canCollect {
                 Section("Payment") {
-                    FormOptionPicker(title: "Method", selection: $paymentMethodId, options: methods, id: \.id) { $0.name }
-                    .onChange(of: paymentMethodId) { _, _ in
-                        plannedDepositDate = ""
+                    if methods.isEmpty {
+                        Text(i18n.accounting("No active manual payment methods are available.", "当前没有可用的手动收款方式。"))
+                            .foregroundStyle(.orange)
+                    } else {
+                        FormOptionPicker(title: "Method", selection: $paymentMethodId, options: methods, id: \.id) { $0.name }
+                            .onChange(of: paymentMethodId) { _, _ in
+                                plannedDepositDate = ""
+                                review = nil
+                            }
+                    }
+                    if let credit = detail.storeCredit {
+                        LabeledContent(i18n.accounting("Current store credit", "当前预存余额"), value: AppFormat.money(credit))
                     }
                     if selectedMethod?.account.code == "1010" {
                         PlannedCheckDepositDateField(date: $plannedDepositDate)
@@ -756,7 +844,7 @@ struct CollectReceivableSheet: View {
                             .foregroundStyle(Theme.muted)
                         TextField("\(String(format: "%.2f", adjustedTotalBalance)) = pay all", text: Binding(
                             get: { bulkAmount },
-                            set: { bulkAmount = $0; bulkFollowsFull = false }
+                            set: { bulkAmount = $0; bulkFollowsFull = false; unappliedQuickAmount = $0.nilIfBlank != nil }
                         ))
                             .keyboardType(.decimalPad)
                     }
@@ -765,9 +853,9 @@ struct CollectReceivableSheet: View {
                 } header: {
                     Text("Quick split")
                 } footer: {
-                    if let overpaymentError {
-                        Text(overpaymentError)
-                    } else if overpaymentAmount > 0.005 {
+                    if unappliedQuickAmount {
+                        Text(i18n.accounting("Apply this amount or clear it before collecting.", "请先分配或清空此金额再收款。"))
+                    } else if state.credit > 0 {
                         Text(i18n.t("payment.excessBecomesCredit"))
                     } else {
                         Text("Or type an amount on each invoice below.")
@@ -786,7 +874,8 @@ struct CollectReceivableSheet: View {
                             AgeBadge(days: inv.ageDays)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             Text(AppFormat.money(revisedBalance(inv)))
-                                .font(.subheadline)
+                                .font(.subheadline.monospacedDigit())
+                                .frame(maxWidth: .infinity, alignment: .trailing)
                         }
                         if canCollect {
                             AdaptiveStack {
@@ -799,19 +888,21 @@ struct CollectReceivableSheet: View {
                                         collectionDraft.setAllocation($0, invoiceId: inv.id)
                                         bulkAmount = ""
                                         bulkFollowsFull = false
-                                        overpaymentAmount = 0
-                                        showOverpaymentConfirmation = false
+                                        unappliedQuickAmount = false
+                                        review = nil
                                     }
                                 ))
                                 .keyboardType(.decimalPad)
                                 .multilineTextAlignment(.trailing)
+                                .accessibilityLabel(i18n.accounting("Amount collected", "实收金额") + " · " + (inv.ref ?? inv.id))
                                 .font(.body.weight(.semibold))
                             }
                             adjustmentControl(inv)
-                            if state.overpaidRows.contains(inv.id) {
-                                Text("Amount exceeds the remaining balance.")
+                            if let excess = state.invoiceCredit[inv.id] {
+                                Text(i18n.accounting("Over balance", "超出余额") + " +" + AppFormat.money(excess))
                                     .font(.caption)
-                                    .foregroundStyle(.red)
+                                    .foregroundStyle(state.problem == nil ? Color.orange : Color.red)
+                                    .frame(maxWidth: .infinity, alignment: .trailing)
                             } else if state.invalidRows.contains(inv.id) {
                                 Text(i18n.t("payment.invalidAmount"))
                                     .font(.caption)
@@ -823,7 +914,27 @@ struct CollectReceivableSheet: View {
                     .disabled(controlsLocked)
                 }
 
-                if canCollect {
+            }
+
+            if canCollect {
+                Section {
+                    LabeledContent(i18n.accounting("Additional store credit", "额外存入预存余额")) {
+                        TextField("0.00", text: Binding(
+                            get: { creditText },
+                            set: {
+                                creditText = $0
+                                bulkAmount = ""
+                                bulkFollowsFull = false
+                                unappliedQuickAmount = false
+                                review = nil
+                            }
+                        )).keyboardType(.decimalPad).multilineTextAlignment(.trailing)
+                          .accessibilityLabel(i18n.accounting("Additional store credit", "额外存入预存余额"))
+                    }.disabled(controlsLocked)
+                } footer: {
+                    Text(i18n.accounting("Enter only the extra amount beyond the invoice entries. Any overpayment on a row is already included.", "只填写发票行以外的额外金额。每行超出的金额已自动计入预存余额。"))
+                }
+                Section {
                     AdaptiveStack {
                         Text(i18n.t("payment.appliedToInvoices"))
                             .fontWeight(.semibold)
@@ -831,17 +942,17 @@ struct CollectReceivableSheet: View {
                         Text(AppFormat.money(state.totalApplied))
                             .fontWeight(.semibold)
                     }
-                    if overpaymentAmount > 0.005 {
+                    if state.credit > 0 {
                         RowLine(
-                            title: i18n.t(overpaymentError == nil ? "payment.storeCredit" : "payment.overpayment"),
-                            subtitle: overpaymentError == nil ? i18n.t("payment.creditFromOverpayment") : nil,
-                            trailing: AppFormat.money(overpaymentAmount)
+                            title: i18n.t(state.problem == nil ? "payment.storeCredit" : "payment.overpayment"),
+                            subtitle: state.problem == nil ? i18n.t("payment.creditFromOverpayment") : nil,
+                            trailing: AppFormat.money(state.credit)
                         )
                         AdaptiveStack {
                             Text(i18n.t("payment.totalReceived"))
                                 .fontWeight(.semibold)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                            Text(AppFormat.money(state.totalApplied + overpaymentAmount))
+                            Text(AppFormat.money(state.totalReceived))
                                 .fontWeight(.semibold)
                         }
                     }
@@ -856,16 +967,15 @@ struct CollectReceivableSheet: View {
                 }
             }
 
-            if overpaymentAmount > 0.005, overpaymentError == nil {
+            if state.needsConfirmation && state.problem == nil {
                 Section {
-                    Label(i18n.t("payment.warningOverpayment"), systemImage: "exclamationmark.triangle.fill")
-                        .fontWeight(.semibold)
-                        .foregroundStyle(.orange)
-                    Text(i18n.t("payment.verifyCustomerOverpayment", [
-                        "credit": AppFormat.money(overpaymentAmount),
-                    ]))
-                    .font(.subheadline)
-                    .foregroundStyle(Theme.text)
+                    if state.shortCount > 0 {
+                        LabeledContent(i18n.accounting("Left open on partial invoices", "部分付款发票未结清金额"), value: AppFormat.money(state.totalShort))
+                            .foregroundStyle(.orange)
+                    }
+                    if state.credit > 0, let before = detail.storeCredit {
+                        LabeledContent(i18n.accounting("Expected store credit", "预计预存余额"), value: AppFormat.money(before + state.credit))
+                    }
                 }
             }
 
@@ -873,7 +983,7 @@ struct CollectReceivableSheet: View {
                 Section { Text(adjustmentError).foregroundStyle(.red).font(.subheadline) }
             }
 
-            if let overpaymentError {
+            if let overpaymentError = collectionError(state) {
                 Section {
                     Text(overpaymentError).foregroundStyle(.red).font(.subheadline)
                 }
@@ -917,28 +1027,28 @@ struct CollectReceivableSheet: View {
     private func updateBulkAfterAdjustment() {
         if bulkFollowsFull {
             bulkAmount = String(format: "%.2f", adjustedTotalBalance)
-            overpaymentAmount = 0
-        } else if let received = CollectionMoney.cents(bulkAmount), received > 0, let detail {
+            creditText = ""
+        } else if !unappliedQuickAmount, let received = CollectionMoney.cents(bulkAmount), received > 0, let detail {
             // A typed bulk amount is the actual tender. Re-split that same
             // amount after repricing instead of silently changing cash received.
             let excess = collectionDraft.split(
                 invoices: detail.openInvoices.map { (id: $0.id, balance: $0.balance) }, totalCents: received
             )
-            overpaymentAmount = CollectionMoney.amount(cents: excess)
+            creditText = excess > 0 ? CollectionMoney.text(cents: excess) : ""
         }
-        showOverpaymentConfirmation = false
+        review = nil
     }
 
-    private func collectionFee(state: AllocationState) -> Double {
+    private func collectionFee(state: ReceivableCollectionPlan) -> Double {
         let fee = (try? ReceivableCollectionFee.total(
-            applications: state.applications, excess: overpaymentAmount,
+            applications: state.applications, excess: 0,
             paymentMethodAccountCode: selectedMethod?.account.code, feeRate: selectedMethod?.feeRate
         )) ?? 0
         return NSDecimalNumber(decimal: fee).doubleValue
     }
 
-    private func feeNote(state: AllocationState) -> String? {
-        let totalReceived = state.totalApplied + overpaymentAmount
+    private func feeNote(state: ReceivableCollectionPlan) -> String? {
+        let totalReceived = state.totalReceived
         guard let method = selectedMethod, method.account.code != ReceivableOverpaymentPolicy.storeCreditAccountCode,
               let rate = method.feeRate.flatMap(Double.init), rate > 0, totalReceived > 0
         else { return nil }
@@ -946,24 +1056,28 @@ struct CollectReceivableSheet: View {
         return "A \(String(format: "%.1f", rate * 100))% card fee applies: +\(AppFormat.money(fee)) (customer pays \(AppFormat.money(totalReceived + fee)))."
     }
 
-    private func overpaymentConfirmationMessage(state: AllocationState) -> String {
-        let totalReceived = state.totalApplied + overpaymentAmount
-        let methodName = selectedMethod?.name ?? "the selected payment method"
-        var message = i18n.t("payment.confirmCustomerOverpayment", [
-            "applied": AppFormat.money(state.totalApplied),
-            "credit": AppFormat.money(overpaymentAmount),
-            "total": AppFormat.money(totalReceived),
-            "method": methodName,
-        ])
-        if selectedMethod?.account.code != ReceivableOverpaymentPolicy.storeCreditAccountCode,
-           let rate = selectedMethod?.feeRate.flatMap(Double.init), rate > 0 {
-            let fee = collectionFee(state: state)
-            message += " " + i18n.t("payment.feeAppliesSummary", [
-                "fee": AppFormat.money(fee),
-                "total": AppFormat.money(totalReceived + fee),
-            ])
+    private func confirmationMessage(state: ReceivableCollectionPlan) -> String {
+        var lines = [
+            customer.company?.nilIfBlank ?? customer.name,
+            (selectedMethod?.name ?? "—") + " · " + AppFormat.money(state.totalReceived),
+            i18n.t("payment.appliedToInvoices") + " " + AppFormat.money(state.totalApplied)
+        ]
+        if state.shortCount > 0 {
+            lines.append(i18n.accounting("Left open on partial invoices", "部分付款发票未结清金额") + " (\(state.shortCount)) " + AppFormat.money(state.totalShort))
         }
-        return message
+        if state.credit > 0 {
+            lines.append(i18n.t("payment.storeCredit") + " +" + AppFormat.money(state.credit))
+            if let before = detail?.storeCredit {
+                lines.append(AppFormat.money(before) + " → " + AppFormat.money(before + state.credit))
+            }
+        }
+        let fee = collectionFee(state: state)
+        if fee > 0 {
+            lines.append(i18n.t("payment.feeAppliesSummary", [
+                "fee": AppFormat.money(fee), "total": AppFormat.money(state.totalReceived + fee)
+            ]))
+        }
+        return lines.joined(separator: "\n")
     }
 
     private func collectAllInFull(_ detail: ReceivableCustomerDetail) {
@@ -984,11 +1098,12 @@ struct CollectReceivableSheet: View {
 
     private func split(_ detail: ReceivableCustomerDetail, total: Double) {
         guard let cents = CollectionMoney.cents(total) else { return }
+        unappliedQuickAmount = false
         let excess = collectionDraft.split(
             invoices: detail.openInvoices.map { (id: $0.id, balance: $0.balance) }, totalCents: cents
         )
-        overpaymentAmount = CollectionMoney.amount(cents: excess)
-        showOverpaymentConfirmation = false
+        creditText = excess > 0 ? CollectionMoney.text(cents: excess) : ""
+        review = nil
     }
 
     @MainActor
@@ -1032,9 +1147,10 @@ struct CollectReceivableSheet: View {
                 collectionDraft = ReceivableCollectionDraft()
                 bulkAmount = ""
                 bulkFollowsFull = false
-                overpaymentAmount = 0
+                unappliedQuickAmount = false
+                creditText = ""
                 submissionIdentity = FinanceSubmissionIdentity()
-                showOverpaymentConfirmation = false
+                review = nil
                 recovery.refreshed()
                 onPaid()
             }
@@ -1055,7 +1171,7 @@ struct CollectReceivableSheet: View {
     }
 
     @MainActor
-    private func submit() async {
+    private func submit(reviewed: ReceivableCollectionPlan) async {
         let session = sessionIdentity
         guard loadedSession == session, session.isCurrent(auth) else {
             dismiss()
@@ -1071,24 +1187,8 @@ struct CollectReceivableSheet: View {
             return
         }
         let state = allocationState
-        guard state.invalidRows.isEmpty else {
-            errorMessage = "One or more invoice amounts are invalid."
-            return
-        }
-        guard !state.applications.isEmpty else {
-            errorMessage = "Enter an amount for at least one invoice."
-            return
-        }
-        guard state.overpaidRows.isEmpty else {
-            errorMessage = "One or more amounts exceed the remaining invoice balance."
-            return
-        }
-        guard overpaymentError == nil else {
-            errorMessage = overpaymentError
-            return
-        }
-        guard !paymentMethodId.isEmpty else {
-            errorMessage = "Select a payment method."
+        guard state == reviewed, state.canSubmit, !unappliedQuickAmount, selectedMethod != nil else {
+            errorMessage = collectionError(state) ?? i18n.accounting("Payment details changed. Review them again.", "收款详情已变化，请重新核对。")
             return
         }
         guard plannedDepositDateError == nil else {
@@ -1101,11 +1201,8 @@ struct CollectReceivableSheet: View {
         defer { busy = false }
 
         do {
-            let expectedStoreCredit = overpaymentAmount > 0.005
-            let applications = try ReceivableOverpaymentPolicy.applicationsForSubmission(
-                state.applications,
-                excess: overpaymentAmount
-            )
+            let expectedStoreCredit = state.credit > 0
+            let applications = state.applications
             let adjustments = try collectionDraft.submissionAdjustments(originalBalances: originalBalances)
             let input = ReceivablesPayInput(
                 customerId: customer.id,
@@ -1142,10 +1239,10 @@ struct CollectReceivableSheet: View {
         }
     }
 
-    private func startSubmission() {
+    private func startSubmission(_ reviewed: ReceivableCollectionPlan) {
         guard submissionTask == nil, !busy, postedRef == nil, !recovery.needsRefresh, !refreshing else { return }
         submissionTask = Task { @MainActor in
-            await submit()
+            await submit(reviewed: reviewed)
             submissionTask = nil
         }
     }
@@ -1160,14 +1257,15 @@ struct CollectReceivableSheet: View {
             errorMessage = message
             return
         }
-        if let message = overpaymentError {
-            errorMessage = message
+        let plan = allocationState
+        guard plan.canSubmit, !unappliedQuickAmount, selectedMethod != nil else {
+            errorMessage = collectionError(plan)
             return
         }
-        if overpaymentAmount > 0.005 {
-            showOverpaymentConfirmation = true
+        if plan.needsConfirmation {
+            review = plan
         } else {
-            startSubmission()
+            startSubmission(plan)
         }
     }
 }
@@ -1179,24 +1277,78 @@ private struct PayablesTabView: View {
         try await MoneyAPI().payables(page: page, pageSize: size, q: q)
     }
     @State private var query = ""
+    @State private var documentVendor: PayableVendor?
     @State private var payTarget: PayableVendor?
+    @State private var destination: AppRoute?
 
     var body: some View {
         let canPay = auth.canActOrRequest("payables.pay")
         MoneyBalanceList(kind: .payables, balances: balances, query: $query) { row in
+            let documents = AccountingDocumentSource.vendor(row.vendorKey).canRead(auth)
+            let vendor = row.vendorId?.nilIfBlank
+            let canOpen = vendor != nil && auth.has("vendors.view")
+            let canRequest = vendor != nil && auth.has("paymentapps.manage")
             let content = MoneyBalanceRow(kind: .payables, name: row.vendor?.nilIfBlank ?? i18n.t("money.noVendor"),
                                           amount: row.totalDue, itemCount: row.count, ageDays: row.ageDays,
-                                          showsDetail: canPay)
-            if canPay {
-                Button { payTarget = row } label: { content }
+                                          showsDetail: false)
+            HStack(spacing: Theme.Space.xs) {
+                if canPay || documents || canOpen || canRequest {
+                    Button {
+                        if canPay { payTarget = row }
+                        else if canOpen, let vendor { destination = .vendorDetail(vendor) }
+                        else if documents { documentVendor = row }
+                        else if canRequest, let vendor { destination = .paymentApplicationEditor(id: nil, vendorId: vendor) }
+                    } label: { content }
                     .buttonStyle(.plain)
-            } else {
-                content
+                    Menu {
+                        if canPay {
+                            Button { payTarget = row } label: {
+                                Label(i18n.accounting("Pay vendor", "支付供应商"), systemImage: "banknote")
+                            }
+                        }
+                        vendorActions(row)
+                    } label: {
+                        Label(i18n.t("common.actions") + " · " + (row.vendor ?? i18n.t("money.noVendor")), systemImage: "ellipsis.circle")
+                            .labelStyle(.iconOnly).frame(width: 44, height: 44)
+                    }.buttonStyle(.borderless)
+                } else {
+                    content
+                    if auth.has("vendors.view") || auth.has("paymentapps.manage") {
+                        Color.clear.frame(width: 44, height: 44).accessibilityHidden(true)
+                    }
+                }
             }
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) { vendorActions(row) }
+            .contextMenu { vendorActions(row) }
+        }
+        .navigationDestination(item: $destination) { route in AppRouteDestinationView(route: route) }
+        .workbookExport(.payables)
+        .sheet(item: $documentVendor) { row in
+            AccountingDocuments(source: .vendor(row.vendorKey), title: row.vendor ?? i18n.t("money.noVendor"))
         }
         .sheet(item: $payTarget) { target in
             PayVendorSheet(vendorKey: target.vendorKey) {
                 Task { await balances.reload(query: query) }
+            }
+        }
+    }
+
+    @ViewBuilder private func vendorActions(_ row: PayableVendor) -> some View {
+        if AccountingDocumentSource.vendor(row.vendorKey).canRead(auth) {
+            Button { documentVendor = row } label: {
+                Label(i18n.accounting("Documents", "附件"), systemImage: "paperclip")
+            }.tint(.teal)
+        }
+        if let vendor = row.vendorId?.nilIfBlank {
+            if auth.has("vendors.view") {
+                Button { destination = .vendorDetail(vendor) } label: {
+                    Label(i18n.accounting("Vendor profile", "供应商资料"), systemImage: "building.2")
+                }
+            }
+            if auth.has("paymentapps.manage") {
+                Button { destination = .paymentApplicationEditor(id: nil, vendorId: vendor) } label: {
+                    Label(i18n.accounting("Request payment", "申请付款"), systemImage: "doc.badge.plus")
+                }
             }
         }
     }
@@ -1214,7 +1366,8 @@ private struct PayVendorSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var detail: PayableVendorDetail?
-    @State private var accounts: [CashAccount] = []
+    @State private var source: AppRoute?
+    @State private var accounts: [PaymentFundingAccount] = []
     @State private var accountId = ""
     @State private var paidAt = Date()
     @State private var reference = ""
@@ -1255,7 +1408,7 @@ private struct PayVendorSheet: View {
             )
             state.totalSelected += amount
 
-            if FinanceMoney.excess(amount: amount, balance: item.remaining) > 0 {
+            if FinanceMoney.excess(amount: amount, balance: item.availableForDirectPayment) > 0 {
                 state.overpaidRows.insert(item.id)
             }
         }
@@ -1276,6 +1429,8 @@ private struct PayVendorSheet: View {
             }
             .navigationTitle(detail?.vendor ?? "Pay vendor")
             .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(item: $source) { route in AppRouteDestinationView(route: route) }
+            .navigationDestination(for: AppRoute.self) { route in AppRouteDestinationView(route: route) }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Close") { dismiss() }
@@ -1328,7 +1483,7 @@ private struct PayVendorSheet: View {
                 }
                 TextField("Reference / wire #", text: $reference)
                 TextField("Note (optional)", text: $note)
-                Button("Pay all in full") { payAll(detail) }
+                Button("Pay all available balances") { payAll(detail) }
             }
 
             Section("Open costs — due \(AppFormat.money(detail.totalDue))") {
@@ -1344,18 +1499,20 @@ private struct PayVendorSheet: View {
                                 .font(.subheadline)
                         }
                         if let container = item.container {
-                            Text("\(container.ref ?? container.id) · \(container.supplier.name)")
-                                .font(.caption)
-                                .foregroundStyle(Theme.muted)
+                            sourceLink("\(container.ref ?? container.id) · \(container.supplier.name)",
+                                       route: .containerDetail(container.id), permitted: auth.has("purchasing.view"))
                         } else if let transfer = item.transfer {
-                            Text("\(transfer.ref ?? transfer.id) · \(transfer.fromLocation) → \(transfer.toLocation)")
-                                .font(.caption)
-                                .foregroundStyle(Theme.muted)
+                            sourceLink("\(transfer.ref ?? transfer.id) · \(transfer.fromLocation) → \(transfer.toLocation)",
+                                       route: .transferDetail(transfer.id), permitted: auth.has("transfers.view"))
                         }
                         if let description = item.description?.nilIfBlank {
                             Text(description)
                                 .font(.caption)
                                 .foregroundStyle(Theme.muted)
+                        }
+                        if let committed = item.committed, committed > 0 {
+                            LabeledContent("Committed", value: AppFormat.money(committed)).font(.caption)
+                            LabeledContent("Available to pay", value: AppFormat.money(item.availableForDirectPayment)).font(.subheadline.bold())
                         }
                         if item.amountPaid > 0 {
                             Text("\(AppFormat.money(item.amountPaid)) of \(AppFormat.money(item.amount)) already paid")
@@ -1373,7 +1530,7 @@ private struct PayVendorSheet: View {
                             .keyboardType(.decimalPad)
                             .multilineTextAlignment(.trailing)
                             if state.parsedAmounts.amounts[item.id] == nil {
-                                Button("Full") { amounts[item.id] = String(format: "%.2f", item.remaining) }
+                                Button("Full") { amounts[item.id] = String(format: "%.2f", item.availableForDirectPayment) }
                                     .font(.caption)
                                     .buttonStyle(.borderless)
                             } else {
@@ -1383,8 +1540,9 @@ private struct PayVendorSheet: View {
                                     .tint(Theme.muted)
                             }
                         }
+                        .disabled(item.availableForDirectPayment <= 0)
                         if state.overpaidRows.contains(item.id) {
-                            Text("Amount exceeds the remaining balance.")
+                            Text("Amount exceeds the available balance.")
                                 .font(.caption)
                                 .foregroundStyle(.red)
                         } else if state.invalidRows.contains(item.id) {
@@ -1422,10 +1580,21 @@ private struct PayVendorSheet: View {
         .disabled(!canPay || busy)
     }
 
+    @ViewBuilder private func sourceLink(_ text: String, route: AppRoute, permitted: Bool) -> some View {
+        if permitted {
+            Button { source = route } label: {
+                Label(text, systemImage: "doc.text.magnifyingglass")
+                    .font(.subheadline).frame(minHeight: 44)
+            }.buttonStyle(.borderless)
+        } else {
+            Text(text).font(.caption).foregroundStyle(Theme.muted)
+        }
+    }
+
     private func payAll(_ detail: PayableVendorDetail) {
         var next: [String: String] = [:]
         for item in detail.items {
-            next[item.id] = String(format: "%.2f", item.remaining)
+            next[item.id] = String(format: "%.2f", item.availableForDirectPayment)
         }
         amounts = next
     }
@@ -1435,7 +1604,7 @@ private struct PayVendorSheet: View {
         errorMessage = nil
         do {
             async let d = MoneyAPI().payable(vendorKey: vendorKey)
-            async let accts = CashAccountsAPI().list()
+            async let accts = PaymentApplicationsAPI().payoutAccounts()
             let (loadedDetail, loadedAccounts) = try await (d, accts)
             detail = loadedDetail
             accounts = loadedAccounts
@@ -1471,7 +1640,7 @@ private struct PayVendorSheet: View {
             return
         }
         guard state.overpaidRows.isEmpty else {
-            errorMessage = "One or more amounts exceed the remaining balance."
+            errorMessage = "One or more amounts exceed the available balance."
             return
         }
         guard !accountId.isEmpty else {
@@ -1607,7 +1776,7 @@ private struct ReceiptsListView: View {
             get: { openId.map { DocumentSheetTarget(id: $0) } },
             set: { openId = $0?.id }
         )) { target in
-            ReceiptDetailSheet(id: target.id, canReverse: auth.has("payments.reverse")) {
+            ReceiptDetailSheet(id: target.id, canReverse: auth.canActOrRequest("payments.reverse")) {
                 Task { await reload() }
             }
         }
@@ -1677,10 +1846,15 @@ private struct ReceiptDetailSheet: View {
     let onChanged: () -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var auth: AuthStore
+    @EnvironmentObject private var lang: I18nStore
     @State private var doc: CustomerReceiptDetail?
     @State private var busy = false
     @State private var confirmingReverse = false
+    @State private var approvalQueued = false
     @State private var errorMessage: String?
+
+    private var requestOnly: Bool { !auth.has("payments.reverse") }
 
     var body: some View {
         NavigationStack {
@@ -1694,6 +1868,12 @@ private struct ReceiptDetailSheet: View {
                             if let reference = doc.reference?.nilIfBlank {
                                 RowLine(title: "Reference", trailing: reference)
                             }
+                            if let note = doc.note?.nilIfBlank {
+                                LabeledContent(lang.accounting("Note", "备注"), value: note)
+                            }
+                            if let credit = doc.createdStoreCredit, credit > 0 {
+                                LabeledContent(lang.accounting("Store credit issued", "存入预存余额"), value: AppFormat.money(credit))
+                            }
                             AdaptiveStack {
                                 Text("Status").fontWeight(.semibold)
                                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -1703,17 +1883,28 @@ private struct ReceiptDetailSheet: View {
 
                         Section("Lines") {
                             ForEach(doc.lines) { line in
-                                RowLine(
-                                    title: line.invoiceRef ?? line.invoiceId,
-                                    subtitle: line.paymentMethod,
-                                    trailing: AppFormat.money(line.amount)
-                                )
+                                VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                                    RowLine(
+                                        title: line.invoiceRef ?? line.invoiceId,
+                                        subtitle: line.paymentMethod,
+                                        trailing: AppFormat.money(line.amount)
+                                    )
+                                    if let planned = line.plannedDepositDate {
+                                        LabeledContent(lang.t("payment.plannedDepositDate"), value: AppFormat.calendarDate(planned))
+                                            .font(.caption)
+                                    }
+                                    if line.surchargeAmount > 0 {
+                                        LabeledContent(lang.accounting("Fee", "手续费"), value: AppFormat.money(line.surchargeAmount))
+                                            .font(.caption)
+                                    }
+                                }
                             }
                         }
 
                         if canReverse && doc.status == "POSTED" {
                             Section {
-                                Button("Reverse receipt", role: .destructive) { confirmingReverse = true }
+                                Button(requestOnly ? lang.accounting("Request reversal", "申请冲销") : lang.accounting("Reverse receipt", "冲销收据"),
+                                       role: .destructive) { confirmingReverse = true }
                                     .disabled(busy)
                             }
                         }
@@ -1733,15 +1924,23 @@ private struct ReceiptDetailSheet: View {
             .navigationTitle(doc.map { "Receipt \($0.ref)" } ?? "Receipt")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() }.disabled(busy) }
             }
-            .alert("Reverse this receipt?", isPresented: $confirmingReverse) {
+            .alert(requestOnly ? lang.accounting("Request reversal?", "申请冲销？") : lang.accounting("Reverse this receipt?", "冲销此收据？"), isPresented: $confirmingReverse) {
                 Button("Cancel", role: .cancel) {}
-                Button("Reverse", role: .destructive) { Task { await reverse() } }
+                Button(requestOnly ? lang.accounting("Request", "申请") : lang.accounting("Reverse", "冲销"), role: .destructive) { Task { await reverse() } }
             } message: {
-                Text("This reopens the invoices the receipt paid and backs out the cash.")
+                if requestOnly {
+                    Text(lang.accounting("The receipt stays posted until a manager approves the reversal.", "经主管批准冲销后，收据才会撤销入账。"))
+                } else {
+                    Text("This reopens the invoices the receipt paid and backs out the cash.")
+                }
+            }
+            .alert("Submitted for approval", isPresented: $approvalQueued) {
+                Button("OK") { onChanged(); dismiss() }
             }
         }
+        .interactiveDismissDisabled(busy)
         .task { if doc == nil { await load() } }
     }
 
@@ -1756,12 +1955,13 @@ private struct ReceiptDetailSheet: View {
 
     @MainActor
     private func reverse() async {
+        guard !busy, canReverse, auth.canActOrRequest("payments.reverse"), doc?.status == "POSTED" else { return }
         busy = true
         errorMessage = nil
         do {
-            _ = try await MoneyAPI().reverseReceipt(id: id)
-            onChanged()
-            dismiss()
+            let result = try await MoneyAPI().reverseReceipt(id: id)
+            if result.approvalRequest != nil { approvalQueued = true }
+            else { onChanged(); dismiss() }
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not reverse the receipt."
         }
@@ -1772,6 +1972,8 @@ private struct ReceiptDetailSheet: View {
 private struct SupplierPaymentsListView: View {
     @EnvironmentObject private var auth: AuthStore
 
+    @State private var filter = AccountingRecordFilter(kind: .supplier)
+    @State private var generation = 0
     @State private var items: [SupplierPayment] = []
     @State private var total = 0
     @State private var loaded = false
@@ -1783,15 +1985,23 @@ private struct SupplierPaymentsListView: View {
     private let pageSize = 50
 
     var body: some View {
-        Group {
+        List {
+            AccountingRecordControls(filter: filter) { newFilter in
+                guard filter != newFilter else { return }
+                filter = newFilter
+                items = []
+                loaded = false
+                Task { await reload() }
+            }
             if !loaded {
                 LoadingView(label: "Loading...")
-            } else if let errorMessage, items.isEmpty {
-                RetryView(message: errorMessage) { Task { await reload() } }
-            } else if items.isEmpty {
-                EmptyStateView(text: "No supplier payments yet.")
             } else {
-                List(items) { doc in
+                if let errorMessage {
+                    RetryView(message: errorMessage) { Task { await reload() } }
+                } else if items.isEmpty {
+                    EmptyStateView(text: "No matching supplier payments.")
+                }
+                ForEach(items) { doc in
                     Button {
                         openId = doc.id
                     } label: {
@@ -1809,16 +2019,16 @@ private struct SupplierPaymentsListView: View {
                         if doc.id == items.last?.id { Task { await loadMore() } }
                     }
                 }
-                .listStyle(.plain)
-                .refreshable { await reload() }
             }
         }
+        .listStyle(.plain)
+        .refreshable { await reload() }
         .task { if !loaded { await reload() } }
         .sheet(item: Binding(
             get: { openId.map { DocumentSheetTarget(id: $0) } },
             set: { openId = $0?.id }
         )) { target in
-            SupplierPaymentDetailSheet(id: target.id, canReverse: auth.has("payables.pay")) {
+            SupplierPaymentDetailSheet(id: target.id, canReverse: auth.canActOrRequest("payables.pay")) {
                 Task { await reload() }
             }
         }
@@ -1826,15 +2036,21 @@ private struct SupplierPaymentsListView: View {
 
     @MainActor
     private func reload() async {
+        generation += 1
+        let request = generation
+        loadingMore = true
         errorMessage = nil
         do {
-            let page = try await MoneyAPI().supplierPayments(page: 1, pageSize: pageSize)
+            let page = try await filter.load(SupplierPayment.self, page: 1, size: pageSize)
+            guard request == generation else { return }
             items = page.items
             total = page.total
             loadedPage = 1
         } catch {
+            guard request == generation else { return }
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not load supplier payments."
         }
+        loadingMore = false
         loaded = true
     }
 
@@ -1843,10 +2059,16 @@ private struct SupplierPaymentsListView: View {
         guard !loadingMore, items.count < total else { return }
         loadingMore = true
         let nextPage = loadedPage + 1
-        if let page = try? await MoneyAPI().supplierPayments(page: nextPage, pageSize: pageSize) {
+        let request = generation
+        do {
+            let page = try await filter.load(SupplierPayment.self, page: nextPage, size: pageSize)
+            guard request == generation else { return }
             items.appendNewElements(from: page.items)
             total = page.total
             loadedPage = nextPage
+        } catch {
+            guard request == generation else { return }
+            errorMessage = error.localizedDescription
         }
         loadingMore = false
     }
@@ -1858,11 +2080,16 @@ struct SupplierPaymentDetailSheet: View {
     let onChanged: () -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var auth: AuthStore
+    @EnvironmentObject private var lang: I18nStore
+    @State private var showDocuments = false
     @State private var doc: SupplierPaymentDetail?
     @State private var busy = false
     @State private var confirmingReverse = false
     @State private var approvalQueued = false
     @State private var errorMessage: String?
+
+    private var requestOnly: Bool { !auth.has("payables.pay") }
 
     var body: some View {
         NavigationStack {
@@ -1886,6 +2113,15 @@ struct SupplierPaymentDetailSheet: View {
                             }
                         }
 
+                        if AccountingDocumentSource.payment(id).canRead(auth) {
+                            Button { showDocuments = true } label: {
+                                Label("Supporting documents", systemImage: "paperclip")
+                            }
+                            .sheet(isPresented: $showDocuments) {
+                                AccountingDocuments(source: .payment(id), title: doc.ref)
+                            }
+                        }
+
                         Section("Lines") {
                             ForEach(doc.lines) { line in
                                 RowLine(
@@ -1900,7 +2136,8 @@ struct SupplierPaymentDetailSheet: View {
 
                         if canReverse && doc.status == "POSTED" {
                             Section {
-                                Button("Reverse payment", role: .destructive) { confirmingReverse = true }
+                                Button(requestOnly ? lang.accounting("Request reversal", "申请冲销") : lang.accounting("Reverse payment", "冲销付款"),
+                                       role: .destructive) { confirmingReverse = true }
                                     .disabled(busy)
                             }
                         }
@@ -1920,18 +2157,23 @@ struct SupplierPaymentDetailSheet: View {
             .navigationTitle(doc.map { "Payment \($0.ref)" } ?? "Payment")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() }.disabled(busy) }
             }
-            .alert("Reverse this payment?", isPresented: $confirmingReverse) {
+            .alert(requestOnly ? lang.accounting("Request reversal?", "申请冲销？") : lang.accounting("Reverse this payment?", "冲销此付款？"), isPresented: $confirmingReverse) {
                 Button("Cancel", role: .cancel) {}
-                Button("Reverse", role: .destructive) { Task { await reverse() } }
+                Button(requestOnly ? lang.accounting("Request", "申请") : lang.accounting("Reverse", "冲销"), role: .destructive) { Task { await reverse() } }
             } message: {
-                Text("This reopens the supplier costs and returns the cash to the funding account.")
+                if requestOnly {
+                    Text(lang.accounting("The payment stays posted until a manager approves the reversal.", "经主管批准冲销后，付款才会撤销入账。"))
+                } else {
+                    Text("This reopens the supplier costs and returns the cash to the funding account.")
+                }
             }
             .alert("Submitted for approval", isPresented: $approvalQueued) {
                 Button("OK") { onChanged(); dismiss() }
             }
         }
+        .interactiveDismissDisabled(busy)
         .task { if doc == nil { await load() } }
     }
 
@@ -1946,6 +2188,7 @@ struct SupplierPaymentDetailSheet: View {
 
     @MainActor
     private func reverse() async {
+        guard !busy, canReverse, auth.canActOrRequest("payables.pay"), doc?.status == "POSTED" else { return }
         busy = true
         errorMessage = nil
         do {
@@ -2144,15 +2387,16 @@ private struct TrialBalanceTabView: View {
             }
             .listStyle(.plain)
         }
+        .workbookExport(.trialBalance)
     }
 }
 
 /// Resolve a journal entry's ref (type + id) to the in-app route for the source
 /// transaction, or nil when it has no native detail screen.
-private func journalRefRoute(refType: String?, refId: String?) -> AppRoute? {
-    guard let refType, let refId else { return nil }
+func journalRefRoute(refType: String?, refId: String?) -> AppRoute? {
+    guard let refType, let refId, let id = String(refId.prefix(while: { $0 != ":" })).nilIfBlank,
+          !id.contains("/"), id != ".", id != ".." else { return nil }
     let type = refType.hasPrefix("reversal:") ? String(refType.dropFirst("reversal:".count)) : refType
-    let id = refId.split(separator: ":").first.map(String.init) ?? refId
     if type.hasPrefix("sale") { return .saleDetail(id) }
     if type == "Container" || type.hasPrefix("container") { return .containerDetail(id) }
     if type == "inventory-count" { return .inventoryCountDetail(id) }
@@ -2298,11 +2542,15 @@ struct CashAccountsSnapshot {
     let expenses: Result<Paged<ExpensePayment>, Error>
     let methods: Result<Paged<PaymentMethod>, Error>
 
-    static func load(canReadSales: Bool, pageSize: Int = 30, api: CashAccountsAPI = .init()) async -> Self {
+    static func load(
+        canReadSales: Bool, pageSize: Int = 30, api: CashAccountsAPI = .init(),
+        transferFilter: AccountingRecordFilter = .init(kind: .transfers),
+        expenseFilter: AccountingRecordFilter = .init(kind: .expenses)
+    ) async -> Self {
         async let accounts = financeResult { try await api.list() }
         async let transfers: Result<Paged<CashTransfer>, Error>? = canReadSales
-            ? await financeResult { try await api.transfersPaged(page: 1, pageSize: pageSize) } : nil
-        async let expenses = financeResult { try await api.expenses(page: 1, pageSize: pageSize) }
+            ? await financeResult { try await transferFilter.load(CashTransfer.self, page: 1, size: pageSize, client: api.client) } : nil
+        async let expenses = financeResult { try await expenseFilter.load(ExpensePayment.self, page: 1, size: pageSize, client: api.client) }
         async let methods = financeResult { try await api.methodsPaged(page: 1, pageSize: pageSize) }
         return await Self(accounts: accounts, transfers: transfers, expenses: expenses, methods: methods)
     }
@@ -2347,11 +2595,16 @@ private struct CashAccountsContentView: View {
     @State private var showingExpense = false
     @State private var showingAddMethod = false
     @State private var historyAccount: CashAccount?
+    @State private var accountSearch = ""
+    @State private var selectedTransfer: CashTransfer?
     @State private var receiptsExpense: ExpensePayment?
     @State private var reverseTransferTarget: CashTransfer?
     @State private var reverseExpenseTarget: ExpensePayment?
     @State private var deleteMethodTarget: PaymentMethod?
     @State private var editingMethod: PaymentMethod?
+
+    @State private var transferFilter = AccountingRecordFilter(kind: .transfers)
+    @State private var expenseFilter = AccountingRecordFilter(kind: .expenses)
 
     // Independent infinite-scroll pagination state per tab.
     @State private var transfers: [CashTransfer] = []
@@ -2378,7 +2631,7 @@ private struct CashAccountsContentView: View {
     private var selection: Binding<Tab> {
         Binding(get: { tabs.contains(tab) ? tab : .expenses }, set: { tab = $0 })
     }
-    private var totalCash: Double { accounts.reduce(0) { $0 + $1.balance } }
+    private var balanceFilter: CashBalanceFilter { CashBalanceFilter(accountSearch) }
 
     var body: some View {
         Group {
@@ -2408,6 +2661,7 @@ private struct CashAccountsContentView: View {
                 }
             }
         }
+        .workbookExport(.cashBalances(balanceFilter))
         .sheet(isPresented: $showingAddAccount) {
             AddCashAccountSheet { account in
                 loadGeneration += 1
@@ -2434,6 +2688,9 @@ private struct CashAccountsContentView: View {
         }
         .sheet(item: $historyAccount) { account in
             if canReadSales { AccountHistorySheet(account: account) }
+        }
+        .sheet(item: $selectedTransfer) { transfer in
+            if canReadSales { CheckTransferDetailSheet(summary: transfer) }
         }
         .sheet(item: $receiptsExpense) { expense in
             ExpenseReceiptsSheet(expense: expense, canManage: canManage) { Task { await load() } }
@@ -2477,7 +2734,25 @@ private struct CashAccountsContentView: View {
             }
 
             Section("Balances") {
-                ForEach(accounts) { account in
+                let visible = balanceFilter.matching(accounts)
+                HStack {
+                    Image(systemName: "magnifyingglass").foregroundStyle(Theme.muted)
+                    TextField(i18n.accounting("Search accounts", "搜索账户"), text: $accountSearch)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    if !accountSearch.isEmpty {
+                        Button { accountSearch = "" } label: {
+                            Label(i18n.accounting("Clear search", "清空搜索"), systemImage: "xmark.circle.fill")
+                                .labelStyle(.iconOnly).frame(width: 44, height: 44)
+                        }.buttonStyle(.borderless)
+                    }
+                }.frame(minHeight: 44)
+                if !balanceFilter.valid {
+                    Text(i18n.accounting("Limit your search to 200 characters.", "搜索文字最多 200 个字符。")).foregroundStyle(.red)
+                } else if visible.isEmpty && !balanceFilter.search.isEmpty {
+                    Text(i18n.accounting("No matching accounts.", "没有符合条件的账户。")).foregroundStyle(Theme.muted)
+                }
+                ForEach(visible) { account in
                     if canReadSales {
                         Button {
                             historyAccount = account
@@ -2489,10 +2764,10 @@ private struct CashAccountsContentView: View {
                     }
                 }
                 AdaptiveStack {
-                    Text("Total cash position")
+                    Text(balanceFilter.search.isEmpty ? i18n.t("accounting.cash.totalCashPosition") : i18n.accounting("Filtered balance", "筛选账户余额合计"))
                         .fontWeight(.bold)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    Text(AppFormat.money(totalCash))
+                    Text(AppFormat.money(visible.reduce(0.0) { $0 + $1.balance }))
                         .fontWeight(.bold)
                 }
             }
@@ -2556,42 +2831,63 @@ private struct CashAccountsContentView: View {
     private func expenseDetails(_ expense: ExpensePayment) -> String {
         var details = [AppFormat.shortDate(expense.date)]
         if let payee = expense.payee?.nilIfBlank { details.append(payee) }
-        details.append("from \(expense.paidFromCode)")
+        details.append("\(expense.paidFromCode) · \(expense.paidFromName)")
+        if let reference = expense.reference?.nilIfBlank { details.append(reference) }
+        if let note = expense.note?.nilIfBlank { details.append(note) }
         let count = expense.receiptCount
         details.append(count > 0 ? "\(count) receipt\(count == 1 ? "" : "s")" : "No receipts")
         return details.joined(separator: " · ")
     }
 
+    private func transferRow(_ transfer: CashTransfer) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            AdaptiveStack {
+                Text(transfer.ref)
+                    .font(.subheadline)
+                    .fontWeight(.semibold)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if transfer.reversedAt != nil {
+                    Text("REVERSED")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.red)
+                }
+                Text(AppFormat.money(transfer.amount))
+                    .font(.subheadline)
+                    .fontWeight(.semibold)
+            }
+            Text("\(transfer.fromAccount.name) → \(transfer.toAccount.name)")
+                .font(.caption)
+                .foregroundStyle(Theme.muted)
+            Text(transferDetails(transfer))
+                .font(.caption)
+                .foregroundStyle(Theme.muted)
+        }
+    }
+
     private var transfersSection: some View {
         Section("Transfer history") {
+            AccountingRecordControls(filter: transferFilter, accounts: accounts) { newFilter in
+                guard newFilter != transferFilter else { return }
+                transferFilter = newFilter
+                transfers = []
+                transfersPage = 0
+                transfersTotal = 0
+                Task { await load() }
+            }
             if transfers.isEmpty && !loaded {
                 Text("Loading...").foregroundStyle(Theme.muted)
             } else if transfers.isEmpty {
                 Text("No transfers yet.").foregroundStyle(Theme.muted)
             }
             ForEach(transfers) { transfer in
-                VStack(alignment: .leading, spacing: 2) {
-                    AdaptiveStack {
-                        Text(transfer.ref)
-                            .font(.subheadline)
-                            .fontWeight(.semibold)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        if transfer.reversedAt != nil {
-                            Text("REVERSED")
-                                .font(.caption2.weight(.bold))
-                                .foregroundStyle(.red)
-                        }
-                        Text(AppFormat.money(transfer.amount))
-                            .font(.subheadline)
-                            .fontWeight(.semibold)
-                    }
-                    Text("\(transfer.fromAccount.name) → \(transfer.toAccount.name)")
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
-                    Text(transferDetails(transfer))
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
+                Button { selectedTransfer = transfer } label: {
+                    HStack(alignment: .center, spacing: Theme.Space.sm) {
+                        transferRow(transfer)
+                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.muted)
+                    }.contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityHint(i18n.t("accounting.cash.transferDetailTitle"))
                 .swipeActions {
                     if canReadSales && canManage && transfer.reversedAt == nil {
                         Button("Reverse", role: .destructive) { reverseTransferTarget = transfer }
@@ -2614,6 +2910,14 @@ private struct CashAccountsContentView: View {
 
     private var expensesSection: some View {
         Section("Operating expenses") {
+            AccountingRecordControls(filter: expenseFilter, accounts: accounts) { newFilter in
+                guard newFilter != expenseFilter else { return }
+                expenseFilter = newFilter
+                expenses = []
+                expensesPage = 0
+                expensesTotal = 0
+                Task { await load() }
+            }
             if expenses.isEmpty && !loaded {
                 Text("Loading...").foregroundStyle(Theme.muted)
             } else if expenses.isEmpty {
@@ -2746,7 +3050,10 @@ private struct CashAccountsContentView: View {
         methodsLoadingMore = false
         errorMessage = nil
         defer { if generation == loadGeneration { refreshing = false; loaded = true } }
-        let snapshot = await CashAccountsSnapshot.load(canReadSales: canReadSales, pageSize: pageSize)
+        let snapshot = await CashAccountsSnapshot.load(
+            canReadSales: canReadSales, pageSize: pageSize,
+            transferFilter: transferFilter, expenseFilter: expenseFilter
+        )
         guard generation == loadGeneration, isCurrent else { return }
         var failures: [String] = []
         switch snapshot.accounts {
@@ -2789,7 +3096,7 @@ private struct CashAccountsContentView: View {
         transfersLoadingMore = true
         defer { if generation == loadGeneration { transfersLoadingMore = false } }
         do {
-            let page = try await CashAccountsAPI().transfersPaged(page: transfersPage + 1, pageSize: pageSize)
+            let page = try await transferFilter.load(CashTransfer.self, page: transfersPage + 1, size: pageSize)
             guard generation == loadGeneration, isCurrent else { return }
             transfers.appendNewElements(from: page.items)
             transfersPage += 1
@@ -2807,7 +3114,7 @@ private struct CashAccountsContentView: View {
         expensesLoadingMore = true
         defer { if generation == loadGeneration { expensesLoadingMore = false } }
         do {
-            let page = try await CashAccountsAPI().expenses(page: expensesPage + 1, pageSize: pageSize)
+            let page = try await expenseFilter.load(ExpensePayment.self, page: expensesPage + 1, size: pageSize)
             guard generation == loadGeneration, isCurrent else { return }
             expenses.appendNewElements(from: page.items)
             expensesPage += 1
@@ -2897,6 +3204,7 @@ private struct AccountHistorySheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var auth: AuthStore
+    @EnvironmentObject private var lang: I18nStore
     @State private var items: [AccountHistory.Item] = []
     @State private var total = 0
     @State private var balance: Double?
@@ -2939,6 +3247,9 @@ private struct AccountHistorySheet: View {
             }
             .navigationTitle("\(account.code) · \(account.name)")
             .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(for: AppRoute.self) { route in
+                AppRouteDestinationView(route: route)
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
             }
@@ -2971,6 +3282,12 @@ private struct AccountHistorySheet: View {
             Text(item.memo ?? "—")
                 .font(.subheadline)
                 .foregroundStyle(Theme.text)
+            if let route = journalRefRoute(refType: item.refType, refId: item.refId) {
+                NavigationLink(value: route) {
+                    Label(lang.accounting("View transaction", "查看交易"), systemImage: "doc.text.magnifyingglass")
+                        .font(.subheadline.weight(.medium)).foregroundStyle(Theme.primary)
+                }
+            }
         }
         .padding(.vertical, 2)
     }
@@ -3773,6 +4090,14 @@ private struct ExpenseReceiptsSheet: View {
                         } onError: { message in
                             errorMessage = message
                         }
+                        RemoteUploadButton(target: .receipt, recordID: expense.id, metadata: [:], onAttached: { ids in
+                            guard !ids.isEmpty, canManage else { return }
+                            Task {
+                                await reload()
+                                onChanged()
+                            }
+                        })
+                        .disabled(busy || preparingReceipt || pendingUpload != nil)
                     }
                 }
 
@@ -3894,8 +4219,10 @@ struct FetNativeView: View {
     @State private var errorMessage: String?
     @State private var paySheet: FetPayTarget?
     @State private var reverseTarget: FetStatus.Payment?
+    @State private var reversalReason = ""
+    @State private var reversing = false
 
-    private var canManage: Bool { auth.has("accounting.manage") }
+    private var canManage: Bool { auth.has("accounting.manage") && auth.user?.isDemo != true }
 
     var body: some View {
         Group {
@@ -3908,29 +4235,39 @@ struct FetNativeView: View {
             }
         }
         .background(Theme.background)
-        .task { if !loaded { await load() } }
+        .task { await load() }
         .toolbar {
-            if canManage {
+            if canManage, let status, status.allowsDirectPayment {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         paySheet = FetPayTarget(quarter: nil)
                     } label: {
-                        Label(i18n.t("payment.recordPayment"), systemImage: "banknote")
+                        Label(status.hasSourceLedger == true ? i18n.accounting("Legacy FET payment", "历史 FET 缴款") : i18n.t("payment.recordPayment"), systemImage: "banknote")
                     }
                 }
             }
         }
         .sheet(item: $paySheet) { target in
-            PayFetSheet(payable: status?.payable ?? 0, quarter: target.quarter) {
-                Task { await load() }
+            if canManage, let status, status.allowsDirectPayment {
+                PayFetSheet(payable: status.directPaymentBalance, quarter: target.quarter,
+                            legacyOnly: status.hasSourceLedger == true,
+                            timeZone: status.timezone.flatMap(TimeZone.init(identifier:)) ?? ShopClock.timeZone) {
+                    Task { await load() }
+                }
             }
         }
         .alert("Reverse this FET payment?", isPresented: Binding(
             get: { reverseTarget != nil },
             set: { if !$0 { reverseTarget = nil } }
-        )) {
+        ), presenting: reverseTarget) { payment in
+            TextField(i18n.accounting("Reason", "原因"), text: $reversalReason)
             Button("Cancel", role: .cancel) { reverseTarget = nil }
-            Button("Reverse", role: .destructive) { Task { await reverse() } }
+            Button("Reverse", role: .destructive) {
+                guard let reason = reversalReason.nilIfBlank else { return }
+                Task { await reverse(payment, reason: reason) }
+            }.disabled(reversalReason.nilIfBlank == nil || reversing)
+        } message: { payment in
+            Text(AppFormat.money(payment.amount) + " · " + AppFormat.shortDate(payment.date))
         }
     }
 
@@ -3957,6 +4294,18 @@ struct FetNativeView: View {
                 .padding(.vertical, Theme.Space.xs)
             } footer: {
                 Text("Federal excise tax accrues on each taxable tire sold and is reported quarterly on IRS Form 720.")
+            }
+
+            Section {
+                NavigationLink(destination: FETLedgerScreen()) {
+                    Label(i18n.accounting("FET ledger", "FET 明细账"), systemImage: "list.bullet.rectangle")
+                }
+                NavigationLink(destination: FETSourcesScreen()) {
+                    Label(i18n.accounting("FET inventory sources", "FET 库存来源"), systemImage: "shippingbox")
+                }
+                if status.hasSourceLedger == true {
+                    LabeledContent(i18n.accounting("Legacy payable", "历史应付税款"), value: AppFormat.money(status.legacyPayable))
+                }
             }
 
             Section("Form 720 quarters") {
@@ -3988,8 +4337,11 @@ struct FetNativeView: View {
                             .foregroundStyle(Theme.text)
                     }
                     .swipeActions {
-                        if canManage {
-                            Button("Reverse", role: .destructive) { reverseTarget = payment }
+                        if canManage && !reversing {
+                            Button("Reverse", role: .destructive) {
+                                reversalReason = ""
+                                reverseTarget = payment
+                            }
                         }
                     }
                 }
@@ -4000,7 +4352,8 @@ struct FetNativeView: View {
     }
 
     private func quarterRow(_ quarter: FetQuarter, status: FetStatus) -> some View {
-        let overdue = quarter.fetDue > 0.005 && quarter.formDueDate < FinanceDay.todayString
+        let today = ShopClock.dayString(from: Date(), in: status.timezone.flatMap(TimeZone.init(identifier:)))
+        let overdue = (quarter.needsFiling ?? (quarter.fetDue > 0.005)) && quarter.formDueDate < today
         let paid = (status.paidPerQuarter[quarter.key] ?? 0) >= quarter.fetDue - 0.005
         return VStack(alignment: .leading, spacing: Theme.Space.xs) {
             AdaptiveStack {
@@ -4024,7 +4377,11 @@ struct FetNativeView: View {
                     .font(.caption)
                     .foregroundStyle(quarter.depositRequired ? .orange : Theme.muted)
             }
-            if canManage && quarter.fetDue > 0.005 {
+            if status.hasSourceLedger == true {
+                NavigationLink(destination: FETLedgerScreen(period: quarter.key)) {
+                    Text(i18n.accounting("View allocations", "查看分配明细")).font(.subheadline)
+                }
+            } else if canManage && quarter.fetDue > 0.005 {
                 if paid {
                     Text("Paid")
                         .font(.caption)
@@ -4054,11 +4411,12 @@ struct FetNativeView: View {
     }
 
     @MainActor
-    private func reverse() async {
-        guard let target = reverseTarget else { return }
-        reverseTarget = nil
+    private func reverse(_ target: FetStatus.Payment, reason: String) async {
+        guard canManage, !reversing else { return }
+        reversing = true
+        defer { reversing = false }
         do {
-            _ = try await FetAPI().reversePayment(refId: target.refId)
+            _ = try await FetAPI().reversePayment(refId: target.refId, reason: reason)
             await load()
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not reverse the payment."
@@ -4074,7 +4432,11 @@ private struct FetPayTarget: Identifiable {
 private struct PayFetSheet: View {
     let payable: Double
     let quarter: FetQuarter?
+    let legacyOnly: Bool
+    let timeZone: TimeZone
     let onDone: () -> Void
+
+    @EnvironmentObject private var auth: AuthStore
 
     @Environment(\.dismiss) private var dismiss
     @State private var amount = ""
@@ -4093,6 +4455,7 @@ private struct PayFetSheet: View {
                     TextField("Amount $", text: $amount)
                         .keyboardType(.decimalPad)
                     AdaptiveDatePicker("Payment date", selection: $date, displayedComponents: .date)
+                        .environment(\.timeZone, timeZone)
                     if payable > 0.005 {
                         Button("Pay full balance (\(AppFormat.money(payable)))") {
                             amount = String(format: "%.2f", payable)
@@ -4147,8 +4510,14 @@ private struct PayFetSheet: View {
 
     @MainActor
     private func submit() async {
-        guard let value = Double(amount), value > 0 else {
-            errorMessage = "Enter a positive amount"
+        guard auth.has("accounting.manage"), auth.user?.isDemo != true else { return }
+        guard let parsed = FETValue.parse(amount), parsed > 0 else {
+            errorMessage = "Enter a positive dollar amount with up to two decimal places."
+            return
+        }
+        let value = NSDecimalNumber(decimal: parsed).doubleValue
+        guard !legacyOnly || value <= payable else {
+            errorMessage = "Amount exceeds the legacy balance. Use the FET ledger for tracked amounts."
             return
         }
         saving = true
@@ -4158,7 +4527,7 @@ private struct PayFetSheet: View {
         do {
             let input = FetPayInput(
                 amount: value,
-                date: FinanceDay.string(date),
+                date: ShopClock.dayString(from: date, in: timeZone),
                 reference: reference.nilIfBlank,
                 note: note.nilIfBlank,
                 quarterKey: quarter?.key
@@ -4190,10 +4559,17 @@ private struct PayFetSheet: View {
 // MARK: - End of day report
 
 struct EodNativeView: View {
+    @EnvironmentObject private var auth: AuthStore
     @State private var date = Date()
     @State private var report: EodReport?
-    @State private var loading = false
+    @State private var activeRequest: UUID?
     @State private var errorMessage: String?
+
+    private var loading: Bool { activeRequest != nil }
+    private var matchingReport: EodReport? {
+        guard !loading, report?.date == requestDay else { return nil }
+        return report
+    }
 
     private var requestDay: String {
         FinanceDay.string(date)
@@ -4217,7 +4593,7 @@ struct EodNativeView: View {
                         .foregroundStyle(.red)
                 }
 
-                if let report, !loading {
+                if let report = matchingReport {
                     StatGrid(stats: [
                         ("Sales invoiced", AppFormat.money(report.sales.summary.total)),
                         ("Payments collected", AppFormat.money(report.payments.summary.total)),
@@ -4237,6 +4613,7 @@ struct EodNativeView: View {
             .padding(Theme.Space.lg)
         }
         .background(Theme.background)
+        .workbookExport(.eod(requestDay), enabled: matchingReport != nil)
         .task(id: requestDay) { await load(requestDay) }
         .refreshable { await load(requestDay) }
     }
@@ -4459,18 +4836,22 @@ struct EodNativeView: View {
 
     @MainActor
     private func load(_ day: String) async {
-        loading = true
+        guard !Task.isCancelled, day == requestDay, DestinationRegistry.isVisible("eod", auth: auth) else { return }
+        let session = AppSessionIdentity(auth)
+        let id = UUID()
+        activeRequest = id
+        defer { if activeRequest == id { activeRequest = nil } }
         errorMessage = nil
         do {
             let loaded = try await EodAPI().report(date: day)
-            guard day == requestDay, !Task.isCancelled else { return }
+            guard activeRequest == id, day == requestDay, !Task.isCancelled, session.isCurrent(auth) else { return }
+            guard loaded.date == day else { throw URLError(.badServerResponse) }
             report = loaded
-            loading = false
         } catch {
-            guard day == requestDay, !Task.isCancelled, !isFinanceRequestCancellation(error) else { return }
+            guard activeRequest == id, day == requestDay, !Task.isCancelled, session.isCurrent(auth),
+                  !isFinanceRequestCancellation(error) else { return }
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not load the report."
             report = nil
-            loading = false
         }
     }
 }

@@ -251,6 +251,71 @@ final class AppNavigationModelTests: XCTestCase {
         XCTAssertFalse(BrowsingWorkspaceLayout.usesSplitView(width: 1_200, horizontalSizeClass: .compact))
     }
 
+    func testSidebarReservesRoomForBothWorkingPanes() {
+        XCTAssertFalse(BrowsingWorkspaceLayout.usesSidebar(width: 382, horizontalSizeClass: .compact))
+        XCTAssertFalse(BrowsingWorkspaceLayout.usesSidebar(width: 867, horizontalSizeClass: .regular))
+        XCTAssertFalse(BrowsingWorkspaceLayout.usesSidebar(width: 951, horizontalSizeClass: .regular))
+        XCTAssertFalse(BrowsingWorkspaceLayout.usesSidebar(width: 1_200, horizontalSizeClass: .compact))
+        XCTAssertTrue(BrowsingWorkspaceLayout.usesSidebar(width: 1_200, horizontalSizeClass: .regular))
+    }
+
+    func testSplitUsesLocalDivisionAndReturnsToNormalWhenFlat() {
+        let size = CGSize(width: 867, height: 560)
+        let fold = CGRect(x: 457, y: 0, width: 36, height: size.height)
+        let folded = BrowsingWorkspaceLayout.split(
+            size: size, division: fold, horizontalSizeClass: .regular, textSize: .large
+        )
+        XCTAssertEqual(folded, .init(axis: .horizontal, listLength: 457, gap: 36))
+
+        let flat = BrowsingWorkspaceLayout.split(
+            size: size, division: nil, horizontalSizeClass: .regular, textSize: .large
+        )
+        XCTAssertEqual(flat?.gap, 0)
+        XCTAssertEqual(flat?.listLength, size.width * 0.38)
+        XCTAssertNil(BrowsingWorkspaceLayout.split(
+            size: size, division: fold, horizontalSizeClass: .regular, textSize: .accessibility3
+        ))
+        XCTAssertNil(BrowsingWorkspaceLayout.split(
+            size: size, division: fold, horizontalSizeClass: .compact, textSize: .large
+        ))
+    }
+
+    func testHorizontalFoldOnlyStacksWhenBothPanesFit() {
+        let fold = CGRect(x: 0, y: 376, width: 669, height: 40)
+        let result = BrowsingWorkspaceLayout.split(
+            size: CGSize(width: 669, height: 800), division: fold, horizontalSizeClass: .regular, textSize: .large
+        )
+        XCTAssertEqual(result, .init(axis: .vertical, listLength: 376, gap: 40))
+        XCTAssertNil(BrowsingWorkspaceLayout.split(
+            size: CGSize(width: 669, height: 620), division: fold, horizontalSizeClass: .regular, textSize: .large
+        ), "The keyboard can leave too little room for the lower pane")
+    }
+
+    func testCheckoutKeepsEditorsClearOfTheFold() {
+        let fold = CGRect(x: 441, y: 0, width: 36, height: 560)
+        let layout = SaleCheckoutLayout(
+            spacing: 24, minimumDetailsWidth: 260, minimumCartWidth: 420, forceStack: false, division: fold
+        )
+        let columns = layout.columns(width: 835)
+        XCTAssertFalse(columns.stacked)
+        XCTAssertEqual(columns.details, 0..<441)
+        XCTAssertEqual(columns.cart, 477..<835)
+
+        let largeText = SaleCheckoutLayout(
+            spacing: 24, minimumDetailsWidth: 460, minimumCartWidth: 640, forceStack: true, division: fold
+        ).columns(width: 835)
+        XCTAssertTrue(largeText.stacked)
+        XCTAssertEqual(largeText.details, largeText.cart)
+        XCTAssertEqual(largeText.cart, 0..<441)
+
+        let ordinary = SaleCheckoutLayout(
+            spacing: 24, minimumDetailsWidth: 260, minimumCartWidth: 420, forceStack: false, division: nil
+        )
+        XCTAssertTrue(ordinary.columns(width: 350).stacked)
+        XCTAssertFalse(ordinary.columns(width: 835).stacked)
+        XCTAssertEqual(ordinary.columns(width: 835).cart.lowerBound, 284)
+    }
+
     private func tabDefaults() throws -> UserDefaults {
         let suite = "AppNavigationModelTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

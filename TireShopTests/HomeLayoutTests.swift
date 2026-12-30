@@ -5,6 +5,38 @@ import XCTest
 
 @MainActor
 final class HomeLayoutTests: XCTestCase {
+    func testDashboardSalesLinksUseWebStatusFilters() {
+        XCTAssertEqual(DashboardSaleStatus.openInvoices.rawValue, "INVOICED")
+        XCTAssertEqual(DashboardSaleStatus.quotes.rawValue, "QUOTE")
+        XCTAssertEqual(DashboardSaleStatus.paid.rawValue, "PAID")
+        XCTAssertNotEqual(AppRoute.filteredSales(.paid), AppRoute.filteredSales(.quotes))
+    }
+
+    func testActivitySummariesShowQuantitiesAndLimitNavigationToAuthorizedUsers() {
+        let entry = ActivityEntry(log: AuditLog(id: "A", action: "sale.void", entity: "Sale", entityId: "S",
+            data: ["restocked": .array([.object(["qty": .number(2)]), .object(["qty": .number(3)])]),
+                   "reason": .string("Duplicate"), "saleRef": .string("SALE-101")],
+            createdAt: "2026-12-25T12:00:00Z", user: nil))
+        XCTAssertTrue(entry.reversal)
+        XCTAssertEqual(entry.summary(chinese: false), "5 restocked · Duplicate")
+        XCTAssertEqual(entry.summary(chinese: true), "5 条轮胎已回库 · Duplicate")
+        XCTAssertTrue(entry.record.contains("SALE-101"))
+        XCTAssertNil(entry.destination(has: { _ in false }))
+        XCTAssertEqual(entry.destination(has: { $0 == "sales.view" }), .saleDetail("S"))
+    }
+
+    func testActivityLinksPaymentToSaleAndPreservesUnknownActions() {
+        let entry = ActivityEntry(log: AuditLog(id: "A", action: "payment.record", entity: "Payment", entityId: "P",
+            data: ["saleId": .string("S"), "amount": .string("28.30"), "paymentMethodName": .string("Card")],
+            createdAt: "2026-12-25T12:00:00Z", user: nil))
+        XCTAssertEqual(entry.destination(has: { _ in true }), .saleDetail("S"))
+        XCTAssertTrue(entry.summary(chinese: false).contains("Card"))
+        let unknown = ActivityEntry(log: AuditLog(id: "B", action: "other.action", entity: "Other", entityId: nil,
+            data: ["method": .string("POST"), "path": .string("/other")], createdAt: "2026-12-25", user: nil))
+        XCTAssertEqual(unknown.summary(chinese: false), "POST /other")
+        XCTAssertNil(unknown.destination(has: { _ in true }))
+    }
+
     func testBackgroundRefreshSkipsBusyDashboardAndOldResponseCannotReplaceNewPeriod() async {
         let started = expectation(description: "First request started")
         var suspended: CheckedContinuation<DashboardSummary, Error>?
@@ -82,6 +114,11 @@ final class HomeLayoutTests: XCTestCase {
                                 XCTAssertEqual(months, 1)
                                 loaded.fulfill()
                                 return summary
+                            }, warehouseLoader: {
+                                WarehousePerformanceReport(from: "2026-12-01", to: "2026-12-28", rows: [
+                                    .init(warehouseCode: "MAIN", warehouseName: "Central", netSales: 12985.23,
+                                          costOfGoodsSold: 9251.98, grossProfit: 3733.25, containerCosts: 1000)
+                                ])
                             })
                             .navigationTitle(i18n.t("nav.dashboard"))
                             .navigationBarTitleDisplayMode(.inline)
@@ -294,13 +331,18 @@ private final class HomeInventoryProtocol: URLProtocol {
             body = """
             [{"id":"1","code":"MAIN","name":"Central","isDefault":true,"active":true,"createdAt":"","updatedAt":""}]
             """
+        case "/api/tire-attributes":
+            body = #"[{"id":"c","kind":"CATEGORY","value":"TBR","label":"Truck","sortOrder":0,"usageCount":1,"active":true},{"id":"p","kind":"POSITION","value":"ALL_POSITION","label":"All positions","labelZh":"全轮位","sortOrder":0,"usageCount":1,"active":true}]"#
+        case "/api/users/me/preferences":
+            body = "{}"
         case "/api/inventory/brands":
             body = #"["Western Ridge","North Coast"]"#
-        case "/api/inventory/skus":
+        case "/api/inventory/skus", "/api/inventory/skus/initial":
+            let initial = url.path.hasSuffix("/initial")
             let params = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
             let query = params.first { $0.name == "q" }?.value
             XCTAssertTrue(query == nil || query == "steer", "Intermediate keystroke escaped the debounce")
-            XCTAssertEqual(params.first { $0.name == "location" }?.value, "MAIN")
+            XCTAssertEqual(params.first { $0.name == "location" }?.value, initial ? nil : "MAIN")
             let tires = query == nil ? [("North Coast", "Long Haul Steer"), ("Western Ridge", "Regional Drive")] :
                 [("North Coast", "Long Haul Steer")]
             let rows = tires.enumerated().map { index, tire in
@@ -313,7 +355,8 @@ private final class HomeInventoryProtocol: URLProtocol {
                 """
             }.joined(separator: ",")
             body = """
-            {"items":[\(rows)],"total":\(tires.count),"page":1,"pageSize":100}
+            {"items":[\(rows)],"total":\(tires.count),"page":1,"pageSize":100,
+             "warehouses":[{"id":"1","code":"MAIN","name":"Central","isDefault":true,"active":true,"createdAt":"","updatedAt":""}]}
             """
         default:
             XCTFail("Unexpected inventory request")

@@ -462,10 +462,15 @@ private struct CheckTransferSummary: View {
     let transfer: CashTransferDetail
     var body: some View {
         Group {
-            LabeledContent(i18n.t("checks.depositDate"), value: CheckDisplay.received(transfer.createdAt, locale: i18n.language.locale, includeTime: true))
-            LabeledContent(i18n.t("checks.depositBank"), value: "\(transfer.toAccount.code) · \(transfer.toAccount.name)")
-            Text(i18n.t(transfer.reversedAt == nil ? "checks.deposited" : "accounting.cash.reversed"))
-                .font(.subheadline.weight(.semibold))
+            let deposit = transfer.checkCount > 0
+            LabeledContent(deposit ? i18n.t("checks.depositDate") : i18n.accounting("Transfer date", "转账日期"),
+                           value: CheckDisplay.received(transfer.createdAt, locale: i18n.language.locale, includeTime: true))
+            LabeledContent(i18n.t(deposit ? "checks.depositBank" : "accounting.cash.toAccount"),
+                           value: "\(transfer.toAccount.code) · \(transfer.toAccount.name)")
+            if deposit || transfer.reversedAt != nil {
+                Text(i18n.t(transfer.reversedAt == nil ? "checks.deposited" : "accounting.cash.reversed"))
+                    .font(.subheadline.weight(.semibold))
+            }
             if let reversed = transfer.reversedAt {
                 Text(CheckDisplay.received(reversed, locale: i18n.language.locale, includeTime: true)).font(.caption).foregroundStyle(Theme.muted)
             }
@@ -492,28 +497,52 @@ private struct CheckDepositSnapshotView: View {
     }
 }
 
-private struct CheckTransferDetailSheet: View {
+extension CashTransferDetail {
+    var checkTotal: Double { checks.reduce(0) { $0 + ($1.amount * 100).rounded() } / 100 }
+}
+
+struct CheckTransferDetailSheet: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var i18n: I18nStore
-    let transfer: CashTransferDetail
+    private let ref: String
+    private let load: () async throws -> CashTransferDetail
+
+    init(transfer: CashTransferDetail) {
+        ref = transfer.ref
+        load = { transfer }
+    }
+
+    init(summary: CashTransfer) {
+        ref = summary.ref
+        load = { try await CashAccountsAPI().transfer(id: summary.id) }
+    }
+
     var body: some View {
         NavigationStack {
-            List {
-                Section {
-                    CheckTransferSummary(transfer: transfer)
-                    LabeledContent(i18n.t("accounting.cash.fromAccount"), value: "\(transfer.fromAccount.code) · \(transfer.fromAccount.name)")
-                    LabeledContent(i18n.t("checks.amount"), value: AppFormat.money(transfer.amount))
-                    LabeledContent(i18n.t("checks.fee"), value: AppFormat.money(transfer.fee))
-                    LabeledContent(i18n.t("checks.netAmount"), value: AppFormat.money(transfer.netAmount))
-                    if let reference = transfer.reference { LabeledContent(i18n.t("checks.depositReference"), value: reference) }
-                    if let name = transfer.createdByName { LabeledContent(i18n.t("checks.recordedBy"), value: name) }
-                    if let note = transfer.note { LabeledContent(i18n.t("checks.note"), value: note) }
-                }
-                Section(i18n.t("checks.depositInvoices")) {
-                    ForEach(transfer.checks) { check in CheckDepositSnapshotView(check: check) }
+            AsyncContentView(load: load) { transfer in
+                List {
+                    Section {
+                        CheckTransferSummary(transfer: transfer)
+                        LabeledContent(i18n.t("accounting.cash.fromAccount"), value: "\(transfer.fromAccount.code) · \(transfer.fromAccount.name)")
+                        LabeledContent(i18n.t("checks.amount"), value: AppFormat.money(transfer.amount))
+                        LabeledContent(i18n.t("checks.fee"), value: AppFormat.money(transfer.fee))
+                        LabeledContent(i18n.t("checks.netAmount"), value: AppFormat.money(transfer.netAmount))
+                        if let reference = transfer.reference { LabeledContent(i18n.t("accounting.cash.reference"), value: reference) }
+                        if let name = transfer.createdByName { LabeledContent(i18n.t("checks.recordedBy"), value: name) }
+                        if let note = transfer.note { LabeledContent(i18n.t("checks.note"), value: note) }
+                    }
+                    if transfer.checkCount > 0 {
+                        Section(i18n.t("accounting.cash.depositedChecks")) {
+                            ForEach(transfer.checks) { check in CheckDepositSnapshotView(check: check) }
+                            LabeledContent(
+                                i18n.t("accounting.cash.checkCount", ["n": transfer.checkCount, "s": transfer.checkCount == 1 ? "" : "s"]),
+                                value: AppFormat.money(transfer.checkTotal)
+                            ).bold().monospacedDigit()
+                        }
+                    }
                 }
             }
-            .navigationTitle(transfer.ref)
+            .navigationTitle(ref)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button(i18n.t("common.close")) { dismiss() } } }
         }

@@ -63,8 +63,15 @@ struct SaleDetailNativeView: View {
     @State private var downloadingPDF = false
     @State private var printingPDF = false
     @State private var emailContext: EmailContext?
+    @State private var quoteEmail: Sale?
+    @State private var quoteShare: PreviewFile?
+    @State private var quoteAction: SaleQuoteAction?
+    @State private var quoteDownload: Task<Void, Never>?
+    @State private var cancellingQuote: Sale?
+    @State private var quoteCancellationReason = ""
     @State private var actionError: String?
     @State private var showReverseConfirm = false
+    @State private var voidContext: VoidContext?
     @State private var reverting = false
     @State private var showDeleteConfirm = false
     @State private var deleting = false
@@ -95,12 +102,45 @@ struct SaleDetailNativeView: View {
         sale.ref?.nilIfBlank ?? invoice?.ref?.nilIfBlank ?? invoice?.id ?? ""
     }
 
+    private struct VoidContext: Identifiable {
+        let sale: Sale
+        let access: SaleVoidAccess
+        let session: AppSessionIdentity
+        var id: String { sale.id }
+    }
+
+    @ViewBuilder
+    private func saleHeader(_ sale: Sale) -> some View {
+        let name = sale.customer.company?.nilIfBlank ?? sale.customer.name
+        let reference = [sale.ref ?? sale.id, AppFormat.dateTime(sale.createdAt),
+                         sale.channel == "ONLINE" ? i18n.t("salesList.online") : nil]
+            .compactMap { $0 }.joined(separator: " · ")
+        let header = RowLine(title: name, subtitle: reference, trailing: AppFormat.money(sale.total))
+        if auth.has("customers.view") {
+            NavigationLink(value: AppRoute.customerDetail(id: sale.customerId, name: sale.customer.name)) { header }
+        } else { header }
+    }
+
+    @ViewBuilder
+    private func saleTotals(_ sale: Sale) -> some View {
+        let rate = Double(sale.taxRate).map { SaleTaxPercentage.text(SaleTaxPercentage.fromFraction($0)) }
+        RowLine(title: i18n.t("saleDetail.subtotal"), trailing: AppFormat.money(sale.subtotal))
+        RowLine(title: rate.map { i18n.t("saleDetail.tax", ["rate": $0]) } ?? i18n.t("salesList.col.tax"),
+                trailing: AppFormat.money(sale.taxAmount))
+        RowLine(title: i18n.t("saleDetail.total"), trailing: AppFormat.money(sale.total))
+        if auth.has("accounting.view") && auth.has("sales.viewAll") {
+            NavigationLink { FETLedgerScreen(saleID: sale.id) } label: {
+                Label(i18n.shop("FET allocations", "联邦消费税分配"), systemImage: "book.closed")
+            }
+        }
+    }
+
     var body: some View {
         AsyncContentView(load: { SaleDetailSnapshot(sale: try await saleLoader(id)) }) { detail in
             let sale = detail.sale
             List {
                 Section {
-                    RowLine(title: sale.customer.name, subtitle: sale.ref ?? sale.id, trailing: AppFormat.money(sale.total))
+                    saleHeader(sale)
                     RowLine(title: "Status", subtitle: sale.status)
                     AdaptiveStack {
                         Text(i18n.t("saleForm.fulfillment"))
@@ -109,8 +149,19 @@ struct SaleDetailNativeView: View {
                     }
                     RowLine(title: i18n.t("customers.priceLevel"),
                             trailing: sale.priceLevelAtQuote.map { i18n.t($0.localizationKey) } ?? "—")
+                    if let address = sale.deliveryAddressData {
+                        RowLine(title: i18n.t("shipment.destination"), subtitle: address.display)
+                    }
+                    if let fee = sale.deliveryFee, (Double(fee) ?? 0) > 0 {
+                        RowLine(title: i18n.t("shipment.fee"), trailing: AppFormat.money(fee))
+                    }
+                    if let day = sale.estimatedDeliveryAt {
+                        RowLine(title: i18n.t("shipment.estimated"), trailing: String(day.prefix(10)))
+                    }
+                    if let reason = sale.manualTaxRateReason {
+                        RowLine(title: i18n.t("shipment.reason"), subtitle: reason)
+                    }
                     RowLine(title: "Warehouse", subtitle: sale.location)
-                    RowLine(title: "Tax", subtitle: AppFormat.money(sale.taxAmount), trailing: sale.taxRate)
                     if canAssignSalesperson(for: sale) || sale.salesperson != nil {
                         salespersonRows(sale)
                     }
@@ -120,6 +171,11 @@ struct SaleDetailNativeView: View {
                     ForEach(sale.lines) { line in
                         SaleLineDetailRow(line: line, sku: skusByLineItemId[line.itemId])
                     }
+                    saleTotals(sale)
+                }
+
+                if sale.id == id {
+                    quoteSection(sale)
                 }
 
                 if let invoice = sale.invoice {
@@ -131,6 +187,13 @@ struct SaleDetailNativeView: View {
                             trailing: AppFormat.money(balance)
                         )
 
+                        if auth.has("sales.view") {
+                            NavigationLink {
+                                InvoicePaymentsView(invoiceId: invoice.id, reference: invoiceNumber(for: sale, invoice: invoice))
+                            } label: {
+                                Label(i18n.plan("Payment history", "收款记录"), systemImage: "clock.arrow.circlepath")
+                            }
+                        }
                         Button {
                             Task { await downloadPDF(invoice: invoice, saleRef: sale.ref) }
                         } label: {
@@ -188,6 +251,8 @@ struct SaleDetailNativeView: View {
                                 }
                             }
 
+                            CounterReaderLink(invoice: invoice.id, reference: sale.ref,
+                                              customer: sale.customer.company ?? sale.customer.name)
                             Button {
                                 paymentContext = PaymentContext(invoice: invoice, customerId: sale.customerId)
                             } label: {
@@ -214,17 +279,21 @@ struct SaleDetailNativeView: View {
                     }
 
                     if canSend {
-                        if sale.fulfillment != .freight {
+                        if sale.status == "DRAFT" {
                             NavigationLink(value: AppRoute.editSale(sale.id)) {
                                 Text("Edit sale")
                             }
                         }
+                    }
+                    if sale.id == id, ["INVOICED", "PAID"].contains(sale.status), sale.invoice != nil,
+                       auth.has("returns.create"), auth.has("returns.view"), auth.user?.isDemo != true {
                         NavigationLink(value: AppRoute.startReturn(saleId: sale.id, saleRef: sale.ref)) {
                             Text("Return")
                         }
                     }
 
-                    if canSend && sale.status == "INVOICED" && (Double(sale.invoice?.paidTotal ?? "0") ?? 0) == 0 {
+                    if canSend, sale.id == id, sale.status == "INVOICED", let invoice = sale.invoice,
+                       Double(invoice.paidTotal) == 0, auth.user?.isDemo != true {
                         Button(role: .destructive) {
                             showReverseConfirm = true
                         } label: {
@@ -254,12 +323,33 @@ struct SaleDetailNativeView: View {
                         .disabled(deleting)
                     }
                 }
+                .disabled(quoteAction != nil)
+                if sale.id == id, let access = SaleVoidAccess.resolve(sale: sale, auth: auth) {
+                    Section {
+                        Button(role: .destructive) {
+                            voidContext = VoidContext(sale: sale, access: access, session: AppSessionIdentity(auth))
+                        } label: {
+                            Label(i18n.t(access.label), systemImage: "xmark.seal")
+                        }
+                        .disabled(reverting || savingSalesperson)
+                    } footer: {
+                        Text(i18n.t(access == .direct ? "saleDetail.undoNote" : "saleDetail.undoNoteApproval"))
+                    }
+                }
             }
             .listStyle(.insetGrouped)
             .task(id: detail.revision) { await loadSkuDetails(for: sale) }
+            .onChange(of: detail.revision) { _, _ in resetQuoteDocuments() }
         }
         .id(reloadToken)
         .navigationTitle("Sale")
+        .sheet(item: $voidContext) { context in
+            SaleVoidSheet(sale: context.sale, access: context.access, session: context.session) {
+                guard context.session.isCurrent(auth), id == context.sale.id else { return }
+                reloadToken = UUID()
+                BrowsingRecords.changed(.sale, id: context.sale.id)
+            }
+        }
         .sheet(item: $paymentContext) { context in
             PaymentSheetNativeView(
                 invoiceId: context.invoice.id,
@@ -282,6 +372,23 @@ struct SaleDetailNativeView: View {
         }
         .sheet(item: $emailContext) { context in
             InvoiceEmailView(invoice: context.invoice, saleRef: context.saleRef)
+        }
+        .sheet(item: $quoteEmail) { sale in
+            QuoteEmailView(sale: sale)
+        }
+        .sheet(item: $quoteShare) { file in
+            ActivityShareSheet(items: [file.url])
+        }
+        .alert(i18n.t("saleDetail.cancelQuoteTitle"), isPresented: Binding(
+            get: { cancellingQuote != nil }, set: { if !$0 { cancellingQuote = nil } }
+        ), presenting: cancellingQuote) { sale in
+            TextField(i18n.t("saleDetail.cancelQuoteReason"), text: $quoteCancellationReason)
+            Button(i18n.t("saleDetail.cancelQuote"), role: .destructive) {
+                runQuoteAction(.cancel, sale: sale, reason: quoteCancellationReason.nilIfBlank)
+            }
+            Button(i18n.t("common.cancel"), role: .cancel) {}
+        } message: { _ in
+            Text(i18n.t("saleDetail.cancelQuoteBody"))
         }
         .sheet(item: $payLinkContext) { context in
             PayLinkSheet(invoice: context.invoice, saleRef: context.saleRef)
@@ -317,10 +424,112 @@ struct SaleDetailNativeView: View {
                 hasAppeared = true
             }
         }
+        .onChange(of: id) { _, _ in resetQuoteDocuments() }
+        .onDisappear { quoteDownload?.cancel() }
+    }
+
+    @ViewBuilder
+    private func quoteSection(_ sale: Sale) -> some View {
+        let actions = SaleQuoteAction.allCases.filter { $0.isAvailable(for: sale, auth: auth) }
+        if !actions.isEmpty {
+            Section {
+                ForEach(actions, id: \.self) { action in
+                    Button(role: action == .cancel ? .destructive : nil) {
+                        if action == .cancel {
+                            quoteCancellationReason = ""
+                            cancellingQuote = sale
+                        } else {
+                            runQuoteAction(action, sale: sale)
+                        }
+                    } label: {
+                        HStack {
+                            Label(i18n.t(action.label), systemImage: action.icon)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if action == quoteAction {
+                                Spacer()
+                                ProgressView()
+                            }
+                        }
+                        .frame(minHeight: 44)
+                    }
+                }
+            } header: {
+                Text(i18n.t("status.QUOTE"))
+            } footer: {
+                Text(i18n.t(sale.status == "DRAFT" ? "saleDetail.saveQuoteHint" : "saleDetail.quoteNote"))
+            }
+            .disabled(quoteAction != nil || confirming || deleting)
+        }
+    }
+
+    private func resetQuoteDocuments() {
+        quoteDownload?.cancel()
+        quoteEmail = nil
+        quoteShare = nil
+        pdfPreview = nil
+        cancellingQuote = nil
+    }
+
+    private func runQuoteAction(_ action: SaleQuoteAction, sale: Sale, reason: String? = nil) {
+        guard quoteAction == nil, !confirming, !deleting, sale.id == id,
+              action.isAvailable(for: sale, auth: auth) else { return }
+        if action == .email {
+            quoteEmail = sale
+            return
+        }
+        actionError = nil
+        quoteAction = action
+        let session = AppSessionIdentity(auth)
+        let task = Task { @MainActor in
+            defer { quoteAction = nil }
+            guard !Task.isCancelled, session.isCurrent(auth) else { return }
+            let api = SalesAPI()
+            do {
+                if sale.status == "QUOTE" {
+                    let current = try await api.isCurrentQuote(sale)
+                    guard !Task.isCancelled, session.isCurrent(auth),
+                          action.isAvailable(for: sale, auth: auth) else { return }
+                    guard current else {
+                        actionError = i18n.t("saleDetail.quoteChanged")
+                        return
+                    }
+                }
+                switch action {
+                case .preview, .share, .print:
+                    let url = try await api.downloadQuotePDF(sale)
+                    guard !Task.isCancelled, session.isCurrent(auth), action.isAvailable(for: sale, auth: auth) else {
+                        TemporaryDownloadStore.remove(url)
+                        return
+                    }
+                    if action == .print {
+                        DocumentPrinter.print(url: url, jobName: url.lastPathComponent, from: presentationContext.topViewController)
+                    } else if action == .share {
+                        quoteShare = PreviewFile(url: url)
+                    } else {
+                        pdfPreview = PreviewFile(url: url)
+                    }
+                    return
+                case .promote: _ = try await api.promoteToQuote(id: sale.id)
+                case .revert: _ = try await api.revertQuoteToDraft(id: sale.id)
+                case .cancel: _ = try await api.cancelQuote(id: sale.id, reason: reason)
+                case .email: return
+                }
+                guard session.isCurrent(auth) else { return }
+                reloadToken = UUID()
+                BrowsingRecords.changed(.sale, id: sale.id)
+            } catch {
+                guard !Task.isCancelled, session.isCurrent(auth) else { return }
+                actionError = error.localizedDescription
+            }
+        }
+        if action == .preview || action == .share || action == .print {
+            quoteDownload = task
+        }
     }
 
     @MainActor
     private func deleteDraft() async {
+        guard !deleting, !confirming, quoteAction == nil else { return }
         deleting = true
         actionError = nil
         do {
@@ -349,6 +558,7 @@ struct SaleDetailNativeView: View {
 
     @MainActor
     private func confirmAndInvoice() async {
+        guard !deleting, !confirming, quoteAction == nil else { return }
         confirming = true
         actionError = nil
         do {
@@ -594,8 +804,14 @@ private struct SaleLineDetailRow: View {
                     .font(.subheadline)
                     .foregroundStyle(Theme.muted)
                 if line.itemType == "SKU" {
-                    Text("\(i18n.t("pricing.standard")): \(line.standardUnitPrice.map(AppFormat.money) ?? "—")")
-                        .font(.caption).foregroundStyle(Theme.muted)
+                    if let standard = line.standardUnitPrice {
+                        Text("\(i18n.t("pricing.standard")): \(AppFormat.money(standard))")
+                            .font(.caption).foregroundStyle(Theme.muted)
+                    }
+                    if let component = line.customerFetPerUnit {
+                        Text("\(i18n.t("saleForm.customerFet")) · \(AppFormat.money(component))")
+                            .font(.caption).foregroundStyle(Theme.muted)
+                    }
                     Text("\(i18n.t("pricing.actual")): \(AppFormat.money(line.unitPrice))")
                         .font(.caption).foregroundStyle(Theme.muted)
                     if let standard = line.standardUnitPrice.flatMap(Double.init),
@@ -604,10 +820,13 @@ private struct SaleLineDetailRow: View {
                         Text("\(i18n.t("pricing.difference")): \(difference > 0 ? "+" : difference < 0 ? "−" : "")\(AppFormat.money(abs(difference)))")
                             .font(.caption).foregroundStyle(Theme.muted)
                     }
-                    if (Double(line.discount) ?? 0) > 0 {
-                        Text("\(i18n.t("pricing.additionalAdjustment")): \(AppFormat.money(line.discount))")
-                            .font(.caption).foregroundStyle(Theme.muted)
-                    }
+                } else {
+                    Text("\(i18n.t("pricing.actual")): \(AppFormat.money(line.unitPrice))")
+                        .font(.caption).foregroundStyle(Theme.muted)
+                }
+                if (Double(line.discount) ?? 0) > 0 {
+                    Text("\(i18n.t("pricing.additionalAdjustment")): −\(AppFormat.money(line.discount))")
+                        .font(.caption).foregroundStyle(Theme.muted)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1314,34 +1533,6 @@ private struct WorkOrderEditorView: View {
         saving = false
     }
 }
-struct InventoryCountDetailNativeView: View {
-    let id: String
-
-    var body: some View {
-        AsyncContentView(load: { try await InventoryCountsAPI().get(id: id) }) { count in
-            List {
-                Section {
-                    RowLine(title: count.ref ?? "Inventory count", subtitle: count.location, trailing: count.status)
-                    RowLine(title: "Variance", subtitle: AppFormat.money(count.costVariance))
-                    RowLine(title: "Notes", subtitle: count.notes ?? "-")
-                }
-
-                Section("Lines") {
-                    ForEach(count.lines) { line in
-                        RowLine(
-                            title: "\(line.sku.brand) \(line.sku.model)",
-                            subtitle: "\(line.sku.size) - expected \(line.expectedQty)",
-                            trailing: line.countedQty.map(String.init) ?? "-"
-                        )
-                    }
-                }
-            }
-            .listStyle(.insetGrouped)
-        }
-        .navigationTitle("Inventory Count")
-    }
-}
-
 struct ContainerDetailNativeView: View {
     @EnvironmentObject private var auth: AuthStore
     @EnvironmentObject private var i18n: I18nStore
@@ -1354,6 +1545,8 @@ struct ContainerDetailNativeView: View {
     @State private var errorMessage: String?
     @State private var actionMessage: String?
 
+    @State private var freight = ContainerSchedule()
+    @State private var reviewingContainer = false
     @State private var reference = ""
     @State private var bolNumber = ""
     @State private var isDDP = false
@@ -1369,12 +1562,18 @@ struct ContainerDetailNativeView: View {
     @State private var editingCost: ContainerCostEditorTarget?
     @State private var dueDateTarget: ContainerCost?
     @State private var deleteCostTarget: ContainerCost?
+    @State private var reverseCostTarget: ContainerCost?
+    @State private var reverseCostReason = ""
     @State private var skuSearchLineId: String?
-    @State private var showingCancelConfirm = false
-    @State private var showingUnreceiveConfirm = false
+    @State private var cancelTarget: ContainerCancellationTarget?
+    @State private var showingContainerReceipt = false
+    @State private var pendingReceipt = false
+    @State private var pendingBatch = false
+    @State private var shippingReview: ContainerShipmentReview?
+    @State private var showingBatchReceipt = false
     @State private var showingContractReceipt = false
+    @State private var skuCorrectionLine: ContainerLine?
     @State private var showingSupplierCorrection = false
-    @State private var unreceiveReason = ""
     @State private var attachmentPreview: PreviewFile?
     @State private var deleteAttachmentTarget: ContainerAttachment?
     @State private var choosingAttachmentSource = false
@@ -1382,7 +1581,7 @@ struct ContainerDetailNativeView: View {
     @State private var selectingAttachmentPhoto = false
     @State private var attachmentPhotoSelection: PhotosPickerItem?
     @State private var capturingAttachmentPhoto = false
-    @State private var attachmentKind: ContainerAttachmentKind = "BOL"
+    @State private var attachmentKind: ContainerAttachmentKind = "OTHER"
     @State private var attachmentNote = ""
     @State private var uploadingAttachment = false
     @State private var deletingAttachmentId: String?
@@ -1392,7 +1591,7 @@ struct ContainerDetailNativeView: View {
     }
 
     private var canReceive: Bool {
-        auth.has("purchasing.receive")
+        auth.has("purchasing.receive") && auth.user?.isDemo != true
     }
 
     private var canChangeSupplier: Bool {
@@ -1411,10 +1610,6 @@ struct ContainerDetailNativeView: View {
 
     private var locationIsActive: Bool {
         warehouses.isEmpty || warehouses.contains { $0.code == location }
-    }
-
-    private var preview: ContainerLocalPreview {
-        ContainerLocalPreview.compute(isDDP: isDDP, costSpread: costSpread, costs: container?.costs ?? [], lines: lines)
     }
 
     var body: some View {
@@ -1437,8 +1632,17 @@ struct ContainerDetailNativeView: View {
         .refreshable {
             await load()
         }
+        .sheet(isPresented: $reviewingContainer) {
+            if let container {
+                ContainerReviewSheet(container: container) {
+                    reviewingContainer = false
+                    Task { await load(preservingDraft: true) }
+                }
+            }
+        }
         .sheet(item: $editingCost) { target in
-            ContainerCostEditorView(containerId: id, cost: target.cost) {
+            ContainerCostEditorView(containerId: id, cost: target.cost, status: container?.status ?? "CANCELLED",
+                                    session: AppSessionIdentity(auth), container: container) {
                 editingCost = nil
                 Task { await load(preservingDraft: true) }
             }
@@ -1458,6 +1662,38 @@ struct ContainerDetailNativeView: View {
                     self.container = updated
                     actionMessage = i18n.t("purchasing.supplierChange.success", ["name": updated.supplier.name])
                     showingSupplierCorrection = false
+                }
+            }
+        }
+        .sheet(item: $skuCorrectionLine) { saved in
+            if canManage {
+                PurchaseSkuCorrectionSheet(containerId: id, line: saved) { replacement in
+                    // Only the persisted SKU changed. Preserve unrelated local draft edits.
+                    if let index = lines.firstIndex(where: { $0.id == saved.id && $0.skuId == saved.skuId }) {
+                        lines[index].skuId = replacement.id
+                        lines[index].skuLabel = replacement.label
+                    }
+                    skuCorrectionLine = nil
+                    actionMessage = i18n.plan("SKU corrected.", "已更正 SKU。")
+                    Task { await load(preservingDraft: true) }
+                }
+            }
+        }
+        .sheet(isPresented: $showingContainerReceipt, onDismiss: checkPendingReceipt) {
+            if let container {
+                ContainerReceiptSheet(container: container) {
+                    showingContainerReceipt = false
+                    self.container = nil
+                    Task { await load() }
+                }
+            }
+        }
+        .sheet(isPresented: $showingBatchReceipt, onDismiss: checkPendingReceipt) {
+            if let container {
+                ContractBatchReceiptSheet(container: container) {
+                    showingBatchReceipt = false
+                    self.container = nil
+                    Task { await load() }
                 }
             }
         }
@@ -1536,16 +1772,32 @@ struct ContainerDetailNativeView: View {
         } message: {
             Text("Choose where to get the document.")
         }
+        .alert("Reverse this cost payment?", isPresented: Binding(
+            get: { reverseCostTarget != nil },
+            set: { if !$0 { reverseCostTarget = nil } }
+        ), presenting: reverseCostTarget) { cost in
+            TextField("Reason (optional)", text: $reverseCostReason)
+            Button("Cancel", role: .cancel) {}
+            Button("Reverse payment", role: .destructive) {
+                let reason = reverseCostReason.nilIfBlank
+                Task { await reverseCostPayment(cost, reason: reason) }
+            }
+        } message: { cost in
+            Text("\(ContainerDetailLabels.costCategory(cost.category)) · \(AppFormat.money(Double(cost.amountPaid)))\nThe cost will become due again. Payments linked to a supplier document must be reversed from that document.")
+        }
         .alert("Delete cost?", isPresented: Binding(
             get: { deleteCostTarget != nil },
             set: { if !$0 { deleteCostTarget = nil } }
-        )) {
+        ), presenting: deleteCostTarget) { cost in
             Button("Cancel", role: .cancel) { deleteCostTarget = nil }
             Button("Delete", role: .destructive) {
-                Task { await deleteCost() }
+                Task { await deleteCost(cost) }
             }
-        } message: {
-            Text("This removes the cost from the container.")
+        } message: { cost in
+            Text("\(cost.reference ?? cost.id) · \(AppFormat.money(cost.amount))\n" + i18n.plan(
+                "This removes the bill from current costs. Bills with accounting history are marked void.",
+                "此账单将从当前费用中移除。如有账务历史，账单将标记为作废。"
+            ))
         }
         .alert("Delete document?", isPresented: Binding(
             get: { deleteAttachmentTarget != nil },
@@ -1558,27 +1810,26 @@ struct ContainerDetailNativeView: View {
         } message: { _ in
             Text("This removes the file from the purchase order.")
         }
-        .alert("Cancel container?", isPresented: $showingCancelConfirm) {
-            Button("Keep", role: .cancel) {}
-            Button("Cancel container", role: .destructive) {
-                Task { await cancelContainer() }
+        .sheet(item: $shippingReview) { review in
+            ShipmentReviewSheet(review: review) {
+                shippingReview = nil
+                Task { await advance(to: "IN_TRANSIT", review: review) }
             }
-        } message: {
-            Text("This marks the container as cancelled.")
         }
-        .alert("Unreceive container?", isPresented: $showingUnreceiveConfirm) {
-            TextField("Reason", text: $unreceiveReason)
-            Button("Keep received", role: .cancel) { unreceiveReason = "" }
-            Button("Unreceive", role: .destructive) {
-                Task { await unreceiveContainer() }
+        .sheet(item: $cancelTarget) { target in
+            ContainerCancellationSheet(target: target) { updated in
+                cancelTarget = nil
+                seed(updated)
+                Task { await load() }
             }
-        } message: {
-            Text("This pulls the received tires back out of inventory and returns the container to Arrived.")
         }
     }
 
     private func content(_ container: Container) -> some View {
-        List {
+        let preview = ContainerLocalPreview.compute(
+            isDDP: isDDP, costSpread: costSpread, costs: container.costs, lines: lines, savedLines: container.lines
+        )
+        return List {
             Section {
                 RowLine(
                     title: container.ref ?? container.reference ?? "Container",
@@ -1599,6 +1850,12 @@ struct ContainerDetailNativeView: View {
                     }
                 }
                 StatusTimelineView(status: container.status)
+                if let facts = container.logistics { ContainerLogisticsSummary(value: facts) }
+                if let cancelled = container.cancellation {
+                    if let reason = cancelled.data?.reason { Text(reason) }
+                    Text([cancelled.user?.fullName, cancelled.createdAt.map(AppFormat.dateTime)]
+                        .compactMap { $0 }.joined(separator: " · ")).font(.caption).foregroundStyle(Theme.muted)
+                }
             }
 
             if let actionMessage {
@@ -1610,6 +1867,13 @@ struct ContainerDetailNativeView: View {
             }
 
             Section("Actions") {
+                if (auth.has("fet.confirm") || canManage), container.status != "CANCELLED", auth.user?.isDemo != true {
+                    Button {
+                        reviewingContainer = true
+                    } label: {
+                        Label(i18n.plan("Availability and tax review", "可售日期及税费复核"), systemImage: "checklist")
+                    }.disabled(busy || loading)
+                }
                 if auth.has("purchasing.supplier.change"), (container.purchaseOrder?.count?.containers ?? 0) > 1 {
                     Text(i18n.t("purchaseOrders.groupedSupplierHelp"))
                         .font(.caption)
@@ -1632,37 +1896,52 @@ struct ContainerDetailNativeView: View {
                     .disabled(busy || !linesAreValid || !locationIsActive)
 
                     if let next = ContainerDetailLabels.nextStatus(after: container.status), next != "RECEIVED" {
-                        Button {
-                            Task { await advance(to: next) }
-                        } label: {
-                            Label("Mark \(ContainerDetailLabels.status(next))", systemImage: "arrow.right.circle")
+                        if container.hasContractLines && next == "IN_TRANSIT" {
+                            Button { Task { await reviewShipment() } } label: {
+                                Label(i18n.plan("Save draft and review shipment", "保存草稿并复核发货"), systemImage: "truck.box")
+                            }
+                            .disabled(busy || loading || !linesAreValid || !locationIsActive)
+                        } else {
+                            Button { Task { await advance(to: next) } } label: {
+                                Label("Mark \(ContainerDetailLabels.status(next))", systemImage: "arrow.right.circle")
+                            }
+                            .disabled(busy || loading)
                         }
-                        .disabled(busy)
                     }
 
-                    Button(role: .destructive) {
-                        showingCancelConfirm = true
-                    } label: {
-                        Label("Cancel container", systemImage: "xmark.circle")
+                    if auth.user?.isDemo != true, let target = ContainerCancellationTarget(
+                        id: container.id, ref: container.ref, status: container.status, arrivedAt: container.arrivedAt,
+                        receivedAt: container.receivedAt, updatedAt: container.updatedAt
+                    ) {
+                        Button(role: .destructive) { cancelTarget = target } label: {
+                            Label(i18n.plan("Cancel container", "取消货柜"), systemImage: "xmark.circle")
+                        }
+                        .disabled(busy || loading)
                     }
-                    .disabled(busy)
-                } else if container.status == "RECEIVED", canReceive, !container.hasContractLines {
-                    Button(role: .destructive) {
-                        showingUnreceiveConfirm = true
-                    } label: {
-                        Label("Unreceive", systemImage: "arrow.uturn.backward.circle")
-                    }
-                    .disabled(busy)
-                } else if !canChangeSupplier && !(container.status == "ARRIVED" && canReceive) {
+                } else if !canChangeSupplier && !canReceive {
                     Text("No actions available for this status.")
                         .foregroundStyle(Theme.muted)
                 }
 
-                if container.status == "ARRIVED", canReceive {
+                if canReceive, pendingBatch || (container.hasContractLines && ["IN_TRANSIT", "ARRIVED"].contains(container.status)) {
+                    Button { showingBatchReceipt = true } label: {
+                        Label(pendingBatch ? i18n.plan("Check pending shipment receipt", "查询待确认批量收货")
+                              : i18n.plan("Receive multiple shipments", "批量收货"), systemImage: "shippingbox.and.arrow.backward")
+                    }.disabled(busy || loading)
+                }
+                if pendingReceipt, canReceive {
+                    Button { showingContainerReceipt = true } label: {
+                        Label(i18n.plan("Check pending receipt", "查询待确认收货"), systemImage: "clock.arrow.circlepath")
+                    }.disabled(busy || loading)
+                } else if container.status == "RECEIVED", canReceive, !container.hasContractLines {
+                    Button { showingContainerReceipt = true } label: {
+                        Label(i18n.plan("Correct receipt", "更正收货"), systemImage: "arrow.uturn.backward.circle")
+                    }.disabled(busy || loading)
+                } else if container.status == "ARRIVED", canReceive, !pendingBatch {
                     Button {
                         Task { await receiveContainer() }
                     } label: {
-                        Label(container.hasContractLines ? i18n.t("purchasing.receipt.title") : "Receive into inventory",
+                        Label(container.hasContractLines ? i18n.t("purchasing.receipt.title") : i18n.plan("Receive into inventory", "收货入库"),
                               systemImage: "shippingbox.and.arrow.backward")
                     }
                     .disabled(busy || (container.hasContractLines ? container.lines.isEmpty
@@ -1676,6 +1955,7 @@ struct ContainerDetailNativeView: View {
             }
 
             Section("Order and Shipping") {
+                ContainerScheduleFields(schedule: $freight).disabled(!canEditDraft)
                 TextField("PO reference", text: $reference)
                     .disabled(!canEditDraft)
                 TextField("BOL / container #", text: $bolNumber)
@@ -1717,7 +1997,13 @@ struct ContainerDetailNativeView: View {
             }
 
             costsSection(title: "Supplier Payments", costs: supplierPaymentCosts, totalLabel: "Recorded")
-            costsSection(title: "Container Costs", costs: containerExtraCosts, totalLabel: isDDP ? "Extra costs" : "To spread")
+            costsSection(title: "Container Costs", costs: containerExtraCosts, totalLabel: isDDP ? "Extra costs" : "To spread", allowsEntry: true)
+            let retired = container.costs.filter { $0.status == "VOID" }
+            if !retired.isEmpty {
+                Section(i18n.plan("Voided bills", "已作废账单")) {
+                    ForEach(retired) { cost in ContainerCostRow(cost: cost) }
+                }
+            }
 
             Section {
                 if lines.isEmpty {
@@ -1732,6 +2018,15 @@ struct ContainerDetailNativeView: View {
                             onPickSku: { skuSearchLineId = line.id },
                             onRemove: { removeLine(line.id) }
                         )
+                        if canManage, ["IN_TRANSIT", "ARRIVED"].contains(container.status),
+                           let saved = container.lines.first(where: { $0.id == line.id && $0.skuId == line.skuId }) {
+                            Button {
+                                skuCorrectionLine = saved
+                            } label: {
+                                Label(i18n.plan("Correct SKU", "更正 SKU") + " · " + saved.sku.sku, systemImage: "arrow.triangle.2.circlepath")
+                            }
+                            .disabled(busy || loading)
+                        }
                     }
                 }
 
@@ -1752,7 +2047,7 @@ struct ContainerDetailNativeView: View {
             }
 
             Section {
-                if canManage {
+                if canManage, container.status != "CANCELLED" {
                     Picker("Document type", selection: $attachmentKind) {
                         ForEach(ContainerDetailLabels.attachmentKinds, id: \.0) { kind, label in
                             Text(label).tag(kind)
@@ -1769,6 +2064,13 @@ struct ContainerDetailNativeView: View {
                         Label(uploadingAttachment ? "Uploading..." : "Upload document", systemImage: "doc.badge.plus")
                     }
                     .disabled(uploadingAttachment)
+
+                    let metadata = ["kind": attachmentKind, "note": attachmentNote.nilIfBlank].compactMapValues { $0 }
+                    RemoteUploadButton(target: .container, recordID: container.id, metadata: metadata, onAttached: { ids in
+                        guard !ids.isEmpty, canManage else { return }
+                        Task { await load(preservingDraft: true) }
+                    })
+                    .disabled(uploadingAttachment || deletingAttachmentId != nil)
                 }
 
                 let attachments = container.attachments ?? []
@@ -1817,12 +2119,13 @@ struct ContainerDetailNativeView: View {
                 Text("Take a photo or choose a PDF, JPEG, PNG, HEIC or HEIF file.")
             }
 
-            Section("Summary") {
+            Section(i18n.plan("Landed cost estimate", "到岸成本估算")) {
                 RowLine(title: "Total tires", trailing: "\(preview.totalQty)")
                 RowLine(title: "Supplier total", trailing: AppFormat.money(preview.supplierTotal))
-                RowLine(title: "Supplier balance", trailing: AppFormat.money(preview.supplierBalance))
+                RowLine(title: i18n.plan("Supplier amount unbilled", "供应商未开账单金额"), trailing: AppFormat.money(preview.supplierBalance))
                 RowLine(title: "Container extras", trailing: AppFormat.money(preview.extrasTotal))
                 RowLine(title: "FET total", trailing: AppFormat.money(preview.fetTotal))
+                RowLine(title: i18n.plan("Deferred FET", "递延 FET"), trailing: AppFormat.money(preview.deferredFet))
                 RowLine(title: "Grand landed", trailing: AppFormat.money(preview.grandLanded))
             }
         }
@@ -1830,11 +2133,11 @@ struct ContainerDetailNativeView: View {
     }
 
     private var supplierPaymentCosts: [ContainerCost] {
-        (container?.costs ?? []).filter { ContainerDetailLabels.supplierPaymentCategories.contains($0.category) }
+        (container?.costs ?? []).filter { $0.status != "VOID" && ContainerDetailLabels.supplierPaymentCategories.contains($0.category) }
     }
 
     private var containerExtraCosts: [ContainerCost] {
-        (container?.costs ?? []).filter { !ContainerDetailLabels.supplierPaymentCategories.contains($0.category) }
+        (container?.costs ?? []).filter { $0.status != "VOID" && !ContainerDetailLabels.supplierPaymentCategories.contains($0.category) }
     }
 
     private var linesAreValid: Bool {
@@ -1846,7 +2149,31 @@ struct ContainerDetailNativeView: View {
         }
     }
 
-    private func costsSection(title: String, costs: [ContainerCost], totalLabel: String) -> some View {
+    private func canReverseCostPayment(_ cost: ContainerCost) -> Bool {
+        auth.user?.isDemo != true && auth.canActOrRequest("payables.pay")
+            && cost.status == "PAID" && container?.status != "CANCELLED"
+            && container?.costs.contains(where: { $0.id == cost.id && $0.status == "PAID" }) == true
+    }
+
+    @MainActor private func reverseCostPayment(_ cost: ContainerCost, reason: String?) async {
+        guard !busy, canReverseCostPayment(cost) else { return }
+        let request = AppSessionIdentity(auth)
+        busy = true
+        defer { busy = false }
+        do {
+            let result: SettlementResult = try await APIClient.shared.request(
+                "/payables/costs", pathSegments: [cost.id, "reverse"], method: "POST",
+                body: reason.map { ["reason": $0] } ?? [:], expectedServerURL: request.server
+            )
+            guard request.isCurrent(auth) else { return }
+            await load(preservingDraft: true)
+            actionMessage = result.approvalRequest == nil ? "Payment reversed." : "Reversal sent for approval."
+        } catch {
+            if request.isCurrent(auth) { errorMessage = error.localizedDescription }
+        }
+    }
+
+    private func costsSection(title: String, costs: [ContainerCost], totalLabel: String, allowsEntry: Bool = false) -> some View {
         Section {
             if costs.isEmpty {
                 Text("None recorded yet.")
@@ -1854,11 +2181,19 @@ struct ContainerDetailNativeView: View {
             } else {
                 ForEach(costs) { cost in
                     ContainerCostRow(cost: cost)
+                        .swipeActions(edge: .leading, allowsFullSwipe: false) {
+                            if canReverseCostPayment(cost) {
+                                Button("Reverse payment", role: .destructive) {
+                                    reverseCostReason = ""
+                                    reverseCostTarget = cost
+                                }.disabled(busy)
+                            }
+                        }
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            if canEditDraft {
+                            if canEditDraft && cost.isEditableBill && auth.user?.isDemo != true {
                                 Button("Delete", role: .destructive) {
                                     deleteCostTarget = cost
-                                }
+                                }.disabled(busy)
                                 Button("Edit") {
                                     editingCost = ContainerCostEditorTarget(cost: cost)
                                 }
@@ -1868,7 +2203,7 @@ struct ContainerDetailNativeView: View {
                             // every costing field is frozen and Edit/Delete are
                             // gone — otherwise the balance payment that receipt
                             // generates could never be dated at all.
-                            if canManage && cost.status == "DUE" {
+                            if canManage && auth.user?.isDemo != true && cost.status == "DUE" && container?.status != "CANCELLED" {
                                 Button("Due date") {
                                     dueDateTarget = cost
                                 }
@@ -1878,11 +2213,15 @@ struct ContainerDetailNativeView: View {
                 }
             }
 
-            if canEditDraft {
+            if allowsEntry && canManage && auth.user?.isDemo != true {
                 Button {
                     editingCost = ContainerCostEditorTarget(cost: nil)
                 } label: {
-                    Label("Add cost", systemImage: "plus.circle")
+                    if container?.status == "CANCELLED" {
+                        Label(i18n.plan("Check cost submission", "查询费用提交"), systemImage: "magnifyingglass")
+                    } else {
+                        Label(i18n.plan("Add or recover cost", "新增或恢复费用"), systemImage: "plus.circle")
+                    }
                 }
             }
         } header: {
@@ -2104,9 +2443,46 @@ struct ContainerDetailNativeView: View {
     }
 
     @MainActor
-    private func advance(to status: ContainerStatus) async {
+    private func reviewShipment() async {
+        guard canManage, !busy, !loading, let container, container.status == "ORDERED",
+              container.hasContractLines, container.updatedAt != nil,
+              let order = container.purchaseOrderId ?? container.purchaseOrder?.id, let draft = draftBody() else { return }
+        let session = AppSessionIdentity(auth)
+        busy = true
+        defer { busy = false }
+        actionMessage = nil
+        do {
+            let updated = try await ContainersAPI().update(id: id, body: draft)
+            guard canManage, session.isCurrent(auth), !Task.isCancelled else { return }
+            seed(updated)
+            let ledger: PurchaseContractLedger = try await APIClient.shared.request(
+                "/purchase-orders", pathSegments: [order, "quantity-ledger"], cachePolicy: .reloadIgnoringLocalCacheData
+            )
+            guard canManage, session.isCurrent(auth), !Task.isCancelled else { return }
+            guard (updated.purchaseOrderId ?? updated.purchaseOrder?.id) == order,
+                  let review = ContainerShipmentReview(container: updated, ledger: ledger) else {
+                actionMessage = i18n.t("purchasing.receipt.refreshRequired")
+                return
+            }
+            shippingReview = review
+        } catch { if session.isCurrent(auth) { actionMessage = error.localizedDescription } }
+    }
+
+    @MainActor
+    private func advance(to status: ContainerStatus, review: ContainerShipmentReview? = nil) async {
         guard canManage, !busy, let container else { return }
-        if container.hasContractLines && (container.updatedAt == nil || container.purchaseOrder?.version == nil) {
+        if container.hasContractLines && status == "IN_TRANSIT" {
+            guard let review, review.containerId == id, review.updatedAt == container.updatedAt else {
+                actionMessage = i18n.t("purchasing.receipt.refreshRequired")
+                return
+            }
+        }
+        if status == "ARRIVED", (arrivedAt.isEmpty && (!freight.savedArrival.isEmpty || freight.unverifiedArrival != nil)) ||
+            (!arrivedAt.isEmpty && !CheckDates.isValid(arrivedAt)) {
+            actionMessage = i18n.plan("Enter a valid actual port arrival date.", "请输入有效的实际到港日期。")
+            return
+        }
+        if container.hasContractLines && (container.updatedAt == nil || (review?.version ?? container.purchaseOrder?.version) == nil) {
             actionMessage = i18n.t("purchasing.receipt.refreshRequired")
             return
         }
@@ -2114,8 +2490,9 @@ struct ContainerDetailNativeView: View {
         actionMessage = nil
         do {
             let updated = try await ContainersAPI().setStatus(
-                id: id, status: status, expectedContractVersion: container.purchaseOrder?.version,
-                expectedContainerUpdatedAt: container.updatedAt
+                id: id, status: status, expectedContractVersion: review?.version ?? container.purchaseOrder?.version,
+                expectedContainerUpdatedAt: container.updatedAt,
+                actualPortArrivalDate: status == "ARRIVED" && arrivedAt != freight.savedArrival ? arrivedAt.nilIfBlank : nil
             )
             seed(updated)
             actionMessage = "Moved to \(ContainerDetailLabels.status(status))"
@@ -2132,73 +2509,67 @@ struct ContainerDetailNativeView: View {
             showingContractReceipt = true
             return
         }
-        let body: ContainerPatchInput?
-        if canEditDraft {
-            guard let draft = draftBody(), !lines.isEmpty else { return }
-            body = draft
-        } else {
-            body = nil
-        }
+        let session = AppSessionIdentity(auth)
+        guard let user = session.userId else { return }
         busy = true
         actionMessage = nil
         defer { busy = false }
         do {
-            var reviewed = container
-            if let body {
-                let updated = try await ContainersAPI().update(id: id, body: body)
-                reviewed = updated
-                self.container = updated
+            let file = try ContainerReceiptJournal(server: session.server, user: user, container: id)
+            if try file.read() != nil {
+                showingContainerReceipt = true
+                return
             }
-            let updated = try await ContainersAPI().receive(id: id, expectedContainerUpdatedAt: reviewed?.updatedAt)
-            seed(updated)
-            actionMessage = "Received into inventory"
+            if canEditDraft {
+                guard let draft = draftBody(), !lines.isEmpty else { return }
+                let updated = try await ContainersAPI().update(id: id, body: draft)
+                guard session.isCurrent(auth), canReceive, !Task.isCancelled else { return }
+                seed(updated)
+            }
+            guard container?.status == "ARRIVED", container?.updatedAt?.nilIfBlank != nil,
+                  container?.hasContractLines == false else {
+                actionMessage = i18n.t("purchasing.receipt.refreshRequired")
+                return
+            }
+            showingContainerReceipt = true
         } catch {
-            actionMessage = (error as? LocalizedError)?.errorDescription ?? "Could not receive container."
+            if session.isCurrent(auth) { actionMessage = error.localizedDescription }
         }
     }
 
-    @MainActor
-    private func cancelContainer() async {
-        busy = true
-        actionMessage = nil
+    @MainActor private func checkPendingReceipt() {
+        pendingReceipt = false
+        pendingBatch = false
+        let session = AppSessionIdentity(auth)
+        guard canReceive, let user = session.userId else { return }
         do {
-            let updated = try await ContainersAPI().cancel(id: id, expectedContainerUpdatedAt: container?.updatedAt)
-            seed(updated)
-            actionMessage = "Container cancelled"
-        } catch {
-            actionMessage = (error as? LocalizedError)?.errorDescription ?? "Could not cancel container."
-        }
-        busy = false
+            let file = try ContainerReceiptJournal(server: session.server, user: user, container: id)
+            pendingReceipt = try file.read() != nil
+            let batches = try ContractBatchJournal(server: session.server, user: user, container: id)
+            pendingBatch = try batches.read() != nil
+        } catch { actionMessage = error.localizedDescription }
     }
 
     @MainActor
-    private func unreceiveContainer() async {
+    private func deleteCost(_ cost: ContainerCost) async {
+        guard !busy, canEditDraft, auth.user?.isDemo != true, cost.isEditableBill,
+              container?.costs.contains(cost) == true else { return }
+        let session = AppSessionIdentity(auth)
         busy = true
+        defer { busy = false }
         actionMessage = nil
         do {
-            let updated = try await ContainersAPI().unreceive(id: id, reason: unreceiveReason.nilIfBlank)
-            seed(updated)
-            unreceiveReason = ""
-            actionMessage = "Container unreceived"
-        } catch {
-            actionMessage = (error as? LocalizedError)?.errorDescription ?? "Could not unreceive container."
-        }
-        busy = false
-    }
-
-    @MainActor
-    private func deleteCost() async {
-        guard let cost = deleteCostTarget else { return }
-        deleteCostTarget = nil
-        busy = true
-        actionMessage = nil
-        do {
-            _ = try await ContainersAPI().deleteCost(id: id, costId: cost.id)
+            let result = try await ContainersAPI().deleteCost(id: id, costId: cost.id, expectedCostVersion: cost.cleanupVersion)
+            guard session.isCurrent(auth) else { return }
             await load(preservingDraft: true)
+            guard session.isCurrent(auth), result.ok else { return }
+            actionMessage = result.outcome?.contains("VOID") == true
+                ? i18n.plan("Bill voided.", "账单已作废。")
+                : i18n.plan("Bill deleted.", "账单已删除。")
         } catch {
+            guard session.isCurrent(auth) else { return }
             actionMessage = (error as? LocalizedError)?.errorDescription ?? "Could not delete cost."
         }
-        busy = false
     }
 
     private func draftBody() -> ContainerPatchInput? {
@@ -2211,6 +2582,10 @@ struct ContainerDetailNativeView: View {
             return nil
         }
 
+        guard freight.valid, [etaAt, arrivedAt].allSatisfy({ $0.isEmpty || CheckDates.isValid($0) }) else {
+            actionMessage = i18n.t("shipment.invalidDay")
+            return nil
+        }
         let inputLines = lines.compactMap { line -> ContainerDraftLineInput? in
             guard
                 let skuId = line.skuId.nilIfBlank,
@@ -2234,7 +2609,8 @@ struct ContainerDetailNativeView: View {
             balanceDueAt: balanceDueAt.nilIfBlank,
             notes: notes.nilIfBlank,
             lines: inputLines,
-            expectedContainerUpdatedAt: container?.updatedAt
+            expectedContainerUpdatedAt: container?.updatedAt,
+            schedule: freight
         )
     }
 
@@ -2278,14 +2654,16 @@ struct ContainerDetailNativeView: View {
 
     @MainActor
     private func seed(_ value: Container) {
+        checkPendingReceipt()
         container = value
+        freight = ContainerSchedule(container: value)
         reference = value.reference ?? ""
         bolNumber = value.bolNumber ?? ""
         isDDP = value.isDDP
         costSpread = value.costSpread
         location = value.location
-        etaAt = ContainerDetailLabels.dateField(value.etaAt)
-        arrivedAt = ContainerDetailLabels.dateField(value.arrivedAt)
+        etaAt = freight.savedETA
+        arrivedAt = freight.savedArrival
         balanceDueAt = ContainerDetailLabels.dateField(value.balanceDueAt)
         notes = value.notes ?? ""
         lines = value.lines.map(ContainerDraftLineEditor.init)
@@ -2452,77 +2830,119 @@ struct ContainerLocalPreview {
     let supplierTotal: Double
     let extrasTotal: Double
     let fetTotal: Double
+    let deferredFet: Double
     let grandLanded: Double
     let supplierPaid: Double
     let supplierBalance: Double
     let lines: [ContainerPreviewLine]
 
+    private struct Row {
+        let id: String
+        let qty: Int
+        let rate: Double
+        let price: ContainerFETPrice
+        let weight: Double
+        let booked: ContainerLine.BookedReceipt?
+        var frozen: Bool { booked?.qty == qty }
+        var supplierUnits: Double { (price.supplier * 10_000).rounded() * Double(qty) }
+        var deferred: Double { ((price.deferred * 10_000).rounded() * Double(qty) / 100).rounded() / 100 }
+
+        init(draft: ContainerDraftLineEditor, saved: ContainerLine?) {
+            id = draft.id
+            qty = max(0, Int(draft.qty) ?? 0)
+            rate = Double(draft.fetPerUnit) ?? 0
+            price = ContainerFETPrice(quoted: Double(draft.unitCost) ?? 0, rate: rate,
+                                      basis: saved?.fetQuoteBasis, responsibility: saved?.fetResponsibility)
+            let unitWeight = saved?.feeWeightUnitCost.flatMap(Double.init) ?? price.gross
+            weight = Double(qty) * unitWeight
+            booked = saved?.bookedReceipt
+        }
+    }
+
+    /// Preserve posted cents. Apply only the outstanding rounding difference
+    /// to lines that can still be received without crossing a booked floor.
+    private static func reconcile(_ target: Double, values: [Double], floors: [Double], rows: [Row]) -> [Double] {
+        var cents = values.map { ($0 * 100).rounded() }
+        var remainder = (target * 100).rounded() - cents.reduce(0, +)
+        for i in rows.indices.reversed() where !rows[i].frozen && remainder != 0 {
+            let correction = max(remainder, min(0, (floors[i] * 100).rounded() - cents[i]))
+            cents[i] += correction
+            remainder -= correction
+        }
+        return cents.map { $0 / 100 }
+    }
+
     static func compute(
         isDDP: Bool,
         costSpread: CostSpreadMethod,
         costs: [ContainerCost],
-        lines draftLines: [ContainerDraftLineEditor]
+        lines draftLines: [ContainerDraftLineEditor],
+        savedLines: [ContainerLine] = []
     ) -> ContainerLocalPreview {
-        let activeCosts = costs.filter { $0.status != "VOID" }
-        let extras = activeCosts
-            .filter { !ContainerDetailLabels.supplierPaymentCategories.contains($0.category) }
-            .reduce(0) { $0 + (Double($1.amount) ?? 0) }
-        let supplierPaid = activeCosts
-            .filter { ContainerDetailLabels.supplierPaymentCategories.contains($0.category) }
-            .reduce(0) { $0 + (Double($1.amount) ?? 0) }
-        let totalQty = draftLines.reduce(0) { $0 + (Int($1.qty) ?? 0) }
-        let supplierTotal = draftLines.reduce(0) { total, line in
-            total + Double(Int(line.qty) ?? 0) * (Double(line.unitCost) ?? 0)
+        let saved = Dictionary(savedLines.map { ($0.skuId, $0) }, uniquingKeysWith: { first, _ in first })
+        let rows = draftLines.map { Row(draft: $0, saved: saved[$0.skuId]) }
+        let quantity = rows.reduce(0) { sum, row in
+            let addition = sum.addingReportingOverflow(row.qty)
+            return addition.overflow ? Int.max : addition.partialValue
         }
-        let requestedSpread = isDDP ? "NONE" : costSpread
-        let effectiveSpread = requestedSpread == "NONE" && extras > 0.005 ? "VALUE" : requestedSpread
-
-        var previewLines = draftLines.map { line -> ContainerPreviewLine in
-            let qty = Int(line.qty) ?? 0
-            let unitCost = Double(line.unitCost) ?? 0
-            var share = 0.0
-            if effectiveSpread == "QUANTITY" {
-                share = totalQty > 0 ? (extras / Double(totalQty)) * Double(qty) : 0
-            } else if effectiveSpread == "VALUE" {
-                let lineValue = Double(qty) * unitCost
-                share = supplierTotal > 0 ? (lineValue / supplierTotal) * extras : 0
+        let value = rows.reduce(0.0) { $0 + $1.weight }
+        let order = rows.indices.sorted { rows[$0].id < rows[$1].id }
+        var shares = [Double](repeating: 0, count: rows.count)
+        var supplierBills = 0.0, extras = 0.0, legacy = 0.0
+        for cost in costs where cost.status != "VOID" {
+            let amount = Double(cost.amount) ?? 0
+            if ContainerDetailLabels.supplierPaymentCategories.contains(cost.category) {
+                supplierBills += amount
+                continue
             }
-            let allocPerUnit = qty > 0 ? share / Double(qty) : 0
-            let landedUnit = round(unitCost + allocPerUnit, places: 4)
-            return ContainerPreviewLine(
-                id: line.id,
-                allocPerUnit: round(allocPerUnit, places: 4),
-                landedUnitCost: landedUnit,
-                landedTotal: round(Double(qty) * unitCost + share, places: 2)
-            )
+            guard cost.costTreatment != "EXPENSE" else { continue }
+            extras += amount
+            guard cost.costTreatment == "CAPITALIZE", !rows.isEmpty else { legacy += amount; continue }
+            let byValue = cost.allocationMethod != "QUANTITY" && value > 0
+            let total = byValue ? value : Double(quantity)
+            var cumulative = 0.0, assigned = 0.0
+            for index in order {
+                cumulative += byValue ? rows[index].weight : Double(rows[index].qty)
+                let next = total > 0 ? round(amount * cumulative / total, places: 2) : assigned
+                let target = index == order.last ? amount : next
+                shares[index] += round(target - assigned, places: 2)
+                assigned = target
+            }
         }
 
-        let landedTarget = round(supplierTotal + extras, places: 2)
-        let roundedSum = round(previewLines.reduce(0) { $0 + $1.landedTotal }, places: 2)
-        let drift = round(landedTarget - roundedSum, places: 2)
-        if drift != 0, let last = previewLines.indices.last {
-            let line = previewLines[last]
-            previewLines[last] = ContainerPreviewLine(
-                id: line.id,
-                allocPerUnit: line.allocPerUnit,
-                landedUnitCost: line.landedUnitCost,
-                landedTotal: round(line.landedTotal + drift, places: 2)
-            )
+        let supplierTotal = (rows.reduce(0.0) { $0 + $1.supplierUnits } / 100).rounded() / 100
+        let supplier = reconcile(supplierTotal, values: rows.map { row in
+            if row.frozen, let booked = row.booked { return booked.supplierGoods }
+            return (row.supplierUnits / 100).rounded() / 100
+        }, floors: rows.map { $0.booked?.supplierGoods ?? 0 }, rows: rows)
+        let deferred = round(rows.reduce(0.0) { $0 + $1.deferred }, places: 2)
+        let byQuantity = (!isDDP && costSpread == "QUANTITY") || value <= 0
+        for i in rows.indices {
+            let weight = byQuantity ? Double(rows[i].qty) : rows[i].weight
+            let total = byQuantity ? Double(quantity) : value
+            if total > 0 { shares[i] += legacy * weight / total }
         }
-
-        let fetTotal = draftLines.reduce(0) { total, line in
-            total + Double(Int(line.qty) ?? 0) * (Double(line.fetPerUnit) ?? 0)
+        let landedTarget = round(supplierTotal + extras + deferred, places: 2)
+        let landed = reconcile(landedTarget, values: rows.indices.map { i in
+            if rows[i].frozen, let booked = rows[i].booked { return booked.landed }
+            return supplier[i] + round(shares[i], places: 2) + rows[i].deferred
+        }, floors: rows.indices.map { i in
+            let booked = rows[i].booked
+            return max(supplier[i], (booked?.landed ?? 0) - (booked?.deferred ?? 0)) + rows[i].deferred
+        }, rows: rows)
+        let preview = rows.indices.map { index in
+            let row = rows[index]
+            let perUnit = row.qty > 0 ? shares[index] / Double(row.qty) : 0
+            return ContainerPreviewLine(id: row.id, allocPerUnit: round(perUnit, places: 4),
+                                        landedUnitCost: round(row.price.gross + perUnit, places: 4),
+                                        landedTotal: landed[index])
         }
-        let supplierBalance = supplierTotal - supplierPaid
+        let fet = rows.reduce(0.0) { $0 + Double($1.qty) * $1.rate }
         return ContainerLocalPreview(
-            totalQty: totalQty,
-            supplierTotal: round(supplierTotal, places: 2),
-            extrasTotal: round(extras, places: 2),
-            fetTotal: round(fetTotal, places: 2),
-            grandLanded: previewLines.isEmpty ? 0 : landedTarget,
-            supplierPaid: round(supplierPaid, places: 2),
-            supplierBalance: round(supplierBalance, places: 2),
-            lines: previewLines
+            totalQty: quantity, supplierTotal: supplierTotal, extrasTotal: round(extras, places: 2),
+            fetTotal: round(fet, places: 2), deferredFet: deferred, grandLanded: rows.isEmpty ? 0 : landedTarget,
+            supplierPaid: round(supplierBills, places: 2), supplierBalance: round(supplierTotal - supplierBills, places: 2),
+            lines: preview
         )
     }
 
@@ -2753,6 +3173,10 @@ private struct ContainerCostEditorTarget: Identifiable {
 private struct ContainerCostEditorView: View {
     @Environment(\.dismiss) private var dismiss
 
+    @EnvironmentObject private var auth: AuthStore
+    @EnvironmentObject private var i18n: I18nStore
+    let status: String
+    let session: AppSessionIdentity
     let containerId: String
     let cost: ContainerCost?
     let onSaved: () -> Void
@@ -2767,7 +3191,24 @@ private struct ContainerCostEditorView: View {
     @State private var saving = false
     @State private var errorMessage: String?
 
-    init(containerId: String, cost: ContainerCost?, onSaved: @escaping () -> Void) {
+    @State private var receipts: [ContainerAttachment]
+    @State private var attachmentId = ""
+    @State private var awaitingReceipts: [String] = []
+    @State private var journal: ContainerCostJournal?
+    @State private var pending: ContainerCostSaveInput?
+    @State private var vendors: [Vendor] = []
+    @State private var vendorId = ""
+    @State private var treatment = "CAPITALIZE"
+    @State private var allocation = "VALUE"
+    @State private var reason = ""
+    @State private var approveSplit = false
+    @State private var duplicate: ContainerCostSaveInput?
+    @State private var duplicateConfirmed = false
+
+    init(containerId: String, cost: ContainerCost?, status: String, session: AppSessionIdentity, container: Container?, onSaved: @escaping () -> Void) {
+        self.status = status
+        self.session = session
+        _receipts = State(initialValue: container.map(Self.availableReceipts) ?? [])
         self.containerId = containerId
         self.cost = cost
         self.onSaved = onSaved
@@ -2780,28 +3221,109 @@ private struct ContainerCostEditorView: View {
         _description = State(initialValue: cost?.description ?? "")
     }
 
+    private static func availableReceipts(_ container: Container) -> [ContainerAttachment] {
+        let linked = Set(container.costs.compactMap(\.attachmentId))
+        return (container.attachments ?? []).filter { $0.containerId == container.id && !linked.contains($0.id) }
+    }
+
+    private var additional: Bool {
+        cost == nil && !ContainerDetailLabels.supplierPaymentCategories.contains(category)
+    }
+
+    private var draft: ContainerCostSaveInput? {
+        guard let value = Double(amount), value.isFinite, value > 0 else { return nil }
+        var request = ContainerCostSaveInput(category: category, amount: value, description: description.nilIfBlank,
+            vendor: vendor.nilIfBlank, vendorId: cost?.vendorId, occurredAt: occurredAt.nilIfBlank,
+            dueAt: dueAt.nilIfBlank, reference: reference.nilIfBlank, encodeNulls: cost != nil)
+        if cost == nil { request.attachmentId = attachmentId.nilIfBlank }
+        if additional {
+            guard let selected = vendors.first(where: { $0.id == vendorId }), let explanation = reason.nilIfBlank,
+                  explanation.count <= 4000, request.occurredAt != nil else { return nil }
+            request.vendorId = selected.id
+            request.vendor = selected.name
+            request.reason = explanation
+            request.costBearer = "BUSINESS"
+            request.costTreatment = treatment
+            request.allocationMethod = allocation
+            if treatment == "CAPITALIZE" && approveSplit && auth.has("fet.confirm") { request.approveSourceCostSplit = true }
+        }
+        return request
+    }
+
+    private var canSubmit: Bool {
+        guard !saving, awaitingReceipts.isEmpty, status != "CANCELLED", session.isCurrent(auth), auth.has("purchasing.manage"),
+              auth.user?.isDemo != true, cost != nil || journal != nil else { return false }
+        if let pending { return pending.approveSourceCostSplit != true || auth.has("fet.confirm") }
+        guard let draft else { return false }
+        return draft != duplicate || duplicateConfirmed
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                Section("Cost") {
-                    Picker("Category", selection: $category) {
-                        ForEach(ContainerDetailLabels.costCategories, id: \.0) { option in
-                            Text(option.1).tag(option.0)
+                if let pending {
+                    Section(i18n.plan("Submission unconfirmed", "费用提交待确认")) {
+                        Text(pending.requestId ?? "").font(.footnote).textSelection(.enabled)
+                        Text(i18n.plan("Check the original first. Retry sends the same bill and request ID.",
+                                       "请先查询原提交。重试会发送相同的账单和请求编号。"))
+                        Button(i18n.plan("Check original", "查询原提交")) { Task { await lookup() } }
+                    }
+                } else if status == "CANCELLED" && journal != nil {
+                    Text(i18n.plan("No unresolved cost on this device.", "本机暂无待确认费用。"))
+                }
+                if status != "CANCELLED" || pending != nil {
+                    Section("Cost") {
+                        Picker("Category", selection: $category) {
+                            ForEach(ContainerDetailLabels.costCategories, id: \.0) { option in
+                                if status != "RECEIVED" || !ContainerDetailLabels.supplierPaymentCategories.contains(option.0) {
+                                    Text(option.1).tag(option.0)
+                                }
+                            }
+                        }
+                        AppTextField(label: "Amount", text: $amount, placeholder: "0.00", keyboardType: .decimalPad)
+                        AppTextField(label: "Bill date", text: $occurredAt, placeholder: "YYYY-MM-DD", keyboardType: .numbersAndPunctuation)
+                        AppTextField(label: "Due date", text: $dueAt, placeholder: "YYYY-MM-DD", keyboardType: .numbersAndPunctuation)
+                        if let pending {
+                            LabeledContent("Vendor", value: pending.vendor ?? pending.vendorId ?? "—")
+                        } else if additional {
+                            Picker(i18n.plan("Service provider", "服务商"), selection: $vendorId) {
+                                Text(i18n.plan("Select provider", "请选择服务商")).tag("")
+                                ForEach(vendors) { Text($0.name).tag($0.id) }
+                            }
+                        } else if cost?.vendorId != nil {
+                            LabeledContent("Vendor", value: vendor.nilIfBlank ?? "—")
+                        } else {
+                            AppTextField(label: "Vendor", text: $vendor, placeholder: "Vendor or payee")
+                        }
+                        AppTextField(label: "Reference", text: $reference)
+                        TextField("Description", text: $description, axis: .vertical)
+                            .lineLimit(2...4)
+                    }
+
+                    .disabled(pending != nil)
+                    if cost == nil { receiptSection }
+                    if additional {
+                        Section(i18n.plan("Payable by the business", "公司承担的应付费用")) {
+                            Picker(i18n.plan("Treatment", "核算方式"), selection: $treatment) {
+                                Text(i18n.plan("Capitalize", "资本化")).tag("CAPITALIZE")
+                                Text(i18n.plan("Expense", "费用化")).tag("EXPENSE")
+                            }
+                            if treatment == "CAPITALIZE" {
+                                Picker(i18n.plan("Allocate by", "分摊方式"), selection: $allocation) {
+                                    Text(i18n.plan("Value", "按金额")).tag("VALUE")
+                                    Text(i18n.plan("Quantity", "按数量")).tag("QUANTITY")
+                                }
+                                if auth.has("fet.confirm") || approveSplit {
+                                    Toggle(i18n.plan("Approve source cost split", "批准来源成本拆分"), isOn: $approveSplit)
+                                }
+                            }
+                            TextField(i18n.plan("Reason for cost and treatment", "费用及核算原因"), text: $reason, axis: .vertical)
+                        }.disabled(pending != nil)
+                        if let duplicate, duplicate == draft {
+                            Toggle(i18n.plan("I confirm this is a separate bill", "确认这是另一张账单"), isOn: $duplicateConfirmed)
                         }
                     }
-                    AppTextField(label: "Amount", text: $amount, placeholder: "0.00", keyboardType: .decimalPad)
-                    AppTextField(label: "Bill date", text: $occurredAt, placeholder: "YYYY-MM-DD", keyboardType: .numbersAndPunctuation)
-                    AppTextField(label: "Due date", text: $dueAt, placeholder: "YYYY-MM-DD", keyboardType: .numbersAndPunctuation)
-                    if cost?.vendorId != nil {
-                        LabeledContent("Vendor", value: vendor.nilIfBlank ?? "—")
-                    } else {
-                        AppTextField(label: "Vendor", text: $vendor, placeholder: "Vendor or payee")
-                    }
-                    AppTextField(label: "Reference", text: $reference)
-                    TextField("Description", text: $description, axis: .vertical)
-                        .lineLimit(2...4)
                 }
-
                 if let errorMessage {
                     Section {
                         Text(errorMessage)
@@ -2810,11 +3332,14 @@ private struct ContainerCostEditorView: View {
                     }
                 }
             }
+            .disabled(saving)
+            .task { await prepare() }
+            .interactiveDismissDisabled(saving)
             .navigationTitle(cost == nil ? "Add Cost" : "Edit Cost")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Cancel") { dismiss() }
+                    Button("Cancel") { dismiss() }.disabled(saving)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -2823,43 +3348,151 @@ private struct ContainerCostEditorView: View {
                         if saving {
                             ProgressView()
                         } else {
-                            Text("Save")
+                            Text(pending == nil ? i18n.plan("Save", "保存") : i18n.plan("Retry", "重试"))
                         }
                     }
-                    .disabled(saving || Double(amount) == nil)
+                    .disabled(!canSubmit)
                 }
             }
         }
     }
 
-    @MainActor
-    private func save() async {
-        guard let amountValue = Double(amount) else { return }
+    private var receiptSection: some View {
+        Section(i18n.plan("Receipt", "收据")) {
+            if let pending {
+                Text(receipts.first(where: { $0.id == pending.attachmentId })?.filename ?? pending.attachmentId ?? "—")
+            } else if !awaitingReceipts.isEmpty {
+                Button(i18n.plan("Reload uploaded receipts", "重新加载已上传收据")) { Task { await refreshReceipts() } }
+            } else {
+                Picker(i18n.plan("Link document", "关联单据"), selection: $attachmentId) {
+                    Text(i18n.plan("None", "无")).tag("")
+                    ForEach(receipts) { Text($0.filename).tag($0.id) }
+                }
+                RemoteUploadButton(target: .container, recordID: containerId, metadata: ["kind": "OTHER"], onAttached: { ids in
+                    guard !ids.isEmpty, session.isCurrent(auth), pending == nil else { return }
+                    awaitingReceipts = ids
+                    Task { await refreshReceipts() }
+                })
+            }
+        }
+    }
+
+    @MainActor private func refreshReceipts() async {
+        guard !saving, session.isCurrent(auth), let first = awaitingReceipts.first else { return }
         saving = true
+        defer { saving = false }
+        do {
+            let updated = try await ContainersAPI().get(id: containerId)
+            guard session.isCurrent(auth) else { return }
+            let available = Self.availableReceipts(updated)
+            guard updated.id == containerId, awaitingReceipts.allSatisfy({ id in available.contains { $0.id == id } }) else {
+                errorMessage = i18n.plan("Some uploaded receipts are unavailable. Reload before saving.",
+                                         "部分收据尚不可用，请重新加载后再保存。")
+                return
+            }
+            receipts = available
+            if attachmentId.isEmpty { attachmentId = first }
+            awaitingReceipts = []
+            errorMessage = nil
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    @MainActor private func prepare() async {
+        guard cost == nil, session.isCurrent(auth), let user = session.userId, auth.has("purchasing.manage") else { return }
+        do {
+            let store = try ContainerCostJournal(server: session.server, user: user, container: containerId)
+            pending = try store.read()
+            journal = store
+            if let pending {
+                category = pending.category
+                amount = String(pending.amount)
+                occurredAt = pending.occurredAt ?? ""
+                dueAt = pending.dueAt ?? ""
+                description = pending.description ?? ""
+                attachmentId = pending.attachmentId ?? ""
+                vendorId = pending.vendorId ?? ""
+                reference = pending.reference ?? ""
+                treatment = pending.costTreatment ?? "CAPITALIZE"
+                allocation = pending.allocationMethod ?? "VALUE"
+                reason = pending.reason ?? ""
+                approveSplit = pending.approveSourceCostSplit == true
+            } else if status != "CANCELLED" {
+                try await loadVendors()
+            }
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    @MainActor private func loadVendors() async throws {
+        var page = 1
+        var rows = [Vendor]()
+        while session.isCurrent(auth) {
+            let result = try await VendorsAPI().list(active: true, page: page, pageSize: 200)
+            guard session.isCurrent(auth), result.page == page else { return }
+            rows += result.items
+            if result.items.isEmpty || rows.count >= result.total { break }
+            page += 1
+        }
+        vendors = rows.filter { $0.active }
+    }
+
+    @MainActor private func lookup() async {
+        guard !saving, let pending, let key = pending.requestId, let journal, session.isCurrent(auth),
+              auth.has("purchasing.manage") else { return }
+        saving = true
+        defer { saving = false }
+        do {
+            let result = try await ContainersAPI().costSubmission(id: containerId, requestId: key)
+            guard session.isCurrent(auth) else { return }
+            guard result.confirmed else {
+                errorMessage = i18n.plan("No confirmation yet. The original bill remains saved on this device.",
+                                         "尚未确认，原始账单仍保留在本机。")
+                return
+            }
+            try journal.resolve(pending)
+            onSaved()
+            dismiss()
+        } catch { errorMessage = error.localizedDescription }
+    }
+
+    @MainActor private func save() async {
+        guard canSubmit, var body = pending ?? draft else { return }
+        let replaying = pending != nil
+        saving = true
+        defer { saving = false }
         errorMessage = nil
-        let body = ContainerCostSaveInput(
-            category: category,
-            amount: amountValue,
-            description: description.nilIfBlank,
-            vendor: vendor.nilIfBlank,
-            vendorId: cost?.vendorId,
-            occurredAt: occurredAt.nilIfBlank,
-            dueAt: dueAt.nilIfBlank,
-            reference: reference.nilIfBlank,
-            encodeNulls: cost != nil
-        )
         do {
             if let cost {
                 _ = try await ContainersAPI().updateCost(id: containerId, costId: cost.id, body: body)
-            } else {
-                _ = try await ContainersAPI().addCost(id: containerId, body: body)
-            }
+            } else if let journal {
+                if additional {
+                    if !replaying {
+                        if body == duplicate && duplicateConfirmed { body.duplicateConfirmed = true }
+                        body.requestId = UUID().uuidString
+                    }
+                    try journal.stage(body, replaying: replaying)
+                    pending = body
+                }
+                do {
+                    let saved = try await ContainersAPI().addCost(id: containerId, body: body, server: session.server)
+                    guard saved.containerId == containerId, !saved.id.isEmpty else { throw URLError(.badServerResponse) }
+                } catch {
+                    if additional && !PendingReceiptCorrection.keepAfterFailure(error, replaying: replaying) {
+                        try journal.resolve(body)
+                        pending = nil
+                        if replaying { try await loadVendors() }
+                        if (error as? APIError)?.code == "CONTAINER_COST_POSSIBLE_DUPLICATE" {
+                            duplicate = draft
+                            duplicateConfirmed = false
+                        }
+                    }
+                    throw error
+                }
+                if additional { try journal.resolve(body) }
+            } else { return }
+            guard session.isCurrent(auth) else { return }
             onSaved()
             dismiss()
-        } catch {
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not save cost."
-        }
-        saving = false
+        } catch { errorMessage = error.localizedDescription }
     }
 }
 
@@ -2966,31 +3599,61 @@ struct NewCustomerNativeView: View {
     @State private var notes = ""
     @State private var taxExempt = false
     @State private var taxExemptNumber = ""
+    @State private var taxExpiration = ""
+    @State private var salespersonId = ""
+    @State private var staff: [CustomerSalesperson] = []
+    @State private var staffError: String?
+    @State private var matches: [CustomerDuplicate] = []
+    @State private var lastLookup: CustomerDuplicateQuery?
     @State private var priceLevel: PriceLevel = .retail
     @State private var saving = false
     @State private var errorMessage: String?
 
     private var canManagePriceLevel: Bool { auth.has("customers.priceLevel.manage") }
 
+    private var canAssign: Bool { auth.has("employees.view") }
+    private var lookup: CustomerDuplicateQuery {
+        CustomerDuplicateQuery(name: name, phone: phone, taxId: taxExempt ? taxExemptNumber : nil)
+    }
+    private var hasMatch: Bool { lookup == lastLookup && !matches.isEmpty }
+
     var body: some View {
         Form {
-            Section("Customer") {
-                TextField("Name", text: $name)
-                TextField("Company", text: $company)
-                TextField("Phone", text: $phone)
+            Section(i18n.shop("Customer", "客户")) {
+                TextField(i18n.shop("Name", "姓名"), text: $name)
+                TextField(i18n.shop("Company", "公司"), text: $company)
+                TextField(i18n.shop("Phone", "电话"), text: $phone)
                     .keyboardType(.phonePad)
-                TextField("Email", text: $email)
+                TextField(i18n.shop("Email", "电子邮箱"), text: $email)
                     .keyboardType(.emailAddress)
                     .textInputAutocapitalization(.never)
-                TextField("Address", text: $address, axis: .vertical)
-                TextField("Address 2", text: $address2)
+                TextField(i18n.shop("Address", "地址"), text: $address, axis: .vertical)
+                TextField(i18n.shop("Address 2", "地址第二行"), text: $address2)
                 AddressLookupFields(
                     postalCode: $postalCode,
                     state: $state,
                     city: $city,
                     county: $county
                 )
-                TextField("Notes", text: $notes, axis: .vertical)
+                TextField(i18n.shop("Notes", "备注"), text: $notes, axis: .vertical)
+            }
+
+            if hasMatch { CustomerDuplicateSection(matches: matches) }
+
+            if canAssign {
+                Section(i18n.shop("Salesperson", "销售员")) {
+                    if let staffError {
+                        InlineErrorText(message: staffError)
+                        Button(i18n.t("common.retry")) { Task { await loadStaff() } }
+                    } else {
+                        Picker(i18n.shop("Assign to", "分配给"), selection: $salespersonId) {
+                            Text(i18n.shop("Unassigned", "未分配")).tag("")
+                            ForEach(staff) { employee in
+                                Text(employee.fullName).tag(employee.id)
+                            }
+                        }
+                    }
+                }
             }
 
             Section {
@@ -3008,9 +3671,13 @@ struct NewCustomerNativeView: View {
                 Text(i18n.t("customers.priceLevelPending"))
             }
 
-            Section("Tax") {
-                Toggle("Tax exempt", isOn: $taxExempt)
-                TextField("Tax exemption number", text: $taxExemptNumber)
+            Section(i18n.shop("Tax", "税务")) {
+                Toggle(i18n.shop("Tax exempt", "免税"), isOn: $taxExempt)
+                if taxExempt {
+                    TextField(i18n.shop("Tax exemption number", "免税证号"), text: $taxExemptNumber)
+                    TextField(i18n.shop("Expires YYYY-MM-DD", "有效期 YYYY-MM-DD"), text: $taxExpiration)
+                        .keyboardType(.numbersAndPunctuation)
+                }
             }
 
             if let errorMessage {
@@ -3021,20 +3688,62 @@ struct NewCustomerNativeView: View {
             }
 
             Section {
-                Button(saving ? "Saving..." : "Create customer") {
+                Button(saving ? i18n.shop("Saving...", "正在保存…") : i18n.shop("Create customer", "创建客户")) {
                     Task { await save() }
                 }
-                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || saving)
+                .disabled(name.nilIfBlank == nil || saving || hasMatch)
             }
         }
-        .navigationTitle("New customer")
+        .disabled(saving)
+        .navigationTitle(i18n.shop("New customer", "新增客户"))
+        .task(id: canAssign) { await loadStaff() }
+        .task(id: lookup) { await findDuplicates(lookup) }
         .onChange(of: canManagePriceLevel) { _, allowed in
             if !allowed { priceLevel = .retail }
         }
     }
 
     @MainActor
+    private func loadStaff() async {
+        guard canAssign else {
+            staff = []
+            salespersonId = ""
+            return
+        }
+        do {
+            let page = try await EmployeesAPI().list(status: "ACTIVE", pageSize: 1000)
+            guard !Task.isCancelled, canAssign else { return }
+            staff = page.items.map { CustomerSalesperson(id: $0.id, fullName: $0.fullName, status: $0.status) }
+            staffError = nil
+        } catch {
+            if !Task.isCancelled { staffError = error.localizedDescription }
+        }
+    }
+
+    @MainActor
+    private func findDuplicates(_ query: CustomerDuplicateQuery) async {
+        guard auth.has("customers.manage"), query.path != nil else {
+            lastLookup = nil
+            matches = []
+            return
+        }
+        do {
+            try await Task.sleep(for: .milliseconds(300))
+            let found = try await CustomersAPI().checkDuplicates(query)
+            guard !Task.isCancelled, query == lookup else { return }
+            lastLookup = query
+            matches = found
+        } catch {
+            // The create endpoint also checks uniqueness and rejects conflicts.
+            guard !Task.isCancelled, query == lookup else { return }
+            lastLookup = nil
+            matches = []
+        }
+    }
+
+    @MainActor
     private func save() async {
+        guard auth.has("customers.manage"), !saving, !hasMatch else { return }
         saving = true
         errorMessage = nil
 
@@ -3053,8 +3762,10 @@ struct NewCustomerNativeView: View {
                 postalCode: postalCode.nilIfBlank,
                 notes: notes.nilIfBlank,
                 taxExempt: taxExempt,
-                taxExemptNumber: taxExemptNumber.nilIfBlank,
-                priceLevel: canManagePriceLevel ? priceLevel : .retail
+                taxExemptNumber: taxExempt ? taxExemptNumber.nilIfBlank : nil,
+                priceLevel: canManagePriceLevel ? priceLevel : .retail,
+                taxExemptExpiresAt: taxExempt ? try CalendarDateInput.serverValue(taxExpiration, label: i18n.shop("Expiration", "有效期")) : nil,
+                salespersonId: canAssign ? salespersonId.nilIfBlank : nil
             ))
             BrowsingRecords.changed(.customer, id: created.id)
             dismiss()
@@ -3067,7 +3778,10 @@ struct NewCustomerNativeView: View {
 }
 
 struct NewInventoryCountNativeView: View {
-    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var auth: AuthStore
+    @EnvironmentObject private var i18n: I18nStore
+    @State private var created: String?
+    @State private var uncertain = false
 
     @State private var category = ""
     @State private var position = ""
@@ -3078,10 +3792,22 @@ struct NewInventoryCountNativeView: View {
     @State private var errorMessage: String?
 
     var body: some View {
+        if let created {
+            InventoryCountDetailNativeView(id: created)
+        } else {
+            countForm
+        }
+    }
+
+    private var countForm: some View {
         Form {
-            Section("Scope") {
-                TextField("Category", text: $category)
-                TextField("Position", text: $position)
+            Section(i18n.plan("Scope", "范围")) {
+                Picker(i18n.plan("Category", "类别"), selection: $category) {
+                    ForEach(TireFilterOptions.categories) { Text(i18n.t($0.labelKey)).tag($0.value) }
+                }
+                Picker(i18n.plan("Position", "轮位"), selection: $position) {
+                    ForEach(TireFilterOptions.positions) { Text(i18n.t($0.labelKey)).tag($0.value) }
+                }
                 if warehouses.isEmpty {
                     TextField("Warehouse", text: $location)
                         .textInputAutocapitalization(.characters)
@@ -3104,10 +3830,11 @@ struct NewInventoryCountNativeView: View {
                 Button(saving ? "Creating..." : "Create count") {
                     Task { await save() }
                 }
-                .disabled(saving)
+                .disabled(saving || uncertain || location.nilIfBlank == nil || !auth.has("inventory.count.manage") || auth.user?.isDemo == true)
             }
         }
-        .navigationTitle("New count")
+        .disabled(saving)
+        .navigationTitle(i18n.t("inventoryCount.newCount"))
         .task { await loadWarehouses() }
     }
 
@@ -3123,22 +3850,31 @@ struct NewInventoryCountNativeView: View {
 
     @MainActor
     private func save() async {
+        guard !saving, !uncertain, location.nilIfBlank != nil, auth.has("inventory.count.manage"),
+              auth.user?.isDemo != true else { return }
+        let session = AppSessionIdentity(auth)
         saving = true
+        defer { saving = false }
         errorMessage = nil
 
         do {
-            _ = try await InventoryCountsAPI().create(InventoryCountCreateInput(
+            let result = try await InventoryCountsAPI().create(InventoryCountCreateInput(
                 scopeCategory: category.nilIfBlank,
                 scopePosition: position.nilIfBlank,
                 location: location.nilIfBlank,
                 notes: notes.nilIfBlank
             ))
-            dismiss()
+            guard session.isCurrent(auth) else { return }
+            NotificationCenter.default.post(name: .inventoryCountChanged, object: nil)
+            created = result.id
         } catch {
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? "Something went wrong."
+            guard session.isCurrent(auth) else { return }
+            let status = (error as? APIError)?.status ?? 0
+            uncertain = status == 0 || status == 408 || status >= 500
+            errorMessage = uncertain
+                ? i18n.plan("Check the count list before creating another count.", "请先查看盘点列表再创建新盘点。")
+                : error.localizedDescription
         }
-
-        saving = false
     }
 }
 

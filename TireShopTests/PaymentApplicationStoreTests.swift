@@ -5,6 +5,76 @@ import XCTest
 final class PaymentApplicationStoreTests: XCTestCase {
     private let filter = PaymentApplicationListFilter(view: "mine", query: nil, status: nil)
 
+    func testBankNumbersRequirePermissionAndExplicitDisclosure() throws {
+        func number(_ full: String?, _ mask: String?, canView: Bool, revealed: Bool) -> String? {
+            BankAccountPresentation.number(full, mask: mask, canView: canView, revealed: revealed)
+        }
+        XCTAssertEqual(number("00001234", "****1234", canView: false, revealed: true), "****1234")
+        XCTAssertEqual(number("00001234", "****1234", canView: true, revealed: false), "****1234")
+        XCTAssertEqual(number("00001234", "****1234", canView: true, revealed: true), "00001234")
+        XCTAssertEqual(number(nil, "****", canView: true, revealed: true), "****")
+        XCTAssertEqual(number(nil, "00001234", canView: false, revealed: false), "****")
+        XCTAssertEqual(number("00001234", nil, canView: false, revealed: false), "****")
+        XCTAssertNil(number(nil, nil, canView: true, revealed: true))
+    }
+
+    func testCorrespondentPatchDistinguishesHiddenReplacementAndDeliberateRemoval() throws {
+        let json = """
+        {"id":"bank","vendorId":"vendor","beneficiaryName":"Payee","bankName":"Bank",
+         "accountLast4":"1234","accountMasked":"****1234","intermediaryAccount":"98765432",
+         "currency":"USD","isDefault":false,"active":true,"createdAt":"2026-01-01","updatedAt":"2026-01-02"}
+        """
+        let bank = try JSONDecoder().decode(VendorBankAccount.self, from: Data(json.utf8))
+        XCTAssertFalse(BankAccountPresentation.mayClear(bank, canView: false))
+        XCTAssertTrue(BankAccountPresentation.mayClear(bank, canView: true))
+        XCTAssertFalse(BankAccountPresentation.mayClear(nil, canView: true))
+        func patch(_ number: String?, clear: Bool = false) throws -> [String: Any] {
+            let input = VendorBankAccountPatchInput(
+                label: nil, beneficiaryName: "Payee", bankName: "Bank", accountNumber: nil,
+                bankCountry: "US", currency: "USD", routingNumber: "123456789", swift: "BANKUS00",
+                bankAddress: nil, intermediaryBankName: nil, intermediarySwift: nil,
+                intermediaryAccount: number, financeContactName: nil, financeContactEmail: nil,
+                isDefault: false, note: nil, clearIntermediaryAccount: clear
+            )
+            let data = try JSONEncoder().encode(input)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+        XCTAssertNil(try patch("  ")["intermediaryAccount"])
+        XCTAssertEqual(try patch(" 012377 ")["intermediaryAccount"] as? String, "012377")
+        let cleared = try patch(nil, clear: true)
+        XCTAssertTrue(cleared["intermediaryAccount"] is NSNull)
+        XCTAssertNil(cleared["accountNumber"])
+        XCTAssertEqual(cleared["routingNumber"] as? String, "123456789")
+        XCTAssertEqual(cleared["swift"] as? String, "BANKUS00")
+    }
+
+    func testBankCountryNormalizationAndRoutingRequirements() {
+        XCTAssertEqual(VendorBankCountry.normalized(" U.S.A. "), "US")
+        XCTAssertEqual(VendorBankCountry.normalized("UK"), "GB")
+        XCTAssertEqual(VendorBankCountry.normalized("中国"), "CN")
+        XCTAssertEqual(VendorBankCountry.normalized(" China "), "CN")
+        XCTAssertEqual(VendorBankCountry.normalized("Canada"), "CA")
+        XCTAssertEqual(VendorBankCountry.normalized("香港"), "HK")
+        XCTAssertEqual(VendorBankCountry.normalized("unknown country"), "")
+        XCTAssertFalse(VendorBankCountry.validCoordinates(country: "US", routing: "", swift: "BANKUS00"))
+        XCTAssertTrue(VendorBankCountry.validCoordinates(country: "US", routing: "123 456 789", swift: ""))
+        XCTAssertTrue(VendorBankCountry.validCoordinates(country: "CN", routing: "", swift: "BANKCN00ABC"))
+        XCTAssertFalse(VendorBankCountry.validCoordinates(country: "CN", routing: "123456789", swift: "INVALID"))
+    }
+
+    func testApprovalLineKeepsTheSubmittedDescriptionAndReference() throws {
+        let json = """
+        {"id":"one","containerCostId":"123456789","amount":30,"paidAmount":0,"billAmount":50,
+         "category":"OCEAN_FREIGHT","companyRef":null,"description":null,
+         "cost":{"amount":999,"amountPaid":0,"status":"OPEN","description":"Later bill edit",
+                 "container":{"id":"new","ref":"Later container edit"}}}
+        """
+        let line = try JSONDecoder().decode(PaymentApplicationLine.self, from: Data(json.utf8))
+        XCTAssertEqual(line.documentReference, "12345678")
+        XCTAssertEqual(line.documentDescription, "Ocean Freight")
+        XCTAssertEqual(line.billAmount, 50)
+    }
+
     func testEditingApplicationPreservesTheCalendarDayInTheShopTimeZone() throws {
         for zone in ["America/Los_Angeles", "Asia/Shanghai"] {
             let timeZone = try XCTUnwrap(TimeZone(identifier: zone))

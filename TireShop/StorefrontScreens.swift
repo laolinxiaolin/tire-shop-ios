@@ -20,6 +20,8 @@ private enum StorefrontVisibilityFilter: String, CaseIterable, Identifiable {
 }
 
 struct StorefrontManagementNativeView: View {
+    @EnvironmentObject private var auth: AuthStore
+    @State private var currentPage = 0
     @EnvironmentObject private var i18n: I18nStore
     @Environment(\.dynamicTypeSize) private var textSize
 
@@ -53,6 +55,10 @@ struct StorefrontManagementNativeView: View {
                     EmptyStateView(text: i18n.t("inventory.empty"))
                 } else {
                     productRows
+                    if items.count < total {
+                        Button(i18n.shop("Load more", "加载更多")) { Task { await load(more: true) } }
+                            .disabled(loading)
+                    }
                 }
             }
         }
@@ -96,6 +102,12 @@ struct StorefrontManagementNativeView: View {
 
     private var controls: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            if auth.has("storefront.manage") {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 20) { relatedLinks }
+                    VStack(alignment: .leading) { relatedLinks }
+                }
+            }
             Text(i18n.t("storefrontMgmt.blurb"))
                 .font(.caption)
                 .foregroundStyle(Theme.muted)
@@ -158,6 +170,17 @@ struct StorefrontManagementNativeView: View {
         .padding(.vertical, Theme.Space.sm)
         .background(Theme.background)
         .overlay(Rectangle().frame(height: 1).foregroundStyle(Theme.border), alignment: .bottom)
+    }
+
+    @ViewBuilder private var relatedLinks: some View {
+        NavigationLink { StorefrontVisitorsView() } label: {
+            Label(i18n.shop("Visitors", "访客"), systemImage: "chart.bar")
+        }
+        if auth.has("pricing.manage") {
+            NavigationLink { StorefrontSettingsView() } label: {
+                Label(i18n.shop("Settings", "商城设置"), systemImage: "gear")
+            }
+        }
     }
 
     private var productRows: some View {
@@ -245,7 +268,8 @@ struct StorefrontManagementNativeView: View {
     }
 
     @MainActor
-    private func load() async {
+    private func load(more: Bool = false) async {
+        guard !more || !loading else { return }
         let requestID = UUID()
         loadRequestID = requestID
         let query = q.nilIfBlank
@@ -262,14 +286,18 @@ struct StorefrontManagementNativeView: View {
             let page = try await InventoryAPI().listStorefrontSkus(
                 q: query,
                 storefrontVisible: requestedVisibility,
-                page: 1,
-                pageSize: 1000
+                page: more ? currentPage + 1 : 1,
+                pageSize: 100
             )
             guard loadRequestID == requestID, !Task.isCancelled,
                   query == q.nilIfBlank, requestedVisibility == visibility.apiValue else { return }
-            items = page.items
+            currentPage = page.page
+            if more {
+                var seen = Set(items.map(\.id))
+                items.append(contentsOf: page.items.filter { seen.insert($0.id).inserted })
+            } else { items = page.items }
             total = page.total
-            selectedIDs.formIntersection(Set(page.items.map(\.id)))
+            selectedIDs.formIntersection(Set(items.map(\.id)))
             loaded = true
         } catch {
             guard loadRequestID == requestID, !Task.isCancelled else { return }
@@ -584,7 +612,7 @@ private struct StorefrontDescriptionSheet: View {
     }
 }
 
-private struct SkuImagesManagementSheet: View {
+struct SkuImagesManagementSheet: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var i18n: I18nStore
 

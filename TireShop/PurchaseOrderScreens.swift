@@ -15,7 +15,7 @@ final class PurchaseOrderListStore: ObservableObject {
     init(
         pageSize: Int = 25,
         loader: @escaping (PurchaseOrderListFilter, Int, Int) async throws -> Paged<PurchaseOrder> = { filter, page, size in
-            try await PurchaseOrdersAPI().list(q: filter.search, supplierId: filter.supplierId, view: filter.view, page: page, pageSize: size)
+            try await PurchaseOrdersAPI().list(q: filter.search, supplierId: filter.supplierId, view: filter.view, sort: filter.sort, page: page, pageSize: size)
         }
     ) {
         self.pageSize = pageSize
@@ -63,6 +63,7 @@ struct PurchaseOrdersListNativeView: View {
 
     @State private var search = ""
     @State private var selectedView: PurchaseOrderListView = .pending
+    @State private var sort: PurchaseOrderSort = .portArrival
     @StateObject private var store = PurchaseOrderListStore()
     @State private var errorMessage: String?
     @State private var showingNew = false
@@ -72,24 +73,34 @@ struct PurchaseOrdersListNativeView: View {
     @State private var visible = true
 
     private var listFilter: PurchaseOrderListFilter {
-        PurchaseOrderListFilter(search: search.nilIfBlank, supplierId: supplierId, view: selectedView)
+        PurchaseOrderListFilter(search: search.nilIfBlank, supplierId: supplierId, view: selectedView, sort: sort)
     }
 
     var body: some View {
         AdaptiveFilterList(page: store.data?.page, onRefresh: { await load(page: store.data?.page ?? 1) }) {
             VStack(spacing: 0) {
-                BrowsingSearchField(prompt: i18n.t("purchasing.po.search"), query: $search) {
-                    Task { await load(page: 1) }
-                }
-                .onChange(of: search) { _, value in
-                    if value.count > 200 { search = String(value.prefix(200)) }
+                HStack(spacing: Theme.Space.sm) {
+                    BrowsingSearchField(prompt: i18n.t("purchasing.po.search"), query: $search) {
+                        Task { await load(page: 1) }
+                    }
+                    .onChange(of: search) { _, value in
+                        if value.count > 200 { search = String(value.prefix(200)) }
+                    }
+                    Menu {
+                        Picker(i18n.t("purchasing.sort"), selection: $sort) {
+                            Text(i18n.plan("Port arrival", "到港日期")).tag(PurchaseOrderSort.portArrival)
+                            Text(i18n.plan("Contract date", "合同日期")).tag(PurchaseOrderSort.contractDate)
+                        }
+                    } label: {
+                        BrowsingFilterIcon(count: sort == .portArrival ? 0 : 1)
+                    }.accessibilityLabel(i18n.t("purchasing.sort"))
                 }
                 .padding(.horizontal, Theme.Space.lg)
                 .padding(.bottom, Theme.Space.sm)
 
                 SectionTabs(i18n.t("purchasing.po.view.label"), selection: $selectedView,
                             options: PurchaseOrderListView.allCases, style: .filter) { view in
-                    i18n.t(view.localizationKey)
+                    view.label(i18n)
                 }
                 .padding(.horizontal, Theme.Space.lg)
                 .padding(.bottom, Theme.Space.sm)
@@ -142,11 +153,19 @@ struct PurchaseOrdersListNativeView: View {
         }
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Button { Task { await export() } } label: {
-                    if downloading { ProgressView() }
-                    else { Label(i18n.t("purchasing.po.export"), systemImage: "square.and.arrow.up") }
+                if auth.user?.isDemo != true {
+                    Menu {
+                        ForEach(PurchaseOrderExportFormat.allCases, id: \.self) { format in
+                            Button(format == .xlsx ? "Excel" : format.rawValue.uppercased()) {
+                                Task { await export(format) }
+                            }
+                        }
+                    } label: {
+                        if downloading { ProgressView() }
+                        else { Label(i18n.t("purchasing.po.export"), systemImage: "square.and.arrow.up") }
+                    }
+                    .disabled(downloading)
                 }
-                .disabled(downloading)
                 if auth.has("purchasing.manage") {
                     Button { showingNew = true } label: {
                         Label(i18n.t("purchasing.po.newTitle"), systemImage: "plus")
@@ -183,14 +202,14 @@ struct PurchaseOrdersListNativeView: View {
     }
 
     @MainActor
-    private func export() async {
-        guard !downloading else { return }
+    private func export(_ format: PurchaseOrderExportFormat) async {
+        guard !downloading, auth.user?.isDemo != true, auth.has("purchasing.view") else { return }
         let session = AppSessionIdentity(auth)
         let filter = listFilter
         downloading = true
         defer { downloading = false }
         do {
-            let url = try await PurchaseOrdersAPI().export(q: filter.search, supplierId: filter.supplierId, view: filter.view)
+            let url = try await PurchaseOrdersAPI().export(q: filter.search, supplierId: filter.supplierId, view: filter.view, sort: filter.sort, format: format)
             guard visible, filter == listFilter, session.isCurrent(auth), !Task.isCancelled, auth.has("purchasing.view") else {
                 TemporaryDownloadStore.remove(url)
                 return
@@ -229,15 +248,17 @@ private struct PurchaseOrderRegisterRow: View {
                 Text(AppFormat.money(order.summary.supplierPaid))
             }
             .font(.caption).foregroundStyle(Theme.muted)
-            if let eta = order.summary.nextEtaAt {
+            if let execution = order.execution {
+                PurchaseExecutionSummary(value: execution)
+            } else if let eta = order.summary.nextEtaAt {
                 Text("\(i18n.t("purchasing.po.nextEta")): \(AppFormat.shortDate(eta))")
                     .font(.caption).foregroundStyle(Theme.muted)
             }
-            if order.summary.missingEtaCount > 0 {
+            if order.execution == nil && order.summary.missingEtaCount > 0 {
                 Text(i18n.t("purchasing.po.missingEta", ["n": order.summary.missingEtaCount]))
                     .font(.caption).foregroundStyle(Theme.muted)
             }
-            if order.summary.lateCount > 0 {
+            if order.execution == nil && order.summary.lateCount > 0 {
                 Text(i18n.t("purchasing.po.late", ["n": order.summary.lateCount]))
                     .font(.caption).foregroundStyle(.orange)
             }
@@ -346,7 +367,7 @@ struct PurchaseOrderDetailNativeView: View {
         }
         .sheet(item: $preview) { file in QuickLookSheet(url: file.url) }
         .sheet(item: $paymentTarget) { payment in
-            SupplierPaymentDetailSheet(id: payment.id, canReverse: auth.has("payables.pay")) {
+            SupplierPaymentDetailSheet(id: payment.id, canReverse: auth.canActOrRequest("payables.pay")) {
                 Task { await load() }
             }
         }
@@ -413,8 +434,29 @@ struct PurchaseOrderDetailNativeView: View {
             }
             if let errorMessage { Section { PurchaseOrderMutationError(message: errorMessage) } }
             summarySection(order)
-            progressSection(order.summary)
-            if auth.has("purchasing.manage") { actionsSection(order) }
+            progressSection(order)
+            if let archived = order.archivedAt {
+                Label(i18n.plan("Archived", "已归档") + " · " + AppFormat.shortDate(archived), systemImage: "archivebox")
+            }
+            if auth.has("purchasing.view") {
+                Section {
+                    NavigationLink {
+                        PurchaseContractLedgerScreen(orderId: order.id, readOnly: order.archivedAt != nil)
+                    } label: {
+                        Label(i18n.plan("Contract lines & delivery plans", "合同行和交付计划"), systemImage: "list.clipboard")
+                    }
+                    .disabled(busy || loading)
+                    if auth.user?.isAdmin == true && order.archivedAt == nil {
+                        NavigationLink {
+                            ContractGapScreen(orderId: order.id, readOnly: order.archivedAt != nil)
+                        } label: {
+                            Label(i18n.plan("Contract verification", "合同核实"), systemImage: "checklist")
+                        }
+                        .disabled(busy || loading)
+                    }
+                }
+            }
+            if order.archivedAt == nil && auth.has("purchasing.manage") { actionsSection(order) }
 
             Section {
                 SectionTabs(i18n.t("purchaseOrders.section"), selection: $tab,
@@ -464,8 +506,9 @@ struct PurchaseOrderDetailNativeView: View {
         }
     }
 
-    private func progressSection(_ summary: PurchaseOrderSummary) -> some View {
-        Section {
+    private func progressSection(_ order: PurchaseOrder) -> some View {
+        let summary = order.summary
+        return Section {
             Text(i18n.t("purchasing.po.progress", ["received": summary.receivedCount, "planned": summary.plannedCount]))
                 .font(.headline)
             ProgressView(value: Double(summary.receivedCount), total: Double(max(1, summary.plannedCount)))
@@ -473,9 +516,27 @@ struct PurchaseOrderDetailNativeView: View {
                 .accessibilityLabel(i18n.t("purchasing.containerCount"))
             Text(i18n.t("purchasing.po.quantities", ["received": summary.receivedQty, "total": summary.totalQty]))
                 .font(.caption).foregroundStyle(Theme.muted)
-            RowLine(title: i18n.t("purchasing.po.nextEta"), trailing: summary.nextEtaAt.map(AppFormat.shortDate) ?? "—")
-            if summary.missingEtaCount > 0 { warning("purchasing.po.missingEta", ["n": summary.missingEtaCount]) }
-            if summary.lateCount > 0 { warning("purchasing.po.late", ["n": summary.lateCount]) }
+            if let execution = order.execution {
+                PurchaseExecutionSummary(value: execution, detailed: true)
+                if let sources = execution.logisticsSources, !sources.isEmpty {
+                    DisclosureGroup(i18n.plan("Shipment details", "运输详情")) {
+                        ForEach(sources, id: \.containerId) { source in
+                            if let id = source.containerId {
+                                NavigationLink(value: AppRoute.containerDetail(id)) {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(source.containerRef ?? id).font(.subheadline.bold())
+                                        ContainerLogisticsSummary(value: source)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                RowLine(title: i18n.t("purchasing.po.nextEta"), trailing: summary.nextEtaAt.map(AppFormat.shortDate) ?? "—")
+                if summary.missingEtaCount > 0 { warning("purchasing.po.missingEta", ["n": summary.missingEtaCount]) }
+                if summary.lateCount > 0 { warning("purchasing.po.late", ["n": summary.lateCount]) }
+            }
             if summary.cancelledCount > 0 { warning("purchasing.po.cancelled", ["n": summary.cancelledCount]) }
             if summary.unassignedCount > 0 { warning("purchasing.po.unassigned", ["n": summary.unassignedCount]) }
         }
@@ -513,7 +574,7 @@ struct PurchaseOrderDetailNativeView: View {
                         }
                     }
                 }
-                if auth.has("purchasing.manage") && container.canRemove == true {
+                if order.archivedAt == nil && auth.has("purchasing.manage") && container.canRemove == true {
                     Button(i18n.t("purchasing.po.removeDraft"), role: .destructive) {
                         removeContainerVersion = order.version
                         removeContainerTarget = container
@@ -552,7 +613,7 @@ struct PurchaseOrderDetailNativeView: View {
 
     private func documentsSection(_ order: PurchaseOrder) -> some View {
         Section(i18n.t("purchasing.po.documents")) {
-            if auth.has("purchasing.manage") {
+            if order.archivedAt == nil && auth.has("purchasing.manage") {
                 Button(i18n.t("purchasing.po.upload")) { open(.document, order: order) }.disabled(busy)
             }
             if (order.attachments ?? []).isEmpty { Text(i18n.t("purchasing.po.noDocuments")).foregroundStyle(Theme.muted) }
@@ -576,7 +637,7 @@ struct PurchaseOrderDetailNativeView: View {
                     RowLine(title: attachment.filename, subtitle: "\(i18n.t("purchasing.po.kind.\(attachment.kind)")) · \(ByteCountFormatter.string(fromByteCount: Int64(attachment.sizeBytes), countStyle: .file)) · \(AppFormat.shortDate(attachment.createdAt))", trailing: nil)
                 }
                 if let note = attachment.note { Text(note).font(.caption).foregroundStyle(Theme.muted) }
-                if auth.has("purchasing.manage") {
+                if order.archivedAt == nil && auth.has("purchasing.manage") {
                     Button(i18n.t("common.delete"), role: .destructive) { removeDocumentTarget = attachment }.disabled(busy)
                 }
             }
@@ -663,7 +724,7 @@ struct PurchaseOrderDetailNativeView: View {
 
     @MainActor
     private func mutate(_ action: () async throws -> Void) async {
-        guard !busy, auth.has("purchasing.manage") else { return }
+        guard !busy, order?.archivedAt == nil, auth.has("purchasing.manage") else { return }
         let session = AppSessionIdentity(auth)
         busy = true
         errorMessage = nil
@@ -1113,6 +1174,14 @@ private struct PurchaseOrderDocumentSheet: View {
                 Section {
                     PrimaryButton(title: i18n.t("purchasing.po.upload"), loading: busy) { Task { await save() } }
                         .disabled(file == nil || note.count > 4000 || !auth.has("purchasing.manage"))
+                    if auth.has("purchasing.manage") {
+                        let metadata = ["kind": kind, "note": note.nilIfBlank].compactMapValues { $0 }
+                        RemoteUploadButton(target: .purchase, recordID: orderId, metadata: metadata, onAttached: { ids in
+                            guard !ids.isEmpty, auth.has("purchasing.manage") else { return }
+                            onSaved()
+                        })
+                        .disabled(busy || note.utf16.count > 4000 || file != nil)
+                    }
                 }
             }
             .navigationTitle(i18n.t("purchasing.po.upload"))

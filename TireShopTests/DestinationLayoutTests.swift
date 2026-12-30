@@ -12,6 +12,7 @@ final class DestinationLayoutTests: XCTestCase {
         let size: CGSize
         let type: DynamicTypeSize
         let language: AppLanguage
+        var horizontalClass: UserInterfaceSizeClass? = nil
     }
 
     func testDestinationLayouts() async throws {
@@ -50,7 +51,7 @@ final class DestinationLayoutTests: XCTestCase {
         let routes: [(String, AppRoute)] = [
             ("profile", .profile), ("customizeTabs", .customizeTabs), ("skuPicker", .skuPicker),
             ("customerPicker", .customerPicker), ("newCustomer", .newCustomer), ("newSku", .skuForm(nil)),
-            ("skuDetail", .skuDetail("fixture")), ("adjustStock", .adjustStock("fixture")),
+            ("skuDetail", .skuDetail("fixture")), ("editSku", .skuForm("fixture")), ("adjustStock", .adjustStock("fixture")),
             ("newCount", .newInventoryCount), ("newTransfer", .newTransfer),
             ("newPayment", .paymentApplicationEditor(id: nil, vendorId: nil)),
             ("bestSellers", .bestSellers(months: 1, warehouse: nil)),
@@ -84,11 +85,63 @@ final class DestinationLayoutTests: XCTestCase {
                 try await check(screen, in: parent, key: key, auth: auth, i18n: i18n, layout: layout)
             }
         }
+
+        // Exercise the same workflows at the Duo's outer, inner and shared-window
+        // sizes. The inner display can be regular even in the taller orientation.
+        let duoLayouts = [
+            Layout(name: "duo-outer", size: .init(width: 466, height: 678), type: .large, language: .en, horizontalClass: .compact),
+            Layout(name: "duo-wide", size: .init(width: 951, height: 669), type: .large, language: .zh, horizontalClass: .regular),
+            Layout(name: "duo-tall", size: .init(width: 669, height: 951), type: .large, language: .en, horizontalClass: .regular),
+            Layout(name: "duo-shared", size: .init(width: 360, height: 620), type: .accessibility2, language: .zh, horizontalClass: .compact)
+        ]
+        let quote = try JSONDecoder().decode(Sale.self, from: QuoteDocumentStub.fixture(
+            status: "QUOTE", total: "120.00", empty: false, invoiced: false
+        ))
+        let sample = try await InventoryAPI(client: APIClient(session: URLSession(configuration: config))).getSku(id: "fixture")
+        let inventory = InventoryBreakdown(items: [sample], pageSize: 100, location: "MAIN",
+                                           selected: [sample.id], matching: nil)
+        for layout in duoLayouts {
+            i18n.setLanguage(layout.language)
+            window.overrideUserInterfaceStyle = layout.language == .zh ? .dark : .light
+            for key in ["sales", "newQuote", "inventory", "customers", "purchasing", "commissions", "eod",
+                        "retailInquiries", "storefrontSettings", "storefrontVisitors", "replenishment", "suppliers",
+                        "warehousePerformance", "accountingPeriods", "stripeClearing", "fetLedger", "fetSources",
+                        "contactDirectory", "tiers", "taxData"] {
+                let destination = try XCTUnwrap(DestinationRegistry.destination(for: key))
+                let screen = NavigationShell(title: destination.localizedTitle(using: i18n), pathOwner: key) {
+                    DestinationView(destination: destination)
+                }
+                try await check(screen, in: parent, key: key, auth: auth, i18n: i18n, layout: layout)
+            }
+            let columns = TableColumns(.sku, defaults: CatalogField.management)
+            try await check(ColumnEditor(columns) { _ in XCTFail("Unexpected preference write") }, in: parent,
+                            key: "columnEditor", auth: auth, i18n: i18n, layout: layout)
+            try await check(InventoryBreakdownSheet(snapshot: inventory), in: parent, key: "stockSubtotals",
+                            auth: auth, i18n: i18n, layout: layout)
+            let user = try XCTUnwrap(auth.user)
+            try await check(NavigationStack { AccountSettingsView(user: user) }, in: parent, key: "accountSettings",
+                            auth: auth, i18n: i18n, layout: layout)
+            try await check(NavigationStack { InventoryCountDetailNativeView(id: "count") }, in: parent, key: "countEntry",
+                            auth: auth, i18n: i18n, layout: layout)
+            try await check(NavigationStack { InvoicePaymentsView(invoiceId: "invoice", reference: "INV-12345") },
+                            in: parent, key: "invoiceHistory", auth: auth, i18n: i18n, layout: layout)
+            try await check(NavigationStack { PhoneUploadView() }, in: parent, key: "phoneUpload",
+                            auth: auth, i18n: i18n, layout: layout)
+            try await check(NavigationStack { StartReturnNativeView(saleId: "fixture", saleRef: "INV-10001") },
+                            in: parent, key: "returnOptions", auth: auth, i18n: i18n, layout: layout)
+            let details = NavigationStack {
+                SaleDetailNativeView(id: quote.id, saleLoader: { _ in quote }, skuDetailsLoader: { _ in [:] })
+            }
+            try await check(details, in: parent, key: "quoteDetail", auth: auth, i18n: i18n, layout: layout)
+            try await check(QuoteEmailView(sale: quote), in: parent, key: "quoteEmail", auth: auth, i18n: i18n, layout: layout)
+        }
     }
 
     private func check(_ screen: some View, in parent: UIViewController, key: String, auth: AuthStore,
                        i18n: I18nStore, layout: Layout) async throws {
         let name = "\(layout.name)-\(key)"
+        let horizontalClass = layout.horizontalClass ?? (layout.size.width >= 700 ? .regular : .compact)
+        let compactHeight = layout.size.height < 400
         let content = screen
             .environmentObject(auth)
             .environmentObject(i18n)
@@ -101,12 +154,16 @@ final class DestinationLayoutTests: XCTestCase {
             .environment(\.locale, layout.language.locale)
             .environment(\.scenePhase, .active)
             .environment(\.dynamicTypeSize, layout.type)
-            .environment(\.horizontalSizeClass, layout.size.width >= 700 ? .regular : .compact)
-            .environment(\.verticalSizeClass, layout.size.height < 400 ? .compact : .regular)
+            .environment(\.horizontalSizeClass, horizontalClass)
+            .environment(\.verticalSizeClass, compactHeight ? .compact : .regular)
             .tint(Theme.primary)
         let host = UIHostingController(rootView: content)
         host.safeAreaRegions = []
         parent.addChild(host)
+        // Navigation bars use UIKit traits even when the SwiftUI environment
+        // has already been overridden for an outer-screen or shared window.
+        host.traitOverrides.horizontalSizeClass = horizontalClass == .regular ? .regular : .compact
+        host.traitOverrides.verticalSizeClass = compactHeight ? .compact : .regular
         let view = try XCTUnwrap(host.view)
         view.frame = CGRect(origin: .zero, size: layout.size)
         parent.view.addSubview(view)
@@ -120,17 +177,25 @@ final class DestinationLayoutTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(140))
         view.layoutIfNeeded()
         XCTAssertEqual(view.bounds.size, layout.size, name)
-        let lists = descendants(view).compactMap { $0 as? UIScrollView }.filter {
-            $0.bounds.width >= layout.size.width * 0.75 && !$0.isHidden && !($0 is UITextView)
+        let scrollViews = descendants(view).compactMap { $0 as? UIScrollView }.filter {
+            !$0.isHidden && !($0 is UITextView)
         }
+        // Results can extend under the Duo toolbar while the pinned filters
+        // stop at the safe area. Compare their widths to the usable window.
+        let safeArea = view.window?.safeAreaInsets ?? .zero
+        let usableWidth = layout.size.width - safeArea.left - safeArea.right
+        let lists = scrollViews.filter { $0.bounds.width >= usableWidth * 0.75 }
         if ["orders", "returns", "commissions", "workOrders"].contains(key), layout.type < .xxLarge {
             // A refresh control on the pinned horizontal bar can move its
             // buttons behind the navigation bar even when the list fits.
-            let filters = try XCTUnwrap(lists.first { !($0 is UICollectionView) }, name)
-            XCTAssertNil(filters.refreshControl, "Only the results should pull to refresh: \(name)")
-            XCTAssertGreaterThanOrEqual(filters.contentSize.height, 44, name)
-            let results = try XCTUnwrap(lists.first { $0 is UICollectionView }, name)
-            XCTAssertNotNil(results.refreshControl, "Missing pull-to-refresh: \(name)")
+            let filters = lists.first { !($0 is UICollectionView) }
+            XCTAssertNotNil(filters, "Missing pinned filter: \(name), scroll sizes: \(scrollViews.map { $0.bounds.size })")
+            if let filters {
+                XCTAssertNil(filters.refreshControl, "Only the results should pull to refresh: \(name)")
+                XCTAssertGreaterThanOrEqual(filters.contentSize.height, 44, name)
+            }
+            let results = lists.first { $0 is UICollectionView }
+            XCTAssertNotNil(results?.refreshControl, "Missing pull-to-refresh: \(name)")
         }
         for list in lists where list is UICollectionView || list.contentSize.height > list.bounds.height + 1 {
             let frame = list.convert(list.bounds, to: view)
@@ -138,7 +203,7 @@ final class DestinationLayoutTests: XCTestCase {
             XCTAssertLessThanOrEqual(list.contentSize.width, list.bounds.width + 1, "Horizontal spill: \(name)")
         }
         if ["profile", "customizeTabs", "more", "newCustomer", "newSku", "dashboard", "tapToPay", "purchasing",
-            "monthlySales", "eod", "shopSettings", "customerAnalytics", "newTransfer"].contains(key) {
+            "monthlySales", "eod", "shopSettings", "customerAnalytics", "newTransfer", "quoteDetail", "quoteEmail"].contains(key) {
             XCTAssertFalse(lists.isEmpty, "Missing scrollable content: \(name)")
         }
         let format = UIGraphicsImageRendererFormat()
@@ -179,6 +244,44 @@ private final class LayoutProtocol: URLProtocol {
         """
         let body: String
         switch url.path {
+        case "/api/auth/mfa/status":
+            body = #"{"enabled":true,"method":"EMAIL","backupCodesRemaining":3}"#
+        case "/api/price-tiers":
+            body = #"[{"id":"tier","name":"Southeast independent repair shops and fleets","percentOffRetail":"0.125","active":true,"customerCount":125,"createdAt":"","updatedAt":""}]"#
+        case "/api/settings/contact-directory":
+            body = #"{"warehouses":[{"id":"main","name":"Metro distribution center","code":"MAIN","salesContactIds":[],"active":true,"published":true}],"salesContacts":[]}"#
+        case "/api/retail/configuration":
+            body = (try? String(decoding: JSONEncoder().encode(ShopRetailConfig()), as: UTF8.self)) ?? "{}"
+        case "/api/retail/options":
+            body = #"{"skus":[],"warehouses":[{"code":"MAIN","name":"Distribution"}],"customers":[],"onlinePaymentReady":false}"#
+        case "/api/inventory-counts/count":
+            body = """
+            {"id":"count","location":"MAIN","createdAt":"2026-12-28","status":"OPEN","costVariance":"0","lines":[
+            {"id":"entry","countId":"count","skuId":"sku","expectedQty":10,"unitCost":"120.25",
+            "sku":{"id":"sku","sku":"ST-1145","brand":"Western","model":"High Mileage Regional",
+            "size":"295/75R22.5","category":"TIRE","position":"ALL"}}]}
+            """
+        case "/api/invoices/invoice/payments":
+            body = """
+            [{"id":"payment","amount":"100.00","status":"SETTLED","paymentMethod":{"name":"Company check"},
+            "plannedDepositDate":"2026-12-30","reference":"ABC-12345"},
+            {"id":"card","amount":"10.75","status":"SETTLED","processor":"STRIPE","externalId":"pi_test",
+            "surchargeAmount":"0.38","note":"Remaining balance paid by card"}]
+            """
+        case "/api/sales/fixture/returnable":
+            body = """
+            {"saleId":"fixture","saleStatus":"PAID","remainingDeliveryFee":70,"taxRate":0.07,"customerId":"customer",
+            "lines":[{"saleLineId":"line","skuId":"sku","description":"Long haul regional all position tire 295/75R22.5",
+            "unitPrice":150,"qtySold":16,"qtyAlreadyReturned":2,"qtyRemaining":14}]}
+            """
+        case "/api/payments/gateway/reconciliation":
+            body = """
+            {"glClearing":{"code":"1020","balance":935.25},"difference":0,
+            "stripe":{"currency":"usd","available":835.25,"pending":100,"paidOut":525,
+            "payouts":[{"id":"payout","status":"paid","arrivalDate":"2026-12-09","amount":525}]}}
+            """
+        case "/api/accounting/periods":
+            body = #"{"version":1,"periods":[]}"#
         case "/api/dashboard/summary":
             body = """
             {"today":{"revenue":128950.75,"saleCount":83},"month":{"revenue":12346750.25,"saleCount":1873},
@@ -190,13 +293,24 @@ private final class LayoutProtocol: URLProtocol {
             body = """
             [{"id":"1","code":"MAIN","name":"Central distribution center","isDefault":true,"active":true,"createdAt":"","updatedAt":""}]
             """
-        case "/api/inventory/skus":
+        case "/api/accounting/reports/warehouse-performance":
+            body = #"{"from":"2026-12-01","to":"2026-12-28","rows":[]}"#
+        case "/api/tire-attributes":
+            body = #"[{"id":"c","kind":"CATEGORY","value":"TBR","label":"Truck","sortOrder":0,"usageCount":1,"active":true},{"id":"p","kind":"POSITION","value":"ALL_POSITION","label":"All positions","labelZh":"全轮位","sortOrder":0,"usageCount":1,"active":true}]"#
+        case "/api/users/me/preferences":
+            body = #"{"skuColumns":["sku","size","itemCode","productCode","purchasingStatus","notes"],"skuHiddenColumns":["segment","maxLoad","treadDepth","weight","plyRating","loadIndex"]}"#
+        case "/api/notifications":
+            body = #"{"items":[{"id":"notice","title":"New wholesale order","type":"order.new","entityType":"Order","entityId":"fixture","createdAt":"2026-12-12T00:00:00Z","readAt":"2026-12-13T00:00:00Z"}],"page":1,"pageSize":50,"total":1,"unread":0}"#
+        case "/api/notifications/operations-unread":
+            body = #"{"orders":2,"inquiries":3}"#
+        case "/api/inventory/skus", "/api/inventory/skus/initial":
             body = """
-            {"items":[{"id":"fixture","sku":"LTR-29575R225-16PLY","brand":"North Coast","model":"Long Haul Steer",
+            {"items":[{"id":"fixture","sku":"LTR-29575R225-16PLY","brand":"North Coast","model":"Long Haul Steer","itemCode":"LH114","productCode":"SKU-0057","notes":"Prefer pallet shipment",
             "size":"295/75R22.5","category":"TBR","position":"ALL_POSITION","priceRetail":"480.00",
             "priceWholesale":"420.00","priceFleet":"400.00","priceCost":"349.00","reorderPoint":5,"active":true,
             "inventory":[{"id":"1","location":"MAIN","qtyOnHand":115,"qtyReserved":2,"unitCost":"349.00"}]}],
-            "total":1,"page":1,"pageSize":100}
+            "total":1,"page":1,"pageSize":100,
+            "warehouses":[{"id":"1","code":"MAIN","name":"Central","isDefault":true,"active":true,"createdAt":"","updatedAt":""}]}
             """
         case "/api/customers":
             body = #"{"items":[\#(customer)],"total":1,"page":1,"pageSize":100}"#
@@ -236,8 +350,10 @@ private final class LayoutProtocol: URLProtocol {
         case "/api/accounting/fet":
             body = #"{"payable":123456.75,"quarters":[],"payments":[],"paidPerQuarter":{}}"#
         case "/api/accounting/reports/eod":
+            let date = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+                .first(where: { $0.name == "date" })?.value ?? "2026-01-01"
             body = """
-            {"date":"2026-01-01","sales":{"items":[],"summary":{"count":0,"subtotal":0,"tax":0,"total":0}},
+            {"date":"\(date)","sales":{"items":[],"summary":{"count":0,"subtotal":0,"tax":0,"total":0}},
             "payments":{"items":[],"byMethod":[],"summary":{"count":0,"total":0}},
             "expenses":{"items":[],"total":0},"cashMovement":[],
             "pnl":{"revenue":[],"revenueTotal":0,"expenses":[],"expensesTotal":0,"netIncome":0}}
@@ -249,8 +365,12 @@ private final class LayoutProtocol: URLProtocol {
             """
         case "/api/accounting/reports/monthly-sales":
             body = """
-            {"from":"2026-01-01","to":"2026-01-31","rows":[],
-            "summary":{"lineCount":0,"qty":0,"amount":0,"salesTax":0,"totalCost":0,"totalFet":0}}
+            {"from":"2026-01-01","to":"2026-01-31","rows":[
+            {"date":"2026-01-02","itemCode":"LH114","productCode":"SKU-0057","invoiceNo":"INV-1024","fulfillment":"PICKUP",
+             "salesperson":"Shop manager","brand":"North Coast","pattern":"Long Haul Steer","size":"295/75R22.5","pr":"16",
+             "loadIndex":"144","salesPrice":480,"qty":2,"amount":960,"taxRate":0.07,"salesTax":67.2,"unitCost":349,"totalCost":698,
+             "paymentMethod":"Card","unitFet":12,"totalFet":24,"address":"100 Example Lane, Atlanta, GA","rateSource":"LOCATION"}],
+            "summary":{"lineCount":1,"qty":2,"amount":960,"salesTax":67.2,"totalCost":698,"totalFet":24}}
             """
         case "/api/settings/general":
             body = #"{"timezone":"America/New_York","defaultTaxRate":0.07,"storefrontLocation":"MAIN"}"#
@@ -262,9 +382,9 @@ private final class LayoutProtocol: URLProtocol {
             body = #"{"subject":"Invoice","body":"Invoice attached","placeholders":[]}"#
         case "/api/accounting/payment-methods" where url.query == nil:
             body = "[]"
-        case "/api/inventory/brands", "/api/brands", "/api/tire-attributes", "/api/users", "/api/roles",
+        case "/api/inventory/brands", "/api/brands", "/api/users", "/api/roles",
              "/api/permissions", "/api/api-keys", "/api/api-keys/scopes", "/api/services", "/api/work-orders",
-             "/api/price-tiers", "/api/customers/fixture/users", "/api/accounting/accounts",
+             "/api/replenishment/warehouses", "/api/customers/fixture/users", "/api/accounting/accounts",
              "/api/accounting/cash-accounts", "/api/accounting/expense-accounts", "/api/crm/assignable-users",
              "/api/payment-applications/open-bill-vendors":
             body = "[]"

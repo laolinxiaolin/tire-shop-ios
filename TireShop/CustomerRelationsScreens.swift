@@ -7,11 +7,11 @@ private enum CrmTab: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    var title: String {
+    @MainActor func title(_ i18n: I18nStore) -> String {
         switch self {
-        case .followUps: return "Follow-ups"
-        case .atRisk: return "At-risk"
-        case .templates: return "Templates"
+        case .followUps: return i18n.shop("Follow-ups", "跟进")
+        case .atRisk: return i18n.shop("At-risk", "流失风险")
+        case .templates: return i18n.shop("Templates", "模板")
         }
     }
 }
@@ -68,7 +68,12 @@ private struct TemplateEditorTarget: Identifiable {
 
 struct CustomerRelationsNativeView: View {
     @EnvironmentObject private var auth: AuthStore
-    @State private var tab: CrmTab = .followUps
+    @EnvironmentObject private var i18n: I18nStore
+    @State private var tab: CrmTab
+
+    init(atRisk: Bool = false) {
+        _tab = State(initialValue: atRisk ? .atRisk : .followUps)
+    }
 
     private var canManage: Bool {
         auth.has("crm.manage")
@@ -76,7 +81,7 @@ struct CustomerRelationsNativeView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            SectionTabs("View", selection: $tab, options: CrmTab.allCases, label: \.title)
+            SectionTabs(i18n.shop("View", "视图"), selection: $tab, options: CrmTab.allCases, label: { $0.title(i18n) })
                 .padding(.horizontal, Theme.Space.lg)
                 .padding(.bottom, Theme.Space.sm)
                 .background(Theme.background)
@@ -288,79 +293,72 @@ private struct CrmFollowUpRow: View {
     }
 }
 
+extension AtRiskCustomersPage: ListPageResponse {}
+
 private struct CrmAtRiskView: View {
+    @EnvironmentObject private var auth: AuthStore
+    @EnvironmentObject private var i18n: I18nStore
     let canManage: Bool
 
-    @State private var page: AtRiskCustomersPage?
-    @State private var loading = false
-    @State private var errorMessage: String?
+    @StateObject private var pages = PaginatedListStore<AtRiskCustomersPage, AppSessionIdentity> { _, page, size in
+        try await CrmAPI().atRisk(page: page, pageSize: size)
+    }
     @State private var logTarget: AtRiskCustomer?
     @State private var emailTarget: AtRiskCustomer?
 
     var body: some View {
-        Group {
-            if loading && page == nil {
-                LoadingView(label: "Loading...")
-            } else if let errorMessage, page == nil {
-                RetryView(message: errorMessage) { Task { await load() } }
-            } else if let page, page.items.isEmpty {
-                EmptyStateView(text: "No at-risk customers.")
-            } else if let page {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: Theme.Space.md) {
-                        Text("Customers without a purchase in \(page.lapsedDays) days.")
-                            .font(.subheadline)
-                            .foregroundStyle(Theme.muted)
-
-                        LazyVStack(spacing: Theme.Space.sm) {
-                            ForEach(page.items) { customer in
-                                AtRiskCustomerRow(
-                                    customer: customer,
-                                    canManage: canManage,
-                                    onLogCall: { logTarget = customer },
-                                    onEmail: customer.email == nil ? nil : { emailTarget = customer }
-                                )
-                            }
-                        }
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: Theme.Space.md) {
+                if let page = pages.latestPage {
+                    Text(i18n.shop("\(page.total) customers without a purchase in \(page.lapsedDays) days.",
+                                   "过去 \(page.lapsedDays) 天未购买的客户共 \(page.total) 位。"))
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.muted)
+                    ForEach(pages.items) { customer in
+                        AtRiskCustomerRow(
+                            customer: customer,
+                            canManage: canManage,
+                            onLogCall: { logTarget = customer },
+                            onEmail: customer.email?.nilIfBlank == nil ? nil : { emailTarget = customer }
+                        )
                     }
-                    .padding(Theme.Space.lg)
                 }
-                .refreshable { await load() }
-            } else {
-                LoadingView(label: "Loading...")
+                if pages.loading {
+                    ProgressView().frame(maxWidth: .infinity)
+                } else if let error = pages.errorMessage {
+                    RetryView(message: error) { Task { await pages.retry() } }
+                } else if pages.hasMore {
+                    Button(i18n.shop("Load more", "加载更多")) { Task { await pages.loadMore() } }
+                        .buttonStyle(.bordered)
+                        .frame(maxWidth: .infinity)
+                }
             }
+            .padding(Theme.Space.lg)
         }
+        .refreshable { await pages.reload(scope: AppSessionIdentity(auth)) }
         .sheet(item: $logTarget) { customer in
-            LogCallView(customer: customer) {
-                logTarget = nil
-                Task { await load() }
-            }
+            if canManage { LogCallView(customer: customer) { logTarget = nil } }
         }
         .sheet(item: $emailTarget) { customer in
-            EmailComposeNativeView(customerId: customer.id, customerName: customer.name, customerCompany: customer.company) {
-                emailTarget = nil
-                Task { await load() }
+            if canManage {
+                EmailComposeNativeView(customerId: customer.id, customerName: customer.name, customerCompany: customer.company) {
+                    emailTarget = nil
+                }
             }
         }
-        .task {
-            if page == nil { await load() }
+        .task(id: AppSessionIdentity(auth)) {
+            let session = AppSessionIdentity(auth)
+            guard !pages.loaded || pages.scope != session else { return }
+            logTarget = nil
+            emailTarget = nil
+            await pages.reload(scope: session)
         }
-    }
-
-    @MainActor
-    private func load() async {
-        loading = true
-        errorMessage = nil
-        do {
-            page = try await CrmAPI().atRisk(pageSize: 200)
-        } catch {
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not load at-risk customers."
-        }
-        loading = false
     }
 }
 
 private struct AtRiskCustomerRow: View {
+    @EnvironmentObject private var auth: AuthStore
+    @EnvironmentObject private var i18n: I18nStore
     let customer: AtRiskCustomer
     let canManage: Bool
     let onLogCall: () -> Void
@@ -369,11 +367,16 @@ private struct AtRiskCustomerRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             AdaptiveStack(alignment: .firstTextBaseline) {
-                NavigationLink(value: AppRoute.customerDetail(id: customer.id, name: customer.name)) {
-                    Text(customer.company ?? customer.name)
-                        .font(.body)
-                        .fontWeight(.semibold)
+                Group {
+                    if auth.has("customers.view") {
+                        NavigationLink(value: AppRoute.customerDetail(id: customer.id, name: customer.name)) {
+                            Text(customer.company ?? customer.name)
+                        }
+                    } else {
+                        Text(customer.company ?? customer.name)
+                    }
                 }
+                .font(.body.weight(.semibold))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 Text(AppFormat.money(customer.lifetimeSpend))
                     .font(.subheadline)
@@ -381,23 +384,24 @@ private struct AtRiskCustomerRow: View {
             }
 
             AdaptiveStack {
-                Text(customer.company == nil ? "Customer" : customer.name)
+                Text(customer.company == nil ? customer.ref ?? i18n.shop("Customer", "客户") : customer.name)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Text(customer.lastPurchaseAt == nil ? "Never purchased" : AppFormat.shortDate(customer.lastPurchaseAt))
+                Text(customer.lastPurchaseAt == nil ? i18n.shop("Never purchased", "从未购买") : AppFormat.shortDate(customer.lastPurchaseAt))
             }
             .font(.subheadline)
             .foregroundStyle(Theme.muted)
 
-            Text("\(customer.saleCount) sale\(customer.saleCount == 1 ? "" : "s")")
+            Text(i18n.shop("\(customer.saleCount) sale\(customer.saleCount == 1 ? "" : "s") · lifetime spend",
+                           "\(customer.saleCount) 笔交易 · 累计消费"))
                 .font(.caption)
                 .foregroundStyle(Theme.muted)
 
             if canManage {
                 AdaptiveStack(spacing: Theme.Space.sm) {
-                    Button("Log call") { onLogCall() }
+                    Button(i18n.shop("Log call", "记录通话")) { onLogCall() }
                         .buttonStyle(.bordered)
                     if let onEmail {
-                        Button("Send email") { onEmail() }
+                        Button(i18n.shop("Send email", "发送邮件")) { onEmail() }
                             .buttonStyle(.borderedProminent)
                     }
                 }
@@ -415,6 +419,8 @@ private struct AtRiskCustomerRow: View {
 }
 
 private struct LogCallView: View {
+    @EnvironmentObject private var auth: AuthStore
+    @EnvironmentObject private var i18n: I18nStore
     @Environment(\.dismiss) private var dismiss
 
     let customer: AtRiskCustomer
@@ -428,7 +434,7 @@ private struct LogCallView: View {
         NavigationStack {
             Form {
                 Section(customer.name) {
-                    AppTextField(label: "Summary", text: $summary, placeholder: "Call result")
+                    AppTextField(label: i18n.shop("Summary", "摘要"), text: $summary, placeholder: i18n.shop("Call result", "通话结果"))
                 }
 
                 if let errorMessage {
@@ -438,10 +444,10 @@ private struct LogCallView: View {
                     }
                 }
             }
-            .navigationTitle("Log Call")
+            .navigationTitle(i18n.shop("Log Call", "记录通话"))
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Cancel") { dismiss() }
+                    Button(i18n.shop("Cancel", "取消")) { dismiss() }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -450,7 +456,7 @@ private struct LogCallView: View {
                         if saving {
                             ProgressView()
                         } else {
-                            Text("Save")
+                            Text(i18n.shop("Save", "保存"))
                         }
                     }
                     .disabled(saving || summary.nilIfBlank == nil)
@@ -461,7 +467,7 @@ private struct LogCallView: View {
 
     @MainActor
     private func save() async {
-        guard let cleanSummary = summary.nilIfBlank else { return }
+        guard auth.has("crm.manage"), !saving, let cleanSummary = summary.nilIfBlank else { return }
         saving = true
         errorMessage = nil
         do {
@@ -472,7 +478,7 @@ private struct LogCallView: View {
             onSaved()
             dismiss()
         } catch {
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not log call."
+            errorMessage = (error as? LocalizedError)?.errorDescription ?? i18n.shop("Could not log call.", "无法记录通话。")
         }
         saving = false
     }

@@ -65,6 +65,12 @@ private struct MetricValue: View {
     }
 }
 
+enum DashboardSaleStatus: String, Hashable {
+    case openInvoices = "INVOICED"
+    case quotes = "QUOTE"
+    case paid = "PAID"
+}
+
 struct DashboardNativeView: View {
     @EnvironmentObject private var auth: AuthStore
     @EnvironmentObject private var i18n: I18nStore
@@ -74,8 +80,16 @@ struct DashboardNativeView: View {
     @StateObject private var store: DashboardStore
     @State private var months = 1
 
-    init(loader: @escaping DashboardStore.Loader = { try await DashboardAPI().summary(months: $0) }) {
+    typealias WarehouseLoader = () async throws -> WarehousePerformanceReport
+    private let warehouseLoader: WarehouseLoader
+    @State private var warehouseRefresh = 0
+
+    init(loader: @escaping DashboardStore.Loader = { try await DashboardAPI().summary(months: $0) },
+         warehouseLoader: @escaping WarehouseLoader = {
+             try await APIClient.shared.request("/accounting/reports/warehouse-performance", cachePolicy: .reloadIgnoringLocalCacheData)
+         }) {
         _store = StateObject(wrappedValue: DashboardStore(loader: loader))
+        self.warehouseLoader = warehouseLoader
     }
 
     private var rankingsAreCurrent: Bool { store.snapshot?.months == months }
@@ -86,7 +100,10 @@ struct DashboardNativeView: View {
                 ScrollView {
                     dashboard(snapshot.summary)
                 }
-                .refreshable { await store.load(months: months, ifIdle: true) }
+                .refreshable {
+                    warehouseRefresh &+= 1
+                    await store.load(months: months, ifIdle: true)
+                }
             } else if let error = store.errorMessage {
                 ContentUnavailableView {
                     Label(i18n.t("dashboard.loadFailed"), systemImage: "exclamationmark.triangle")
@@ -109,6 +126,7 @@ struct DashboardNativeView: View {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(60))
                 guard !Task.isCancelled else { break }
+                warehouseRefresh &+= 1
                 await store.load(months: months, ifIdle: true)
             }
         }
@@ -135,15 +153,15 @@ struct DashboardNativeView: View {
 
             EvenColumnGrid(minimumColumnWidth: 320, maximumColumns: 2, verticalSpacing: Theme.Space.lg) {
                 dashboardCard {
-                    metric("money", icon: "banknote", title: "dashboard.openAR",
+                    metric("sales", icon: "banknote", title: "dashboard.openAR",
                            detail: i18n.t("dashboard.unpaid", ["n": summary.openAR.invoiceCount.formatted()]),
-                           value: AppFormat.money(summary.openAR.total), color: summary.openAR.total > 0 ? Theme.warning : Theme.text)
+                           value: AppFormat.money(summary.openAR.total), color: summary.openAR.total > 0 ? Theme.warning : Theme.text, route: .filteredSales(.openInvoices))
                     Divider()
                     metric("sales", icon: "doc.text", title: "dashboard.openQuotes",
-                           detail: i18n.t("dashboard.awaitingConfirm"), value: summary.openQuotes.formatted())
+                           detail: i18n.t("dashboard.awaitingConfirm"), value: summary.openQuotes.formatted(), route: .filteredSales(.quotes))
                     Divider()
                     metric("sales", icon: "checkmark.seal", title: "dashboard.paidInvoices",
-                           detail: i18n.t("dashboard.lifetime"), value: summary.paidInvoiceCount.formatted())
+                           detail: i18n.t("dashboard.lifetime"), value: summary.paidInvoiceCount.formatted(), route: .filteredSales(.paid))
                 }
                 dashboardCard {
                     metric("inventory", icon: "shippingbox", title: "dashboard.lowStock",
@@ -156,7 +174,13 @@ struct DashboardNativeView: View {
                     Divider()
                     metric("customerRelations", icon: "person.2", title: "dashboard.atRisk",
                            detail: i18n.t("dashboard.atRiskSub"), value: summary.atRiskCount.formatted(),
-                           color: summary.atRiskCount > 0 ? Theme.danger : Theme.text)
+                           color: summary.atRiskCount > 0 ? Theme.danger : Theme.text, route: .customersAtRisk)
+                }
+                if DestinationRegistry.isVisible("warehousePerformance", auth: auth) {
+                    dashboardCard {
+                        DashboardWarehouseCard(revision: warehouseRefresh, loader: warehouseLoader)
+                            .id(auth.sessionRevision)
+                    }
                 }
                 lowStockSection(summary.lowStock)
                 purchaseContractsSection(summary.purchaseContracts)
@@ -202,12 +226,13 @@ struct DashboardNativeView: View {
         }
     }
 
-    private func metric(_ destination: String, icon: String, title: String, detail: String, value: String, color: Color = Theme.text) -> some View {
+    private func metric(_ destination: String, icon: String, title: String, detail: String, value: String,
+                        color: Color = Theme.text, route: AppRoute? = nil) -> some View {
         let stacked = textSize.isAccessibilitySize
         let layout = stacked
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.Space.xs))
             : AnyLayout(HStackLayout(spacing: Theme.Space.sm))
-        return shortcut(destination) { enabled in
+        return shortcut(destination, route: route) { enabled in
             HStack(spacing: Theme.Space.md) {
                 if !stacked {
                     Image(systemName: icon)
@@ -237,10 +262,14 @@ struct DashboardNativeView: View {
     }
 
     @ViewBuilder
-    private func shortcut<Content: View>(_ key: String, @ViewBuilder content: (Bool) -> Content) -> some View {
+    private func shortcut<Content: View>(_ key: String, route: AppRoute? = nil, @ViewBuilder content: (Bool) -> Content) -> some View {
         if DestinationRegistry.isVisible(key, auth: auth) {
-            Button { navigation.selectDestination(key) } label: { content(true) }
-                .buttonStyle(.plain)
+            if let route {
+                NavigationLink(value: route) { content(true) }.buttonStyle(.plain)
+            } else {
+                Button { navigation.selectDestination(key) } label: { content(true) }
+                    .buttonStyle(.plain)
+            }
         } else {
             content(false)
         }
@@ -419,6 +448,82 @@ struct DashboardNativeView: View {
     }
 }
 
+private struct DashboardWarehouseCard: View {
+    @EnvironmentObject private var auth: AuthStore
+    @EnvironmentObject private var i18n: I18nStore
+    @Environment(\.scenePhase) private var phase
+    let revision: Int
+    let loader: DashboardNativeView.WarehouseLoader
+    @State private var report: WarehousePerformanceReport?
+    @State private var code = ""
+    @State private var error: String?
+    @State private var request = UUID()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            NavigationLink(value: AppRoute.module("warehousePerformance")) {
+                AdaptiveStack {
+                    Text(i18n.shop("Warehouse performance", "仓库业绩")).font(.headline).foregroundStyle(Theme.text)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Label(i18n.shop("Report", "报表"), systemImage: "arrow.up.forward.square")
+                        .font(.subheadline)
+                }.frame(minHeight: 44)
+            }
+            if let error {
+                InlineErrorText(message: error)
+                Button(i18n.t("common.retry")) { Task { await load() } }
+            } else if let report {
+                Text("\(report.from) – \(report.to)").font(.caption).foregroundStyle(Theme.muted)
+                if report.warehouses.isEmpty {
+                    Text(i18n.shop("No warehouse activity in this period.", "此期间没有仓库交易。"))
+                } else {
+                    Picker(i18n.shop("Warehouse", "仓库"), selection: $code) {
+                        Text(i18n.shop("Combined", "合计")).tag("")
+                        ForEach(report.warehouses, id: \.warehouseCode) { row in
+                            Text(row.warehouseName ?? "").tag(row.warehouseCode ?? "")
+                        }
+                    }.pickerStyle(.menu)
+                    let row = report.warehouses.first { $0.warehouseCode == code }
+                    amount(i18n.shop("Net sales", "净销售额"), row?.netSales ?? report.total(\.netSales))
+                    amount(i18n.shop("Cost of goods sold", "销售成本"), row?.costOfGoodsSold ?? report.total(\.costOfGoodsSold))
+                    amount(i18n.shop("Gross profit", "毛利润"), row?.grossProfit ?? report.total(\.grossProfit)).bold()
+                    amount(i18n.shop("Container costs", "集装箱费用"), row?.containerCosts ?? report.total(\.containerCosts))
+                    if row == nil, report.warehouses.count != report.rows.count {
+                        Text(i18n.shop("Combined figures exclude unassigned activity.", "合计不含未分配到仓库的交易。"))
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+            } else {
+                ProgressView().frame(maxWidth: .infinity)
+            }
+        }
+        .padding(.vertical, Theme.Space.sm)
+        .task(id: phase == .active ? revision : nil) { if phase == .active { await load() } }
+    }
+
+    private func amount(_ title: String, _ number: Double) -> some View {
+        AdaptiveStack(alignment: .firstTextBaseline) {
+            Text(title).font(.subheadline).frame(maxWidth: .infinity, alignment: .leading)
+            MetricValue(value: AppFormat.money(number)).font(.body.monospacedDigit())
+        }
+    }
+
+    @MainActor private func load() async {
+        guard auth.has("accounting.view"), auth.has("sales.viewAll") else { return }
+        let ticket = UUID()
+        request = ticket
+        do {
+            let response = try await loader()
+            guard !Task.isCancelled, request == ticket else { return }
+            if !response.warehouses.contains(where: { $0.warehouseCode == code }) { code = "" }
+            report = response
+            error = nil
+        } catch {
+            if !Task.isCancelled, request == ticket { self.error = error.localizedDescription }
+        }
+    }
+}
+
 private struct DashboardLoadingRow: View {
     let text: String
 
@@ -480,6 +585,9 @@ private enum InventoryLabels {
     static let sortOptions: [InventorySortOption] = [
         InventorySortOption(id: "", label: "Default"),
         InventorySortOption(id: "sku", label: "SKU"),
+        InventorySortOption(id: "itemCode", label: "Item code"),
+        InventorySortOption(id: "productCode", label: "Product code"),
+        InventorySortOption(id: "priceWholesale", label: "Wholesale price"),
         InventorySortOption(id: "brand", label: "Brand"),
         InventorySortOption(id: "model", label: "Model"),
         InventorySortOption(id: "size", label: "Size"),
@@ -684,7 +792,7 @@ struct InventoryListRequest: Equatable {
     let sortBy: String?
     let sortOrder: String?
     let inStock: Bool?
-    let location: String?
+    var location: String?
 }
 
 extension InventorySkuPage: ListPageResponse {}
@@ -698,21 +806,14 @@ final class InventoryListStore: PaginatedListStore<InventorySkuPage, InventoryLi
     private(set) var totals: InventoryTotals?
     private(set) var quoteAvailability: InventoryAvailability.Summary?
 
+    private(set) var firstLoad: InventoryFirstLoad?
+
     convenience init(forQuote: Bool, client: APIClient) {
+        let catalog = InventoryFirstLoad(client: client)
         self.init(forQuote: forQuote) { request, page, pageSize in
-            try await InventoryAPI(client: client).listSkus(
-                q: request.q,
-                category: request.category,
-                position: request.position,
-                brand: request.brand,
-                sortBy: request.sortBy,
-                sortOrder: request.sortOrder,
-                inStock: request.inStock,
-                location: request.location,
-                page: page,
-                pageSize: pageSize
-            )
+            try await catalog.load(request, page: page, size: pageSize)
         }
+        if !forQuote { firstLoad = catalog }
     }
 
     init(forQuote: Bool, loader: @escaping Loader) {
@@ -728,7 +829,7 @@ final class InventoryListStore: PaginatedListStore<InventorySkuPage, InventoryLi
             quoteAvailability = InventoryAvailability.summary(items: items, location: scope.location, hasMorePages: hasMore)
         } else {
             serverTotals = result.page == 1 ? result.totals : (result.totals ?? serverTotals)
-            totals = serverTotals ?? loadedTotals(location: scope.location)
+            totals = serverTotals ?? InventoryTotals.subtotal(items, location: scope.location)
         }
     }
 
@@ -745,8 +846,10 @@ final class InventoryListStore: PaginatedListStore<InventorySkuPage, InventoryLi
         cachedPriceRequest = request
         return request
     }
+}
 
-    private func loadedTotals(location selectedWarehouse: String?) -> InventoryTotals {
+extension InventoryTotals {
+    static func subtotal<Rows: Collection>(_ items: Rows, location selectedWarehouse: String?) -> Self where Rows.Element == TireSku {
         // One pass over `items`, and one pass over each SKU's inventory rows:
         // on-hand feeds three of the four totals, so it is resolved once per SKU
         // rather than recomputed for units, cost value, and retail value.
@@ -792,7 +895,6 @@ struct InventoryListNativeView: View {
     var dismissAfterSelection = true
 
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var auth: AuthStore
     @EnvironmentObject private var i18n: I18nStore
     @EnvironmentObject private var navigation: AppNavigationModel
@@ -803,7 +905,19 @@ struct InventoryListNativeView: View {
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.scrollListControls) private var scrollControls
 
-    init(selectForQuote: Bool = false, dismissAfterSelection: Bool = true, client: APIClient = .shared) {
+    private let management: Bool
+    @State private var attributes: [TireAttribute]?
+    @State private var layout: TableColumns<CatalogField>?
+    @State private var editingColumns = false
+    @State private var creatingSku = false
+    @State private var photos: TireSku?
+
+    private var columnTable: ColumnTable { management ? .sku : .inventory }
+    private var defaultFields: [CatalogField] { management ? CatalogField.management : CatalogField.inventory }
+
+    init(selectForQuote: Bool = false, dismissAfterSelection: Bool = true, management: Bool = false, client: APIClient = .shared) {
+        self.management = management
+        _showZeroStock = State(initialValue: management)
         self.selectForQuote = selectForQuote
         self.dismissAfterSelection = dismissAfterSelection
         self.client = client
@@ -833,11 +947,13 @@ struct InventoryListNativeView: View {
     @State private var warehouseError: String?
     @State private var addingSkuID: String?
     @State private var salePriceError: String?
+    @State private var deletion: SkuDeletionSelection?
     @State private var selectingRows = false
     @State private var selectedSkuIDs: Set<String> = []
     @State private var showingExportOptions = false
     @State private var scrollSkuID: String?
     @State private var inventoryDetailRevision = 0
+    @State private var breakdown: InventoryBreakdown?
 
     private var selectedLocation: String {
         selectForQuote ? quote.location : location
@@ -900,28 +1016,35 @@ struct InventoryListNativeView: View {
     }
 
     var body: some View {
-        GeometryReader { proxy in
-            let usesSplit = !selectForQuote && BrowsingWorkspaceLayout.usesSplitView(
-                width: proxy.size.width,
-                horizontalSizeClass: horizontalSizeClass,
-                textSize: textSize
-            )
-
-            Group {
-                if usesSplit {
-                    BrowsingWorkspaceColumns(width: proxy.size.width) {
-                        inventoryListPane(usesSplitView: true)
-                    } detail: {
-                        selectedInventoryDetail
-                    }
-                } else {
-                    inventoryListPane(usesSplitView: false)
-                }
-            }
-            .frame(width: proxy.size.width, height: proxy.size.height)
+        BrowsingWorkspaceColumns(
+            selectionID: navigation.selectedInventoryID,
+            allowsSplit: !selectForQuote,
+            clearSelection: navigation.clearInventoryItem(ifSelected:)
+        ) { usesSplit in
+            inventoryListPane(usesSplitView: usesSplit)
+        } detail: {
+            selectedInventoryDetail
         }
         .background(Theme.background)
-        .task { if warehouses.isEmpty { await loadWarehouses() } }
+        .task {
+            if management { warehouseLookupFinished = true }
+            else if warehouses.isEmpty { await loadWarehouses() }
+        }
+        .task {
+            if let values = try? await TireAttributesAPI(client: client).list(), !Task.isCancelled {
+                attributes = values
+            }
+        }
+        .task(id: auth.sessionRevision) {
+            guard !selectForQuote, layout == nil else { return }
+            let session = AppSessionIdentity(auth)
+            guard let settings = try? await UsersAPI(client: client).preferences(),
+                  session.isCurrent(auth), !Task.isCancelled, layout == nil, !editingColumns else { return }
+            let saved = columnTable.saved(in: settings)
+            if saved.order != nil || saved.hidden != nil {
+                layout = TableColumns(columnTable, defaults: defaultFields, settings: settings)
+            }
+        }
         .task { if brands.isEmpty { await loadBrands() } }
         .task(id: q.nilIfBlank) { [query = q.nilIfBlank] in
             guard query != committedQuery else { return }
@@ -945,10 +1068,23 @@ struct InventoryListNativeView: View {
                 salePriceError = (error as? LocalizedError)?.errorDescription ?? i18n.t("salePrice.resolveError")
             }
         }
+        .spreadsheetImport(.inventory, enabled: !selectForQuote && !selectingRows) { await reload() }
         .debugLayoutProbe("InventoryScreen")
         .toolbar {
             if !selectForQuote {
                 if selectingRows {
+                    if auth.has("inventory.manage") {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button(role: .destructive) {
+                                let snapshot = SkuDeletionSelection(items: items.filter { selectedSkuIDs.contains($0.id) })
+                                if snapshot.ids == selectedSkuIDs { deletion = snapshot }
+                            } label: {
+                                Label(i18n.shop("Delete selected SKUs", "删除选中的 SKU"), systemImage: "trash")
+                            }
+                            .disabled(selectedSkuIDs.isEmpty || store.scope != currentRequest || store.loading
+                                      || !selectedSkuIDs.isSubset(of: Set(items.map(\.id))))
+                        }
+                    }
                     ToolbarItem(placement: .confirmationAction) {
                         Button {
                             selectingRows = false
@@ -969,9 +1105,30 @@ struct InventoryListNativeView: View {
                     .disabled(store.scope != currentRequest)
             }
         }
+        .navigationDestination(isPresented: $creatingSku) {
+            if auth.has("inventory.manage"), auth.has("pricing.manage") { SkuFormNativeView(editing: nil) }
+        }
+        .sheet(isPresented: $editingColumns) {
+            ColumnEditor(layout ?? TableColumns(columnTable, defaults: defaultFields), client: client) { layout = $0 }
+        }
+        .sheet(item: $photos) { item in
+            SkuImagesManagementSheet(skuId: item.id, skuLabel: item.sku)
+        }
+        .sheet(item: $deletion) { selection in
+            SkuDeletionReview(ids: selection.ids, items: selection.items, client: client) { result in
+                let kept = Set(result.blocked.map(\.id))
+                selectedSkuIDs = kept
+                if kept.isEmpty { selectingRows = false }
+                if let id = navigation.selectedInventoryID, selection.ids.contains(id), !kept.contains(id) {
+                    navigation.clearInventoryItem(ifSelected: id)
+                }
+                Task { await reload() }
+            }
+        }
         .sheet(isPresented: $showingExportOptions) {
             InventoryExportSheet(configuration: exportConfiguration, warehouses: warehouses)
         }
+        .sheet(item: $breakdown) { InventoryBreakdownSheet(snapshot: $0) }
         .onReceive(NotificationCenter.default.publisher(for: .browsingRecordDidChange)) { note in
             guard let change = note.object as? BrowsingRecordChange, change.kind == .inventory else { return }
             if change.deleted {
@@ -1029,8 +1186,8 @@ struct InventoryListNativeView: View {
                 .id("\(id)-\(inventoryDetailRevision)")
         } else {
             BrowsingSelectionPrompt(
-                title: "Select a tire",
-                message: "Choose a SKU to review stock by warehouse, pricing, and product actions.",
+                title: i18n.t("browse.inventory"),
+                message: i18n.t("browse.inventoryHint"),
                 systemImage: "circle.grid.3x3"
             )
         }
@@ -1038,6 +1195,22 @@ struct InventoryListNativeView: View {
 
     private var inventoryActions: some View {
         Group {
+            if !management, auth.has("inventory.manage"), auth.has("pricing.manage") {
+                Button { creatingSku = true } label: {
+                    Label(i18n.t("skuManagement.newSku"), systemImage: "plus.circle")
+                }
+            }
+            if !management {
+                Button { editingColumns = true } label: {
+                    Label(i18n.shop("Customize columns", "自定义列"), systemImage: "rectangle.split.3x1")
+                }
+                subtotalButton
+            }
+            if !management, warehouses.count > 1, auth.has("transfers.manage") {
+                NavigationLink(value: AppRoute.newTransfer) {
+                    Label(i18n.shop("New transfer", "新建调拨"), systemImage: "arrow.left.arrow.right")
+                }
+            }
             if auth.canActOrRequest("inventory.adjust") {
                 NavigationLink {
                     StockAdjustBatchNativeView(
@@ -1064,7 +1237,11 @@ struct InventoryListNativeView: View {
 
     private var inventoryTotal: some View {
         Group {
-            if let summary = store.quoteAvailability {
+            if management {
+                Text(i18n.t(total == 1 ? "inventory.oneSku" : "inventory.skuCount", ["n": total.formatted()]))
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if let summary = store.quoteAvailability {
                 AdaptiveStack {
                     Image(systemName: "shippingbox.fill")
                         .foregroundStyle(Theme.primary)
@@ -1154,6 +1331,17 @@ struct InventoryListNativeView: View {
         .accessibilityElement(children: .combine)
     }
 
+    private var subtotalButton: some View {
+        Button {
+            guard let page = store.latestPage, store.scope == currentRequest else { return }
+            breakdown = InventoryBreakdown(items: items, pageSize: page.pageSize, location: store.scope?.location,
+                                           selected: selectingRows ? selectedSkuIDs : [], matching: store.serverTotals)
+        } label: {
+            Label(i18n.shop("Stock subtotals", "库存小计"), systemImage: "sum")
+        }
+        .disabled(items.isEmpty || store.scope != currentRequest || store.failedPage == 1)
+    }
+
     private var inventorySummaryLayout: AnyLayout {
         textSize.isAccessibilitySize
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: Theme.Space.sm))
@@ -1177,8 +1365,27 @@ struct InventoryListNativeView: View {
                     .foregroundStyle(Theme.danger)
             }
         }
+        if selectingRows, !items.isEmpty {
+            AdaptiveStack {
+                Button(i18n.t("workbook.selectLoaded")) { selectedSkuIDs.formUnion(items.map(\.id)) }
+                if !management { subtotalButton }
+            }
+            .buttonStyle(.borderless)
+            .disabled(store.failedPage == 1)
+            .listRowSeparator(.hidden)
+        }
+
         ForEach(items) { sku in
             skuRow(sku, usesSplitView: usesSplitView, priceRequest: request)
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    if !selectForQuote, auth.has("inventory.manage") {
+                        Button { photos = sku } label: { Label(i18n.t("skuImages.action"), systemImage: "photo") }
+                        .tint(Theme.primary)
+                        NavigationLink(value: AppRoute.skuForm(sku.id)) {
+                            Label(i18n.shop("Edit", "编辑"), systemImage: "pencil")
+                        }
+                    }
+                }
                 .listRowInsets(EdgeInsets(
                     top: Theme.Space.xs,
                     leading: Theme.Space.lg,
@@ -1199,6 +1406,18 @@ struct InventoryListNativeView: View {
     }
 
     @ViewBuilder
+    private func catalogRow(_ sku: TireSku) -> some View {
+        if let layout {
+            CatalogFieldsRow(item: sku, columns: layout.visible, location: selectedLocation.nilIfBlank, attributes: attributes ?? [])
+        } else if management {
+            CatalogFieldsRow(item: sku, columns: [.sku, .size, .brand, .model, .itemCode, .productCode, .priceRetail, .purchasingStatus],
+                             location: nil, attributes: attributes ?? [])
+        } else {
+            InventorySkuRow(sku: sku, location: selectedLocation.nilIfBlank, attributes: attributes ?? [])
+        }
+    }
+
+    @ViewBuilder
     private func skuRow(_ sku: TireSku, usesSplitView: Bool, priceRequest: SalePriceRequest) -> some View {
         if selectForQuote {
             let canAdd = canAddToQuote(sku)
@@ -1207,7 +1426,7 @@ struct InventoryListNativeView: View {
                     sku: sku,
                     location: selectedLocation.nilIfBlank,
                     showsUnitCost: false,
-                    showsAvailableQuantity: true
+                    showsAvailableQuantity: true, attributes: attributes ?? []
                 )
                 Button {
                     Task { await addToQuote(sku) }
@@ -1238,7 +1457,7 @@ struct InventoryListNativeView: View {
                         .font(.title3)
                         .foregroundStyle(selectedSkuIDs.contains(sku.id) ? Theme.primary : Theme.muted)
 
-                    InventorySkuRow(sku: sku, location: selectedLocation.nilIfBlank)
+                    catalogRow(sku)
                 }
                 .contentShape(Rectangle())
             }
@@ -1248,7 +1467,7 @@ struct InventoryListNativeView: View {
             Button {
                 navigation.rememberInventoryItem(sku.id)
             } label: {
-                InventorySkuRow(sku: sku, location: selectedLocation.nilIfBlank)
+                catalogRow(sku)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -1257,7 +1476,7 @@ struct InventoryListNativeView: View {
             NavigationLink {
                 SkuDetailNativeView(sku: sku, initialLocation: selectedLocation.nilIfBlank)
             } label: {
-                InventorySkuRow(sku: sku, location: selectedLocation.nilIfBlank)
+                catalogRow(sku)
             }
         }
     }
@@ -1372,7 +1591,18 @@ struct InventoryListNativeView: View {
                 filterMenu
             }
 
-            warehouseFilter
+            if management {
+                AdaptiveStack {
+                    catalogAction(i18n.shop("Columns", "自定义列"), icon: "rectangle.split.3x1", primary: false) {
+                        editingColumns = true
+                    }
+                    if auth.has("inventory.manage"), auth.has("pricing.manage") {
+                        catalogAction(i18n.t("skuManagement.newSku"), icon: "plus", primary: true) { creatingSku = true }
+                    }
+                }
+            } else {
+                warehouseFilter
+            }
 
             if let activeSummary {
                 BrowsingActiveFilters(summary: activeSummary) {
@@ -1384,6 +1614,22 @@ struct InventoryListNativeView: View {
         .padding(.vertical, Theme.Space.sm)
         .background(Theme.background)
         .overlay(Rectangle().frame(height: 1).foregroundStyle(Theme.border), alignment: .bottom)
+    }
+
+    private func catalogAction(_ title: String, icon: String, primary: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: Theme.Space.sm) {
+                if !textSize.isAccessibilitySize { Image(systemName: icon).accessibilityHidden(true) }
+                Text(title).fixedSize(horizontal: false, vertical: true)
+            }
+            .font(.subheadline.weight(.semibold))
+            .foregroundStyle(primary ? Theme.primaryText : Theme.primary)
+            .padding(.horizontal, Theme.Space.sm)
+            .padding(.vertical, Theme.Space.xs)
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background(primary ? Theme.primary : Theme.primary.opacity(0.12), in: RoundedRectangle(cornerRadius: Theme.Radius.md))
+        }
+        .buttonStyle(.plain)
     }
 
     @ViewBuilder
@@ -1534,26 +1780,34 @@ struct InventoryListNativeView: View {
         }
     }
 
-    private var filterMenu: some View {
-        Menu {
-            Section("Category") {
-                ForEach(TireFilterOptions.categories) { option in
-                    Button {
-                        updateFilter($category, option.value)
-                    } label: {
-                        menuLabel(i18n.t(option.labelKey), selected: category == option.value)
+    private func attributeFilters(_ kind: String, selection: Binding<String>, fallback: [TireFilterOption]) -> some View {
+        Group {
+            if let attributes {
+                Button { selection.wrappedValue = "" } label: {
+                    menuLabel(i18n.t("status.ALL"), selected: selection.wrappedValue.isEmpty)
+                }
+                ForEach(attributes.filter { $0.kind == kind && $0.active }) { item in
+                    Button { selection.wrappedValue = item.value } label: {
+                        menuLabel(item.displayLabel(i18n.language), selected: selection.wrappedValue == item.value)
+                    }
+                }
+            } else {
+                ForEach(fallback) { option in
+                    Button { selection.wrappedValue = option.value } label: {
+                        menuLabel(i18n.t(option.labelKey), selected: selection.wrappedValue == option.value)
                     }
                 }
             }
+        }
+    }
 
+    private var filterMenu: some View {
+        Menu {
+            Section("Category") {
+                attributeFilters("CATEGORY", selection: $category, fallback: TireFilterOptions.categories)
+            }
             Section("Position") {
-                ForEach(TireFilterOptions.positions) { option in
-                    Button {
-                        updateFilter($position, option.value)
-                    } label: {
-                        menuLabel(i18n.t(option.labelKey), selected: position == option.value)
-                    }
-                }
+                attributeFilters("POSITION", selection: $position, fallback: TireFilterOptions.positions)
             }
 
             if !brands.isEmpty {
@@ -1579,7 +1833,7 @@ struct InventoryListNativeView: View {
                     Button {
                         updateSort(option.id)
                     } label: {
-                        menuLabel(option.id == "priceFleet" ? i18n.t("sku.fleetPrice") : option.label, selected: sortBy == option.id)
+                        menuLabel(CatalogField(rawValue: option.id)?.title(i18n) ?? option.label, selected: sortBy == option.id)
                     }
                 }
             }
@@ -1668,7 +1922,7 @@ struct InventoryListNativeView: View {
         brand = ""
         sortBy = ""
         sortOrder = "asc"
-        showZeroStock = false
+        showZeroStock = management
     }
 
     private func availableToAdd(_ sku: TireSku) -> Int {
@@ -1746,7 +2000,14 @@ struct InventoryListNativeView: View {
         defer { loadingWarehouses = false }
 
         do {
-            let active = try await WarehousesAPI(client: client).list(activeOnly: true)
+            let active: [Warehouse]
+            if !didChooseInitialLocation, let firstLoad = store.firstLoad,
+               let combined = try? await firstLoad.prepare(currentRequest) {
+                active = combined
+            } else {
+                guard !Task.isCancelled else { return }
+                active = try await WarehousesAPI(client: client).list(activeOnly: true)
+            }
             guard !Task.isCancelled else { return }
             warehouses = active
             if selectForQuote {
@@ -1766,8 +2027,7 @@ struct InventoryListNativeView: View {
     }
 
     private func defaultInventoryLocation() -> String {
-        warehouses.first(where: { $0.code == "MAIN" })?.code
-            ?? warehouses.first(where: \.isDefault)?.code
+        warehouses.first(where: \.isDefault)?.code
             ?? warehouses.first?.code
             ?? ""
     }
@@ -1812,6 +2072,7 @@ private struct InventorySkuRow: View {
     var location: String? = nil
     var showsUnitCost = true
     var showsAvailableQuantity = false
+    var attributes: [TireAttribute] = []
 
     @EnvironmentObject private var i18n: I18nStore
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -1857,6 +2118,14 @@ private struct InventorySkuRow: View {
             return Theme.danger
         }
         return Theme.success
+    }
+
+    private var classification: String {
+        let category = attributes.first { $0.kind == "CATEGORY" && $0.value == sku.category }?.displayLabel(i18n.language)
+            ?? InventoryLabels.label(sku.category, in: TireFilterOptions.categories, using: i18n)
+        let position = attributes.first { $0.kind == "POSITION" && $0.value == sku.position }?.displayLabel(i18n.language)
+            ?? InventoryLabels.label(sku.position, in: TireFilterOptions.positions, using: i18n)
+        return [category, position, sku.segment?.nilIfBlank, sku.loadIndex?.nilIfBlank].compactMap { $0 }.joined(separator: " · ")
     }
 
     private var quantityLabel: String {
@@ -1943,6 +2212,12 @@ private struct InventorySkuRow: View {
                 stockBadge
             }
 
+            if sku.purchasingStatus == "STOPPED" {
+                Label(i18n.shop("Purchasing stopped", "已停止采购"), systemImage: "pause.circle.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Theme.warning)
+            }
+
             ViewThatFits(in: .horizontal) {
                 Text("\(sku.size) · \(sku.sku)")
                 VStack(alignment: .leading, spacing: 2) {
@@ -1954,7 +2229,7 @@ private struct InventorySkuRow: View {
             .foregroundStyle(Theme.text)
             .fixedSize(horizontal: false, vertical: true)
 
-            Text("\(InventoryLabels.label(sku.category, in: TireFilterOptions.categories, using: i18n)) · \(InventoryLabels.label(sku.position, in: TireFilterOptions.positions, using: i18n))")
+            Text(classification)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(Theme.muted)
 
@@ -1987,8 +2262,12 @@ private struct InventorySkuRow: View {
 }
 
 struct SkuManagementNativeView: View {
+    @EnvironmentObject private var i18n: I18nStore
+    @Environment(\.dynamicTypeSize) private var textSize
+
     var body: some View {
-        InventoryListNativeView()
+        InventoryListNativeView(management: true)
+            .navigationTitle(textSize.isAccessibilitySize ? i18n.shop("SKUs", "商品管理") : i18n.t("nav.skuManagement"))
     }
 }
 
@@ -1997,75 +2276,40 @@ private struct SalesSortOption: Identifiable {
     let label: String
 }
 
-private enum SalesDateRange: String, CaseIterable, Identifiable {
-    case all
-    case today
-    case yesterday
-    case threeDays = "3days"
-    case week
-    case month
-    case year
-    case custom
+enum SalesDateRange: String, CaseIterable, Identifiable {
+    case all, today, yesterday, threeDays = "3days", weekToDate, monthToDate, year, week, month, custom
 
     var id: String { rawValue }
-
     var followsCalendarDay: Bool { self != .all && self != .custom }
 
-    /// The quick time-range chips on the sales list, matching the mobile app's
-    /// All / Today / 7 days / 30 days presets.
-    static let chipRanges: [SalesDateRange] = [.all, .today, .week, .month]
-
-    var label: String {
+    @MainActor func label(_ i18n: I18nStore) -> String {
         switch self {
-        case .all: return "All dates"
-        case .today: return "Today"
-        case .yesterday: return "Yesterday"
-        case .threeDays: return "Last 3 days"
-        case .week: return "7 days"
-        case .month: return "30 days"
-        case .year: return "This year"
-        case .custom: return "Custom range"
+        case .weekToDate: return i18n.shop("This week", "本周")
+        case .monthToDate: return i18n.shop("This month", "本月")
+        default: return i18n.t("salesList.range.\(rawValue)")
         }
     }
 
-    private static let isoFormatter = ISO8601DateFormatter()
-
-    func params() -> (from: String?, to: String?) {
-        guard self != .all else { return (nil, nil) }
-
-        let calendar = ShopClock.calendar
-        let now = Date()
-        let startToday = calendar.startOfDay(for: now)
-        let startTomorrow = calendar.date(byAdding: .day, value: 1, to: startToday) ?? startToday
-
-        func iso(_ date: Date) -> String {
-            Self.isoFormatter.string(from: date)
-        }
-
+    // Like the web UI, "This week" begins Sunday in the shop's time zone.
+    // Keep the native rolling 7-day and 30-day choices separately.
+    func params(now: Date = Date(), timeZone: TimeZone = ShopClock.timeZone) -> (from: String?, to: String?) {
+        let calendar = ShopClock.calendar(in: timeZone)
+        let today = calendar.startOfDay(for: now)
+        let days: Int
         switch self {
-        case .all, .custom:
-            return (nil, nil)
-        case .today:
-            return (iso(startToday), iso(startTomorrow))
-        case .yesterday:
-            let startYesterday = calendar.date(byAdding: .day, value: -1, to: startToday) ?? startToday
-            return (iso(startYesterday), iso(startToday))
-        case .threeDays:
-            let start = calendar.date(byAdding: .day, value: -2, to: startToday) ?? startToday
-            return (iso(start), iso(startTomorrow))
-        case .week:
-            // Rolling 7 days, matching the mobile sales list chips.
-            let start = calendar.date(byAdding: .day, value: -6, to: startToday) ?? startToday
-            return (iso(start), iso(startTomorrow))
-        case .month:
-            // Rolling 30 days, matching the mobile sales list chips.
-            let start = calendar.date(byAdding: .day, value: -29, to: startToday) ?? startToday
-            return (iso(start), iso(startTomorrow))
-        case .year:
-            let components = calendar.dateComponents([.year], from: now)
-            let start = calendar.date(from: components) ?? startToday
-            return (iso(start), iso(startTomorrow))
+        case .all, .custom: return (nil, nil)
+        case .today: days = 0
+        case .yesterday: days = 1
+        case .threeDays: days = 2
+        case .weekToDate: days = calendar.component(.weekday, from: today) - 1
+        case .monthToDate: days = calendar.component(.day, from: today) - 1
+        case .year: days = (calendar.ordinality(of: .day, in: .year, for: today) ?? 1) - 1
+        case .week: days = 6
+        case .month: days = 29
         }
+        let start = calendar.date(byAdding: .day, value: -days, to: today) ?? today
+        let window = SalesDateWindow(from: start, to: self == .yesterday ? start : today, timeZone: timeZone)
+        return (window.from, window.to)
     }
 }
 
@@ -2786,13 +3030,19 @@ private struct BestSellersSummaryFooter: View {
 }
 
 struct SalesListNativeView: View {
+    @EnvironmentObject private var auth: AuthStore
     @EnvironmentObject private var i18n: I18nStore
     @EnvironmentObject private var navigation: AppNavigationModel
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.scrollListControls) private var scrollControls
 
+    @EnvironmentObject private var presentation: ScenePresentationContext
+    @State private var selecting = false
+    @State private var selection = SalesSelection()
+    @State private var previewCustomer: CustomerSummary?
+    @State private var printSale: SaleListItem?
+    @State private var expandedRows = false
     private let pageSize = 50
 
     @State private var selectedView: SalesViewTab
@@ -2845,7 +3095,9 @@ struct SalesListNativeView: View {
     @State private var scrollSaleID: String?
     @State private var saleDetailRevision = 0
 
-    init(showBestSellers: Bool = false, initialBestSellerMonths: Int = 3, initialBestSellerWarehouse: String? = nil) {
+    init(showBestSellers: Bool = false, initialBestSellerMonths: Int = 3, initialBestSellerWarehouse: String? = nil,
+         initialStatus: DashboardSaleStatus? = nil) {
+        _status = State(initialValue: initialStatus?.rawValue ?? "")
         _selectedView = State(initialValue: showBestSellers ? .bestSellers : .sales)
         self.initialBestSellerMonths = initialBestSellerMonths
         self.initialBestSellerWarehouse = initialBestSellerWarehouse
@@ -2874,7 +3126,7 @@ struct SalesListNativeView: View {
         if range == .custom {
             parts.append("\(dateParams.from ?? "") – \(dateParams.to ?? "")")
         } else if range != .all {
-            parts.append(range.label)
+            parts.append(range.label(i18n))
         }
         if !sortBy.isEmpty { parts.append("\(SalesLabels.sort(sortBy)) \(sortOrder.uppercased())") }
         return parts.isEmpty ? nil : parts.joined(separator: " - ")
@@ -2884,7 +3136,8 @@ struct SalesListNativeView: View {
         SalesExportRequest(
             q: q.nilIfBlank, status: status.nilIfBlank, fulfillment: fulfillment,
             paymentMethodIds: paymentMethodIds.sorted(), from: dateParams.from, to: dateParams.to,
-            sortBy: sortBy.nilIfBlank, sortOrder: sortBy.isEmpty ? nil : sortOrder
+            sortBy: sortBy.nilIfBlank, sortOrder: sortBy.isEmpty ? nil : sortOrder,
+            ids: selecting ? selection.ids : nil
         )
     }
 
@@ -2900,25 +3153,13 @@ struct SalesListNativeView: View {
             if selectedView == .bestSellers {
                 BestSellersNativeView(initialMonths: initialBestSellerMonths, initialWarehouse: initialBestSellerWarehouse)
             } else {
-                GeometryReader { proxy in
-                    let usesSplit = BrowsingWorkspaceLayout.usesSplitView(
-                        width: proxy.size.width,
-                        horizontalSizeClass: horizontalSizeClass,
-                        textSize: textSize
-                    )
-
-                    Group {
-                        if usesSplit {
-                            BrowsingWorkspaceColumns(width: proxy.size.width) {
-                                salesListPane(usesSplitView: true)
-                            } detail: {
-                                selectedSaleDetail
-                            }
-                        } else {
-                            salesListPane(usesSplitView: false)
-                        }
-                    }
-                    .frame(width: proxy.size.width, height: proxy.size.height)
+                BrowsingWorkspaceColumns(
+                    selectionID: navigation.selectedSaleID,
+                    clearSelection: navigation.clearSale(ifSelected:)
+                ) { usesSplit in
+                    salesListPane(usesSplitView: usesSplit)
+                } detail: {
+                    selectedSaleDetail
                 }
             }
         }
@@ -2969,12 +3210,23 @@ struct SalesListNativeView: View {
         .onDisappear {
             searchTask?.cancel()
         }
+        .sheet(item: $previewCustomer) { customer in SalesCustomerPreview(customer: customer) }
+        .task(id: printSale?.id) {
+            if let printSale { await printInvoice(printSale) }
+        }
+        .onChange(of: AppSessionIdentity(auth)) {
+            stopSelecting()
+            previewCustomer = nil
+            printSale = nil
+            exportFile = nil
+        }
         .sheet(isPresented: $showingCustomDates) { customDatesSheet }
         .sheet(item: $exportFile) { file in
             InventoryExportShareSheet(url: file.url)
         }
         .onReceive(NotificationCenter.default.publisher(for: .browsingRecordDidChange)) { note in
             guard let change = note.object as? BrowsingRecordChange, change.kind == .sale else { return }
+            if selection.contains(change.id) { stopSelecting() }
             if change.deleted {
                 navigation.clearSale(ifSelected: change.id)
             } else if navigation.selectedSaleID == change.id {
@@ -3023,8 +3275,8 @@ struct SalesListNativeView: View {
                 .id("\(id)-\(saleDetailRevision)")
         } else {
             BrowsingSelectionPrompt(
-                title: "Select a sale",
-                message: "Choose a sale to review its lines, invoice, payments, and actions.",
+                title: i18n.t("browse.sale"),
+                message: i18n.t("browse.saleHint"),
                 systemImage: "creditcard"
             )
         }
@@ -3045,24 +3297,31 @@ struct SalesListNativeView: View {
             }
         }
         ForEach(items) { sale in
-            if usesSplitView {
-                Button {
-                    navigation.rememberSale(sale.id)
-                } label: {
-                    saleRow(sale)
-                        .contentShape(Rectangle())
+            if selecting {
+                Button { selection.toggle(sale) } label: {
+                    HStack {
+                        Image(systemName: selection.contains(sale.id) ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(Theme.primary).accessibilityHidden(true)
+                        saleRow(sale)
+                    }.contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .listRowBackground(
-                    navigation.selectedSaleID == sale.id
-                        ? Theme.primary.opacity(0.12)
-                        : Theme.background
-                )
-                .accessibilityAddTraits(navigation.selectedSaleID == sale.id ? .isSelected : [])
+                .accessibilityAddTraits(selection.contains(sale.id) ? .isSelected : [])
             } else {
-                NavigationLink(value: AppRoute.saleDetail(sale.id)) {
-                    saleRow(sale)
+                Group {
+                    if usesSplitView {
+                        Button { navigation.rememberSale(sale.id) } label: {
+                            saleRow(sale).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .listRowBackground(navigation.selectedSaleID == sale.id ? Theme.primary.opacity(0.12) : Theme.background)
+                        .accessibilityAddTraits(navigation.selectedSaleID == sale.id ? .isSelected : [])
+                    } else {
+                        NavigationLink(value: AppRoute.saleDetail(sale.id)) { saleRow(sale) }
+                    }
                 }
+                .contextMenu { saleActions(sale) }
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) { saleActions(sale) }
             }
         }
 
@@ -3099,10 +3358,37 @@ struct SalesListNativeView: View {
         }
     }
 
+    @ViewBuilder private func saleActions(_ sale: SaleListItem) -> some View {
+        if auth.has("customers.view") {
+            Button { previewCustomer = sale.customer } label: {
+                Label(i18n.t("saleDetail.customer"), systemImage: "person.crop.circle")
+            }.tint(Theme.primary)
+        }
+        if sale.invoice != nil {
+            Button { printSale = sale } label: {
+                Label(i18n.t("salesList.print"), systemImage: "printer")
+            }.disabled(printSale != nil)
+        }
+    }
+
+    private func printInvoice(_ sale: SaleListItem) async {
+        guard let invoice = sale.invoice, auth.has("sales.view") else { return }
+        let session = AppSessionIdentity(auth)
+        defer { if printSale?.id == sale.id { printSale = nil } }
+        exportError = nil
+        do {
+            let url = try await InvoicesAPI().downloadPDF(invoice: invoice, saleRef: sale.ref)
+            guard session.isCurrent(auth), auth.has("sales.view"), !Task.isCancelled else { return }
+            DocumentPrinter.print(url: url, jobName: invoiceLabel(sale), from: presentation.topViewController)
+        } catch {
+            if session.isCurrent(auth), !Task.isCancelled { exportError = error.localizedDescription }
+        }
+    }
+
     private func saleRow(_ sale: SaleListItem) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
             AdaptiveStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
-                Text(invoiceLabel(sale))
+                Text(invoiceLabel(sale) + (sale.channel == "ONLINE" ? " · " + i18n.t("salesList.online") : ""))
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(Theme.text)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -3112,14 +3398,30 @@ struct SalesListNativeView: View {
             }
 
             AdaptiveStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
-                Text(sale.customer.name)
+                Text(sale.customer.company?.nilIfBlank ?? sale.customer.name)
                     .font(.body.weight(.semibold))
                     .foregroundStyle(Theme.text)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Text(AppFormat.money(sale.total))
+                Text(AppFormat.money(sale.chargedTotal ?? sale.total))
                     .font(.subheadline.weight(.bold).monospacedDigit())
                     .foregroundStyle(Theme.text)
                     .layoutPriority(1)
+            }
+
+            if let fee = sale.surchargeTotal, (Double(fee) ?? 0) > 0 {
+                Text(i18n.t("salesList.inclFee", ["fee": fee]))
+                    .font(.caption).foregroundStyle(Theme.muted)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            if expandedRows {
+                if let sample = sale.sampleDescription?.nilIfBlank {
+                    Text(sample + (sale.extraLineCount > 0 ? " " + i18n.t("salesList.moreLines", ["n": sale.extraLineCount]) : ""))
+                        .font(.subheadline).foregroundStyle(Theme.muted)
+                }
+                AdaptiveStack {
+                    Text(i18n.t("salesList.col.tax") + " " + AppFormat.money(sale.taxAmount))
+                    Text(i18n.t("salesList.col.grossProfit") + " " + AppFormat.money(sale.grossProfit))
+                }.font(.caption.monospacedDigit())
             }
 
             AdaptiveStack {
@@ -3161,8 +3463,7 @@ struct SalesListNativeView: View {
     }
 
     private func displayedPaymentMethods(_ sale: SaleListItem) -> [String] {
-        guard (Double(sale.invoice?.paidTotal ?? "") ?? 0) > 0 else { return [] }
-        return sale.paymentMethods
+        sale.paymentMethods
     }
 
     private var salesHeader: some View {
@@ -3170,12 +3471,35 @@ struct SalesListNativeView: View {
             HStack(spacing: Theme.Space.sm) {
                 searchBar
                 filterMenu
+                Button {
+                    if selecting { stopSelecting() } else { selecting = true }
+                } label: {
+                    Image(systemName: selecting ? "xmark.circle.fill" : "checklist")
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .accessibilityLabel(selecting ? i18n.t("common.cancel") : i18n.shop("Select sales", "选择销售单"))
+            }
+            if selecting {
+                AdaptiveStack {
+                    Text(i18n.t("selection.nSelected", ["n": selection.count]))
+                        .fontWeight(.semibold)
+                    Button(i18n.t("workbook.selectLoaded")) { selection.select(items) }
+                    Button(i18n.t("selection.clear")) { selection = SalesSelection() }
+                        .disabled(selection.count == 0)
+                }
+                .font(.subheadline)
+                if selection.count > 0 && !exportRequest.canExport(lines: true) {
+                    InlineErrorText(message: i18n.t("workbook.smallerSelection"))
+                }
             }
 
             HStack(spacing: Theme.Space.sm) {
                 fulfillmentChips
-                Button {
-                    Task { await exportSales() }
+                if printSale != nil { ProgressView() }
+                Menu {
+                    if selecting { Text(i18n.t("salesList.totalSelected", ["n": selection.count])) }
+                    Button(i18n.t("sales.exportSummary")) { Task { await exportSales() } }
+                    Button(i18n.t("sales.exportLines")) { Task { await exportSales(lines: true) } }
                 } label: {
                     if exporting {
                         ProgressView()
@@ -3184,7 +3508,8 @@ struct SalesListNativeView: View {
                     }
                 }
                 .frame(minWidth: 44, minHeight: 44)
-                .disabled(exporting || loading || !hasLoaded)
+                .disabled(exporting || loading || !hasLoaded || auth.user?.isDemo == true ||
+                          (selecting && !exportRequest.canExport(lines: true)))
                 .accessibilityLabel(i18n.t("common.export"))
             }
 
@@ -3204,30 +3529,9 @@ struct SalesListNativeView: View {
         .overlay(Rectangle().frame(height: 1).foregroundStyle(Theme.border), alignment: .bottom)
     }
 
-    private var rangeChips: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: Theme.Space.xs) {
-                ForEach(SalesDateRange.chipRanges) { option in
-                    let active = range == option
-                    Button {
-                        updateRange(option)
-                    } label: {
-                        Text(i18n.t("sales.range.\(option.rawValue)"))
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, Theme.Space.md)
-                            .padding(.vertical, 6)
-                            .background(active ? Theme.primary : Theme.card)
-                            .foregroundStyle(active ? Theme.primaryText : Theme.text)
-                            .clipShape(Capsule())
-                            .overlay(
-                                Capsule().stroke(active ? Theme.primary : Theme.border)
-                            )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.vertical, 2)
-        }
+    private func stopSelecting() {
+        selecting = false
+        selection = SalesSelection()
     }
 
     private var fulfillmentChips: some View {
@@ -3314,6 +3618,7 @@ struct SalesListNativeView: View {
 
     private var filterMenu: some View {
         Menu {
+            Toggle(i18n.shop("Show tire, tax and profit details", "显示轮胎、税额和毛利"), isOn: $expandedRows)
             Menu(i18n.t("salesList.paymentMethods")) {
                 ForEach(paymentMethods) { method in
                     Button {
@@ -3353,7 +3658,7 @@ struct SalesListNativeView: View {
                     Button {
                         updateRange(option)
                     } label: {
-                        menuLabel(option.label, selected: range == option)
+                        menuLabel(option.label(i18n), selected: range == option)
                     }
                 }
             }
@@ -3405,18 +3710,22 @@ struct SalesListNativeView: View {
         }
     }
 
-    private func summaryFooter(_ summary: SalesSummary) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
+    private func summaryFooter(_ allSales: SalesSummary) -> some View {
+        let summary = selection.summary ?? allSales
+        return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: Theme.Space.sm) {
-                summaryPill(title: "Sales", value: "\(summary.count)")
-                summaryPill(title: "Tires", value: "\(summary.tireQty)")
-                summaryPill(title: "Tax", value: AppFormat.money(summary.taxAmount))
+                summaryPill(title: selection.count > 0 ? i18n.shop("Selected", "已选") : i18n.t("salesList.title"), value: "\(summary.count)")
+                summaryPill(title: i18n.t("salesList.col.tiresSold"), value: "\(summary.tireQty)")
+                summaryPill(title: i18n.t("salesList.col.tax"), value: AppFormat.money(summary.taxAmount))
                 summaryPill(
-                    title: "Gross profit",
+                    title: i18n.t("salesList.col.grossProfit"),
                     value: AppFormat.money(summary.grossProfit),
                     valueColor: (Double(summary.grossProfit) ?? 0) < 0 ? Theme.danger : Theme.success
                 )
-                summaryPill(title: "Total", value: AppFormat.money(summary.total))
+                summaryPill(title: i18n.t("salesList.col.total"), value: AppFormat.money(summary.chargedTotal ?? summary.total))
+                if let fee = summary.surchargeTotal, (Double(fee) ?? 0) > 0 {
+                    summaryPill(title: i18n.shop("Included card fees", "含刷卡费"), value: AppFormat.money(fee))
+                }
             }
             .padding(.horizontal, Theme.Space.lg)
             .padding(.vertical, Theme.Space.sm)
@@ -3487,13 +3796,13 @@ struct SalesListNativeView: View {
         if value.isEmpty {
             sortOrder = "asc"
         }
-        reloadForChangedFilters()
+        reloadForChangedFilters(keepSelection: true)
     }
 
     private func updateSortOrder(_ value: String) {
         guard sortOrder != value else { return }
         sortOrder = value
-        reloadForChangedFilters()
+        reloadForChangedFilters(keepSelection: true)
     }
 
     private func resetFilters(includeSearch: Bool) {
@@ -3513,7 +3822,8 @@ struct SalesListNativeView: View {
     /// A different filter starts a new result set. Clear the old totals and
     /// cursor immediately so a failed request cannot show unrelated sales or
     /// append a page from the previously selected fulfillment/payment methods.
-    private func invalidateFilteredResults() {
+    private func invalidateFilteredResults(keepSelection: Bool = false) {
+        if !keepSelection { stopSelecting() }
         loadRequestID = UUID()
         appendRequestID = UUID()
         loadingMore = false
@@ -3528,9 +3838,9 @@ struct SalesListNativeView: View {
         hasLoaded = false
     }
 
-    private func reloadForChangedFilters() {
+    private func reloadForChangedFilters(keepSelection: Bool = false) {
         searchTask?.cancel()
-        invalidateFilteredResults()
+        invalidateFilteredResults(keepSelection: keepSelection)
         Task { await load() }
     }
 
@@ -3561,19 +3871,24 @@ struct SalesListNativeView: View {
     }
 
     @MainActor
-    private func exportSales() async {
-        guard !exporting else { return }
+    private func exportSales(lines: Bool = false) async {
+        guard !exporting, auth.has("sales.view"), auth.user?.isDemo != true else { return }
+        let identity = AppSessionIdentity(auth)
         let requested = exportRequest
+        guard requested.canExport(lines: lines) else {
+            exportError = i18n.t("workbook.smallerSelection")
+            return
+        }
         exporting = true
         exportError = nil
         defer { exporting = false }
         do {
-            let url = try await SalesAPI().export(requested)
+            let url = try await SalesAPI().export(requested, lines: lines)
             let file = InventoryExportFile(url: url)
-            guard requested == exportRequest, !Task.isCancelled else { return }
+            guard identity.isCurrent(auth), auth.user?.isDemo != true, requested == exportRequest, !Task.isCancelled else { return }
             exportFile = file
         } catch {
-            guard requested == exportRequest, !Task.isCancelled else { return }
+            guard identity.isCurrent(auth), auth.user?.isDemo != true, requested == exportRequest, !Task.isCancelled else { return }
             exportError = (error as? LocalizedError)?.errorDescription ?? i18n.t("inventory.exportFailedBody")
         }
     }
@@ -3588,6 +3903,7 @@ struct SalesListNativeView: View {
         if range.followsCalendarDay {
             let today = ShopClock.calendar.startOfDay(for: Date())
             if dateParamsDay != today {
+                if dateParamsDay != nil { stopSelecting() }
                 dateParams = range.params()
                 dateParamsDay = today
             }
@@ -3622,6 +3938,7 @@ struct SalesListNativeView: View {
             )
             guard loadRequestID == requestID else { return }
             items = response.items
+            selection.refresh(response.items, complete: response.items.count < pageSize)
             summary = response.summary
             hasMore = response.items.count >= pageSize
             nextPage = response.page + 1
@@ -3685,6 +4002,7 @@ struct SalesListNativeView: View {
             let newItems = response.items.filter { seen.insert($0.id).inserted }
             items.append(contentsOf: newItems)
             hasMore = response.items.count >= pageSize
+            selection.refresh(hasMore ? newItems : items, complete: !hasMore)
             nextPage = response.page + 1
             nextCursor = response.items.last.map { SalesCursor(before: $0.createdAt, beforeId: $0.id) }
         } catch {
@@ -3698,8 +4016,6 @@ struct CustomersListNativeView: View {
     @EnvironmentObject private var auth: AuthStore
     @EnvironmentObject private var i18n: I18nStore
     @EnvironmentObject private var navigation: AppNavigationModel
-    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.dynamicTypeSize) private var textSize
 
     @State private var q = ""
     @StateObject private var customerPages = PagedListStore<Customer, String> { query, page, size in
@@ -3716,25 +4032,13 @@ struct CustomersListNativeView: View {
     }
 
     var body: some View {
-        GeometryReader { proxy in
-            let usesSplit = BrowsingWorkspaceLayout.usesSplitView(
-                width: proxy.size.width,
-                horizontalSizeClass: horizontalSizeClass,
-                textSize: textSize
-            )
-
-            Group {
-                if usesSplit {
-                    BrowsingWorkspaceColumns(width: proxy.size.width) {
-                        customerListPane(usesSplitView: true)
-                    } detail: {
-                        selectedCustomerDetail
-                    }
-                } else {
-                    customerListPane(usesSplitView: false)
-                }
-            }
-            .frame(width: proxy.size.width, height: proxy.size.height)
+        BrowsingWorkspaceColumns(
+            selectionID: navigation.selectedCustomerID,
+            clearSelection: navigation.clearCustomer(ifSelected:)
+        ) { usesSplit in
+            customerListPane(usesSplitView: usesSplit)
+        } detail: {
+            selectedCustomerDetail
         }
         .toolbar {
             if auth.has("customers.analytics.view") {
@@ -3753,6 +4057,13 @@ struct CustomersListNativeView: View {
                 }
             }
         }
+        .spreadsheetImport(.customers) { await load() }
+        .recordWorkbookExport(.customers, rows: customerPages.scope == q.trimmingCharacters(in: .whitespacesAndNewlines)
+            ? customers.map {
+                ExportRow(id: $0.id, title: $0.company?.nilIfBlank ?? $0.name,
+                          subtitle: [$0.company == nil ? nil : $0.name, AppFormat.phone($0.phone), $0.email]
+                            .compactMap { $0?.nilIfBlank }.joined(separator: " · "))
+            } : [])
         .task(id: q) {
             await customerPages.reload(scope: q.trimmingCharacters(in: .whitespacesAndNewlines), debounce: !q.isEmpty)
         }
@@ -3767,7 +4078,7 @@ struct CustomersListNativeView: View {
 
     private func customerListPane(usesSplitView: Bool) -> some View {
         AdaptiveFilterList(onRefresh: { await load() }) {
-            BrowsingSearchField(prompt: "Search name, company, phone…", query: $q)
+            BrowsingSearchField(prompt: i18n.t("customers.search"), query: $q)
                 .padding(.horizontal, Theme.Space.lg)
                 .padding(.vertical, Theme.Space.sm)
         } rows: {
@@ -3836,8 +4147,8 @@ struct CustomersListNativeView: View {
                 .id(id)
         } else {
             BrowsingSelectionPrompt(
-                title: "Select a customer",
-                message: "Choose a customer to review profile, account, sales, and relationship history.",
+                title: i18n.t("browse.customer"),
+                message: i18n.t("browse.customerHint"),
                 systemImage: "person.crop.circle"
             )
         }
@@ -4022,6 +4333,9 @@ struct ReturnsListNativeView: View {
             }
         }
         .background(Theme.background)
+        .onReceive(NotificationCenter.default.publisher(for: .returnDraftDidChange)) { _ in
+            Task { await load() }
+        }
         .task(id: status) {
             await load()
         }
@@ -4047,11 +4361,14 @@ struct ReturnsListNativeView: View {
 
     private func returnSubtitle(_ record: ReturnRecord) -> String {
         let customer = record.sale?.customer?.company ?? record.sale?.customer?.name ?? "Unknown customer"
-        return [
-            ReturnLabels.status(record.status),
-            customer,
-            AppFormat.dateTime(record.createdAt)
-        ].joined(separator: " - ")
+        var parts = [ReturnLabels.status(record.status), customer]
+        if let reference = record.sale?.ref { parts.append(reference) }
+        parts.append(ReturnLabels.refundMethod(record.refundMethod, paymentMethod: record.paymentMethod))
+        if let delivery = record.deliveryFeeRefund, (Double(delivery) ?? 0) > 0 {
+            parts.append(i18n.plan("Delivery", "运费") + " " + AppFormat.money(delivery))
+        }
+        parts.append(AppFormat.dateTime(record.createdAt))
+        return parts.joined(separator: " · ")
     }
 
     @MainActor
@@ -4061,6 +4378,10 @@ struct ReturnsListNativeView: View {
 }
 
 struct ReturnDetailNativeView: View {
+    @EnvironmentObject private var i18n: I18nStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var draftBusy = false
+    @State private var loadToken = UUID()
     @EnvironmentObject private var auth: AuthStore
 
     let id: String
@@ -4073,12 +4394,14 @@ struct ReturnDetailNativeView: View {
     @State private var voiding = false
 
     private var canVoid: Bool {
-        auth.has("returns.void") && record?.status == "POSTED"
+        auth.has("returns.view") && auth.has("returns.void") && auth.user?.isDemo != true && record?.status == "POSTED"
     }
 
     var body: some View {
         Group {
-            if loading && record == nil {
+            if !auth.has("returns.view") {
+                ContentUnavailableView(i18n.plan("Access required", "无访问权限"), systemImage: "lock")
+            } else if loading && record == nil {
                 LoadingView(label: "Loading...")
             } else if let record {
                 content(record)
@@ -4101,7 +4424,7 @@ struct ReturnDetailNativeView: View {
                             Label("Void", systemImage: "xmark.circle")
                         }
                     }
-                    .disabled(voiding)
+                    .disabled(voiding || loading || draftBusy)
                 }
             }
         }
@@ -4116,8 +4439,10 @@ struct ReturnDetailNativeView: View {
         } message: {
             Text("This reverses a posted return and its accounting entries.")
         }
-        .task {
-            if record == nil { await load() }
+        .task(id: AppSessionIdentity(auth)) {
+            record = nil
+            errorMessage = nil
+            await load()
         }
     }
 
@@ -4161,9 +4486,22 @@ struct ReturnDetailNativeView: View {
                 }
             }
 
+            if record.status == "DRAFT", auth.user?.isDemo != true, auth.has("returns.post") || auth.has("returns.void") {
+                ReturnDraftActions(record: record, busy: $draftBusy) { updated in
+                    guard updated.id == id else { return }
+                    loadToken = UUID()
+                    self.record = updated
+                    errorMessage = nil
+                } onDeleted: { dismiss() }
+                .disabled(loading || voiding)
+            }
+
             Section("Refund") {
                 RowLine(title: "Subtotal", trailing: AppFormat.money(record.refundSubtotal))
                 RowLine(title: "Tax", trailing: AppFormat.money(record.refundTax))
+                if let delivery = record.deliveryFeeRefund {
+                    RowLine(title: i18n.plan("Delivery fee refund", "配送费退款"), trailing: AppFormat.money(delivery))
+                }
                 RowLine(title: "Restocking fee", trailing: AppFormat.money(record.restockingFee))
                 RowLine(title: "Total", trailing: AppFormat.money(record.refundTotal))
                 RowLine(title: "Method", subtitle: ReturnLabels.refundMethod(record.refundMethod, paymentMethod: record.paymentMethod))
@@ -4209,52 +4547,133 @@ struct ReturnDetailNativeView: View {
 
     @MainActor
     private func load() async {
+        guard auth.has("returns.view"), !draftBusy, !voiding else { return }
+        let session = AppSessionIdentity(auth)
+        let token = UUID()
+        loadToken = token
         loading = true
         errorMessage = nil
+        defer { if loadToken == token { loading = false } }
         do {
-            record = try await ReturnsAPI().get(id: id)
+            let result: ReturnRecord = try await APIClient.shared.request("/returns", pathSegments: [id], cachePolicy: .reloadIgnoringLocalCacheData)
+            guard loadToken == token, !Task.isCancelled, session.isCurrent(auth), auth.has("returns.view") else { return }
+            guard result.id == id else { throw URLError(.badServerResponse) }
+            record = result
         } catch {
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not load return."
+            if loadToken == token, session.isCurrent(auth), !Task.isCancelled { errorMessage = error.localizedDescription }
         }
-        loading = false
     }
 
     @MainActor
     private func voidReturn() async {
-        guard record?.status == "POSTED" else { return }
+        guard canVoid, !draftBusy, !loading, !voiding else { return }
+        let session = AppSessionIdentity(auth)
         voiding = true
         errorMessage = nil
+        defer { voiding = false }
         do {
-            record = try await ReturnsAPI().void(id: id, reason: voidReason.nilIfBlank)
+            let result = try await ReturnsAPI().void(id: id, reason: voidReason.nilIfBlank)
+            guard session.isCurrent(auth), auth.has("returns.view"), result.id == id else { return }
+            record = result
             voidReason = ""
+            NotificationCenter.default.post(name: .returnDraftDidChange, object: nil)
         } catch {
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not void return."
+            if session.isCurrent(auth) { errorMessage = error.localizedDescription }
         }
-        voiding = false
     }
 }
 
 struct InventoryCountsListNativeView: View {
     @EnvironmentObject private var i18n: I18nStore
+    @EnvironmentObject private var auth: AuthStore
+    @State private var filter = ""
+    @State private var page = 1
+    @State private var size = 25
+    @State private var data: Paged<InventoryCountListItem>?
+    @State private var generation = UUID()
+    @State private var revision = UUID()
+    @State private var loading = false
+    @State private var failure: String?
+
+    private struct Query: Equatable {
+        let session: AppSessionIdentity
+        let revision: UUID
+        let status: String
+        let page, size: Int
+    }
+
+    private var query: Query {
+        Query(session: AppSessionIdentity(auth), revision: revision, status: filter, page: page, size: size)
+    }
 
     var body: some View {
-        AsyncContentView(load: { try await InventoryCountsAPI().list(pageSize: 50) }) { page in
-            List(page.items) { count in
-                NavigationLink(value: AppRoute.inventoryCountDetail(count.id)) {
-                    RowLine(
-                        title: count.ref ?? "Inventory count",
-                        subtitle: "\(count.status) - \(count.location)",
-                        trailing: "\(count.count.lines) lines"
-                    )
+        List {
+            Section {
+                if auth.has("inventory.count.manage") && auth.user?.isDemo != true {
+                    NavigationLink(value: AppRoute.newInventoryCount) {
+                        Label(i18n.t("inventoryCount.newCount"), systemImage: "plus.circle")
+                    }
+                }
+                Picker(i18n.plan("Status", "状态"), selection: Binding(get: { filter }, set: { filter = $0; page = 1 })) {
+                    ForEach(["", "OPEN", "POSTED", "VOIDED"], id: \.self) { Text(label($0)).tag($0) }
+                }
+                Picker(i18n.plan("Per page", "每页条数"), selection: Binding(get: { size }, set: { size = $0; page = 1 })) {
+                    ForEach([25, 50, 100], id: \.self) { Text(String($0)).tag($0) }
                 }
             }
-            .listStyle(.plain)
-            .overlay {
-                if page.items.isEmpty {
-                    EmptyStateView(text: i18n.t("inventoryCount.empty"))
-                        .allowsHitTesting(false)
+            if loading { ProgressView() }
+            if let failure {
+                InlineErrorText(message: failure)
+                Button(i18n.t("common.retry")) { revision = UUID() }
+            } else if let data {
+                if data.items.isEmpty { Text(i18n.t("inventoryCount.empty")) }
+                ForEach(data.items) { count in
+                    NavigationLink(value: AppRoute.inventoryCountDetail(count.id)) {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text(count.ref ?? i18n.t("nav.inventoryCounts")).font(.headline)
+                            Text([label(count.status), count.location, count.scopeCategory, count.scopePosition]
+                                .compactMap { $0 }.joined(separator: " · "))
+                            Text(AppFormat.shortDate(count.createdAt) + " · \(count.count.lines) SKU")
+                                .foregroundStyle(.secondary).font(.subheadline)
+                            if count.status == "POSTED" {
+                                Text(i18n.plan("Cost variance", "成本差异") + " · " + AppFormat.money(count.costVariance))
+                                    .monospacedDigit()
+                            }
+                        }
+                    }
                 }
+                AccountingPager(page: $page, total: data.total, size: size)
             }
+        }
+        .task(id: query) { await load(query) }
+        .refreshable { await load(query) }
+        .onReceive(NotificationCenter.default.publisher(for: .inventoryCountChanged)) { _ in revision = UUID() }
+    }
+
+    private func label(_ status: String) -> String {
+        switch status {
+        case "OPEN": return i18n.plan("Open", "盘点中")
+        case "POSTED": return i18n.plan("Posted", "已过账")
+        case "VOIDED": return i18n.plan("Voided", "已作废")
+        default: return i18n.t("status.ALL")
+        }
+    }
+
+    private func load(_ request: Query) async {
+        let token = UUID()
+        generation = token
+        loading = true
+        data = nil
+        failure = nil
+        defer { if generation == token { loading = false } }
+        guard auth.has("inventory.count.view") else { return }
+        do {
+            let result = try await InventoryCountsAPI().list(status: request.status.nilIfBlank, page: request.page, pageSize: request.size)
+            guard query == request, token == generation, !Task.isCancelled else { return }
+            if result.items.isEmpty && page > 1 { page = max(1, (result.total + size - 1) / size) }
+            else { data = result }
+        } catch {
+            if query == request && generation == token && !Task.isCancelled { failure = error.localizedDescription }
         }
     }
 }
@@ -4349,157 +4768,140 @@ private struct PurchasingIncomingInventoryView: View {
     @EnvironmentObject private var i18n: I18nStore
     @Environment(\.dynamicTypeSize) private var textSize
 
-    private let pageSize = 100
-
     @State private var mode: IncomingInventoryViewMode = .purchaseOrder
-    @State private var purchaseOrderItems: [IncomingInventoryLine] = []
-    @State private var combinedItems: [IncomingInventoryCombined] = []
-    @State private var nextPage = 1
-    @State private var total = 0
-    @State private var loading = false
-    @State private var loadingMore = false
-    @State private var errorMessage: String?
-    @State private var requestGeneration = 0
-
-    private var itemCount: Int {
-        mode == .purchaseOrder ? purchaseOrderItems.count : combinedItems.count
+    @State private var containerSearch = ""
+    @State private var skuSearch = ""
+    @StateObject private var lines = PagedListStore<IncomingInventoryLine, String>(pageSize: 100) { q, page, size in
+        try await ContainersAPI().incoming(q: q, page: page, pageSize: size)
     }
-
-    private var canLoadMore: Bool {
-        itemCount < total
+    @StateObject private var combined = PagedListStore<IncomingInventoryCombined, String>(pageSize: 100) { q, page, size in
+        try await ContainersAPI().incomingCombined(q: q, page: page, pageSize: size)
     }
 
     var body: some View {
-        AdaptiveFilterList(onRefresh: { await reload() }) {
-            SectionTabs(i18n.t("purchasing.incomingView"), selection: $mode,
-                        options: IncomingInventoryViewMode.allCases, style: .filter) {
-                i18n.t($0 == .purchaseOrder ? "purchasing.po.byContainer" : "purchasing.viewCombined")
+        switch mode {
+        case .purchaseOrder:
+            incomingList(pages: lines, search: $containerSearch, row: purchaseOrderRow)
+        case .combined:
+            incomingList(pages: combined, search: $skuSearch, row: combinedRow)
+        }
+    }
+
+    private func incomingList<Row: Codable & Identifiable, Content: View>(
+        pages: PagedListStore<Row, String>,
+        search: Binding<String>,
+        row: @escaping (Row) -> Content
+    ) -> some View {
+        let query = search.wrappedValue.nilIfBlank ?? ""
+        let byContainer = mode == .purchaseOrder
+        let prompt = i18n.t(byContainer ? "purchasing.searchIncoming" : "purchasing.searchCombined")
+        let noMatch = i18n.t(byContainer ? "purchasing.noIncomingMatch" : "purchasing.noCombinedMatch")
+        return AdaptiveFilterList(onRefresh: { await pages.reload(scope: query) }) {
+            VStack(spacing: Theme.Space.sm) {
+                SectionTabs(i18n.t("purchasing.incomingView"), selection: $mode,
+                            options: IncomingInventoryViewMode.allCases, style: .filter) {
+                    i18n.t($0 == .purchaseOrder ? "purchasing.po.byContainer" : "purchasing.viewCombined")
+                }
+                BrowsingSearchField(prompt: prompt, query: search) {
+                    Task { await pages.reload(scope: query) }
+                }
             }
             .padding(.horizontal, Theme.Space.lg)
             .padding(.bottom, Theme.Space.sm)
             .background(Theme.background)
         } rows: {
-            if loading && itemCount == 0 {
+            if pages.scope != query || !pages.loaded || (pages.loading && pages.items.isEmpty) {
                 LoadingView(label: i18n.t("common.loading"))
-            } else if let errorMessage, itemCount == 0 {
-                RetryView(message: errorMessage) { Task { await reload() } }
-            } else if itemCount == 0 {
-                EmptyStateView(text: i18n.t("purchasing.noIncoming"))
-            } else if mode == .purchaseOrder {
-                purchaseOrderList
+            } else if let message = pages.errorMessage, pages.items.isEmpty {
+                RetryView(message: message) { Task { await pages.retry() } }
+            } else if pages.items.isEmpty {
+                EmptyStateView(text: query.isEmpty ? i18n.t("purchasing.noIncoming") : noMatch)
             } else {
-                combinedList
-            }
-            loadMoreFooter
-        }
-        .task(id: mode) {
-            await reload()
-        }
-    }
-
-    private var purchaseOrderList: some View {
-        ForEach(purchaseOrderItems) { item in
-            NavigationLink(value: AppRoute.containerDetail(item.container.id)) {
-                VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                    AdaptiveStack(alignment: .firstTextBaseline) {
-                        Text("\(item.sku.brand) \(item.sku.model) · \(item.sku.size)")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.text)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Text(i18n.t("purchasing.incomingQty", ["n": item.qty]))
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(Theme.primary)
+                Text(i18n.t(byContainer ? "purchasing.incomingLineCount" : "purchasing.incomingSkuCount", ["n": pages.total]))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.muted)
+                ForEach(pages.items, content: row)
+                PagedListFooter(store: pages)
+                    .task(id: pages.latestPage?.page) {
+                        guard pages.scope == query, pages.errorMessage == nil else { return }
+                        await pages.loadMore()
                     }
-
-                    Text(purchaseOrderSubtitle(item))
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
-
-                    AdaptiveStack {
-                        DashboardBadge(text: i18n.t("container.status.\(item.container.status)"), color: incomingStatusColor(item.container.status))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        Text(item.container.etaAt.map { i18n.t("purchasing.etaValue", ["date": AppFormat.shortDate($0)]) } ?? i18n.t("purchasing.etaUnknown"))
-                            .font(.caption2)
-                            .foregroundStyle(Theme.muted)
-                    }
-                }
-                .padding(.vertical, Theme.Space.xs)
-            }
-            .onAppear { loadMoreIfNeeded(currentId: item.id) }
-            if let order = item.container.purchaseOrder {
-                NavigationLink(value: AppRoute.purchaseOrderDetail(order.id)) {
-                    RowLine(title: i18n.t("purchasing.po.currentOrder"), trailing: order.ref)
-                }
-                .font(.caption)
             }
         }
-    }
-
-    private var combinedList: some View {
-        ForEach(combinedItems) { item in
-            VStack(alignment: .leading, spacing: Theme.Space.sm) {
-                AdaptiveStack(alignment: .firstTextBaseline) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("\(item.sku.brand) \(item.sku.model) · \(item.sku.size)")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Theme.text)
-                        Text(item.sku.sku)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(Theme.muted)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    VStack(alignment: textSize.isAccessibilitySize ? .leading : .trailing, spacing: 2) {
-                        Text(i18n.t("purchasing.totalIncomingQty", ["n": item.totalQty]))
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(Theme.primary)
-                        Text(i18n.t("purchasing.purchaseOrderCount", ["n": item.distinctPurchaseOrderCount.map(String.init) ?? "—"]))
-                            .font(.caption2)
-                            .foregroundStyle(Theme.muted)
-                        Text("\(i18n.t("purchasing.containers")): \(item.containerCount ?? item.purchaseOrderCount)")
-                            .font(.caption2)
-                            .foregroundStyle(Theme.muted)
-                    }
-                }
-
-                AdaptiveStack(spacing: Theme.Space.xs) {
-                    incomingCountBadge("ORDERED", count: item.orderedQty)
-                    incomingCountBadge("IN_TRANSIT", count: item.inTransitQty)
-                    incomingCountBadge("ARRIVED", count: item.arrivedQty)
-                }
-            }
-            .padding(.vertical, Theme.Space.xs)
-            .onAppear { loadMoreIfNeeded(currentId: item.id) }
+        .task(id: query) {
+            guard pages.scope != query || !pages.loaded else { return }
+            await pages.reload(scope: query, debounce: !query.isEmpty)
         }
     }
 
     @ViewBuilder
-    private var loadMoreFooter: some View {
-        if loadingMore {
-            HStack(spacing: Theme.Space.sm) {
-                ProgressView()
-                Text(i18n.t("purchasing.loadingMore"))
+    private func purchaseOrderRow(_ item: IncomingInventoryLine) -> some View {
+        NavigationLink(value: AppRoute.containerDetail(item.container.id)) {
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                AdaptiveStack(alignment: .firstTextBaseline) {
+                    Text("\(item.sku.brand) \(item.sku.model) · \(item.sku.size)")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.text)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(i18n.t("purchasing.incomingQty", ["n": item.qty]))
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Theme.primary)
+                }
+
+                Text(purchaseOrderSubtitle(item))
                     .font(.caption)
                     .foregroundStyle(Theme.muted)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(Theme.Space.sm)
-            .background(.bar)
-        } else if let errorMessage, itemCount > 0 {
-            AdaptiveStack {
-                Text(errorMessage)
-                    .font(.caption)
-                    .foregroundStyle(Theme.danger)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button(i18n.t("common.retry")) {
-                    Task { await loadNextPage() }
+
+                AdaptiveStack {
+                    DashboardBadge(text: i18n.t("container.status.\(item.container.status)"), color: incomingStatusColor(item.container.status))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(item.container.etaAt.map { i18n.t("purchasing.etaValue", ["date": AppFormat.shortDate($0)]) } ?? i18n.t("purchasing.etaUnknown"))
+                        .font(.caption2)
+                        .foregroundStyle(Theme.muted)
                 }
-                .font(.caption.weight(.semibold))
-                .buttonStyle(.bordered)
             }
-            .frame(maxWidth: .infinity)
-            .padding(Theme.Space.sm)
-            .background(.bar)
+            .padding(.vertical, Theme.Space.xs)
         }
+        if let order = item.container.purchaseOrder {
+            NavigationLink(value: AppRoute.purchaseOrderDetail(order.id)) {
+                RowLine(title: i18n.t("purchasing.po.currentOrder"), trailing: order.ref)
+            }
+            .font(.caption)
+        }
+    }
+
+    private func combinedRow(_ item: IncomingInventoryCombined) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Space.sm) {
+            AdaptiveStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("\(item.sku.brand) \(item.sku.model) · \(item.sku.size)")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(Theme.text)
+                    Text(item.sku.sku)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(Theme.muted)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: textSize.isAccessibilitySize ? .leading : .trailing, spacing: 2) {
+                    Text(i18n.t("purchasing.totalIncomingQty", ["n": item.totalQty]))
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Theme.primary)
+                    Text(i18n.t("purchasing.purchaseOrderCount", ["n": item.distinctPurchaseOrderCount.map(String.init) ?? "—"]))
+                        .font(.caption2)
+                        .foregroundStyle(Theme.muted)
+                    Text("\(i18n.t("purchasing.containers")): \(item.containerCount ?? item.purchaseOrderCount)")
+                        .font(.caption2)
+                        .foregroundStyle(Theme.muted)
+                }
+            }
+
+            AdaptiveStack(spacing: Theme.Space.xs) {
+                incomingCountBadge("ORDERED", count: item.orderedQty)
+                incomingCountBadge("IN_TRANSIT", count: item.inTransitQty)
+                incomingCountBadge("ARRIVED", count: item.arrivedQty)
+            }
+        }
+        .padding(.vertical, Theme.Space.xs)
     }
 
     private func incomingCountBadge(_ status: ContainerStatus, count: Int) -> some View {
@@ -4524,94 +4926,33 @@ private struct PurchasingIncomingInventoryView: View {
         default: return Theme.muted
         }
     }
-
-    private func loadMoreIfNeeded(currentId: String) {
-        let lastId = mode == .purchaseOrder ? purchaseOrderItems.last?.id : combinedItems.last?.id
-        guard currentId == lastId, canLoadMore, !loading, !loadingMore, errorMessage == nil else { return }
-        Task { await loadNextPage() }
-    }
-
-    @MainActor
-    private func reload() async {
-        requestGeneration += 1
-        let generation = requestGeneration
-        let requestedMode = mode
-
-        loading = true
-        loadingMore = false
-        errorMessage = nil
-        nextPage = 1
-        total = 0
-        purchaseOrderItems = []
-        combinedItems = []
-        await requestPage(mode: requestedMode, page: 1, generation: generation, reset: true)
-        guard generation == requestGeneration, requestedMode == mode, !Task.isCancelled else { return }
-        loading = false
-    }
-
-    @MainActor
-    private func loadNextPage() async {
-        guard canLoadMore, !loading, !loadingMore else { return }
-        let generation = requestGeneration
-        let requestedMode = mode
-        let requestedPage = nextPage
-
-        loadingMore = true
-        errorMessage = nil
-        await requestPage(mode: requestedMode, page: requestedPage, generation: generation, reset: false)
-        guard generation == requestGeneration, requestedMode == mode, !Task.isCancelled else { return }
-        loadingMore = false
-    }
-
-    @MainActor
-    private func requestPage(
-        mode requestedMode: IncomingInventoryViewMode,
-        page requestedPage: Int,
-        generation: Int,
-        reset: Bool
-    ) async {
-        do {
-            if requestedMode == .purchaseOrder {
-                let response = try await ContainersAPI().incoming(page: requestedPage, pageSize: pageSize)
-                guard generation == requestGeneration, requestedMode == mode, !Task.isCancelled else { return }
-                purchaseOrderItems = reset ? response.items : purchaseOrderItems + response.items
-                total = response.total
-            } else {
-                let response = try await ContainersAPI().incomingCombined(page: requestedPage, pageSize: pageSize)
-                guard generation == requestGeneration, requestedMode == mode, !Task.isCancelled else { return }
-                combinedItems = reset ? response.items : combinedItems + response.items
-                total = response.total
-            }
-            nextPage = requestedPage + 1
-            errorMessage = nil
-        } catch {
-            guard generation == requestGeneration, requestedMode == mode, !Task.isCancelled, !isCancelledRequest(error) else { return }
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-        }
-    }
 }
 
 private struct PurchasingContainersListView: View {
     @EnvironmentObject private var auth: AuthStore
     @EnvironmentObject private var i18n: I18nStore
 
-    private let pageSize = 50
-
+    @State private var view: PurchaseOrderListView = .pending
     @State private var q = ""
     @State private var status = ""
     @State private var sortBy = ""
     @State private var sortOrder = "asc"
-    @State private var page: Paged<ContainerListItem>?
-    @State private var loading = false
-    @State private var errorMessage: String?
-    @State private var actionError: String?
+    @StateObject private var pages = PagedListStore<ContainerListItem, ContainerRegisterFilter> { filter, page, size in
+        try await ContainersAPI().register(filter, page: page, pageSize: size)
+    }
     @State private var showingNewContainer = false
-    @State private var cancelTarget: ContainerListItem?
-    @State private var searchTask: Task<Void, Never>?
-    @State private var loadID = UUID()
+    @State private var cancelTarget: ContainerCancellationTarget?
+
+    private var query: ContainerRegisterFilter {
+        ContainerRegisterFilter(search: q, view: view, stage: status, sortBy: sortBy, sortOrder: sortOrder)
+    }
+
+    private var containers: [ContainerListItem] {
+        pages.scope == query ? pages.items : []
+    }
 
     private var canManage: Bool {
-        auth.has("purchasing.manage")
+        auth.has("purchasing.manage") && auth.user?.isDemo != true
     }
 
     private var hasFilters: Bool {
@@ -4633,40 +4974,50 @@ private struct PurchasingContainersListView: View {
         AdaptiveFilterList(onRefresh: { await load() }) {
             filters
         } rows: {
-            if let actionError {
-                Text(actionError)
-                    .font(.caption)
-                    .foregroundStyle(Theme.danger)
-            }
-            if loading && page == nil {
+            if pages.scope != query || !pages.loaded || (pages.loading && containers.isEmpty) {
                 LoadingView(label: "Loading...")
-            } else if let errorMessage, page == nil {
-                RetryView(message: errorMessage) { Task { await load() } }
-            } else if let page, page.items.isEmpty {
+            } else if let message = pages.errorMessage, containers.isEmpty {
+                RetryView(message: message) { Task { await pages.retry() } }
+            } else if containers.isEmpty {
                 EmptyStateView(text: hasFilters ? "No containers match the current filters." : "No containers found.")
-            } else if let page {
-                ForEach(page.items) { container in
+            } else {
+                ForEach(containers) { container in
                     NavigationLink(value: AppRoute.containerDetail(container.id)) {
-                        RowLine(
-                            title: container.ref ?? container.reference ?? "Container",
-                            subtitle: subtitle(container),
-                            trailing: "\(container.totalTires ?? 0) tires"
-                        )
+                        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                            RowLine(title: container.ref ?? container.reference ?? container.id, subtitle: subtitle(container),
+                                    trailing: container.totalTires.map { i18n.plan("\($0) tires", "\($0) 条") })
+                            if let facts = container.execution ?? container.logistics {
+                                ContainerLogisticsSummary(value: facts)
+                            }
+                            Text([container.reference, container.count.map { i18n.plan("\($0.lines) lines", "\($0.lines) 行") },
+                                  AppFormat.shortDate(container.createdAt)].compactMap { $0?.nilIfBlank }.joined(separator: " · "))
+                                .font(.caption).foregroundStyle(Theme.muted)
+                        }
                     }
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        if canManage && container.status != "RECEIVED" && container.status != "CANCELLED" {
-                            Button("Cancel", role: .destructive) {
-                                cancelTarget = container
-                            }
+                        if canManage, let target = ContainerCancellationTarget(
+                            id: container.id, ref: container.ref, status: container.status, arrivedAt: container.arrivedAt,
+                            receivedAt: container.receivedAt, updatedAt: container.updatedAt
+                        ) {
+                            Button(i18n.plan("Cancel container", "取消货柜"), role: .destructive) { cancelTarget = target }
+                        }
+                    }
+                    if let order = container.purchaseOrder {
+                        NavigationLink(value: AppRoute.purchaseOrderDetail(order.id)) {
+                            RowLine(title: i18n.t("purchasing.po.currentOrder"), trailing: order.ref)
                         }
                     }
                 }
-            } else {
-                LoadingView(label: "Loading...")
+                PagedListFooter(store: pages)
             }
         }
-        .task {
-            if page == nil { await load() }
+        .recordWorkbookExport(.containerRegister(query), rows: containers.map {
+            ExportRow(id: $0.id, title: $0.ref ?? $0.reference ?? $0.id, subtitle: $0.supplier.name)
+        })
+        .task(id: query) { [query] in
+            guard pages.scope != query || !pages.loaded else { return }
+            let typing = query.search != nil && pages.scope?.search != query.search
+            await pages.reload(scope: query, debounce: typing)
         }
         .toolbar {
             if canManage {
@@ -4686,24 +5037,19 @@ private struct PurchasingContainersListView: View {
                 Task { await load() }
             }
         }
-        .alert("Cancel container?", isPresented: Binding(
-            get: { cancelTarget != nil },
-            set: { if !$0 { cancelTarget = nil } }
-        )) {
-            Button("Keep", role: .cancel) { cancelTarget = nil }
-            Button("Cancel container", role: .destructive) {
-                Task { await cancelContainer() }
+        .sheet(item: $cancelTarget) { target in
+            ContainerCancellationSheet(target: target) { _ in
+                cancelTarget = nil
+                Task { await load() }
             }
-        } message: {
-            Text("This marks the container as cancelled. Received containers cannot be cancelled.")
-        }
-        .onDisappear {
-            searchTask?.cancel()
         }
     }
 
     private var filters: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            SectionTabs(i18n.t("purchasing.po.view.label"), selection: Binding(
+                get: { view }, set: { view = $0; status = "" }
+            ), options: PurchaseOrderListView.allCases, style: .filter) { $0.label(i18n) }
             HStack(spacing: Theme.Space.sm) {
                 searchBar
                 filterMenu
@@ -4721,10 +5067,8 @@ private struct PurchasingContainersListView: View {
 
     private var searchBar: some View {
         BrowsingSearchField(prompt: i18n.t("purchasing.searchOrders"), query: $q) {
-            searchTask?.cancel()
             Task { await load() }
         }
-        .onChange(of: q) { _, _ in scheduleSearch() }
     }
 
     private var filterMenu: some View {
@@ -4733,7 +5077,7 @@ private struct PurchasingContainersListView: View {
                 ForEach(ContainerLabels.statusOptions, id: \.0) { option in
                     Button {
                         status = option.0
-                        Task { await load() }
+                        view = view.including(stage: status)
                     } label: {
                         if status == option.0 {
                             Label(option.1, systemImage: "checkmark")
@@ -4751,9 +5095,8 @@ private struct PurchasingContainersListView: View {
                             sortOrder = sortOrder == "asc" ? "desc" : "asc"
                         } else {
                             sortBy = option.0
-                            sortOrder = "asc"
+                            sortOrder = sortBy == "createdAt" ? "desc" : "asc"
                         }
-                        Task { await load() }
                     } label: {
                         if sortBy == option.0 {
                             Label(option.1, systemImage: sortBy.isEmpty ? "checkmark" : (sortOrder == "asc" ? "arrow.up" : "arrow.down"))
@@ -4768,7 +5111,6 @@ private struct PurchasingContainersListView: View {
                 Section(i18n.t("bestSellers.direction")) {
                     Button {
                         sortOrder = "asc"
-                        Task { await load() }
                     } label: {
                         sortOrder == "asc"
                             ? Label(i18n.t("bestSellers.ascending"), systemImage: "checkmark")
@@ -4776,7 +5118,6 @@ private struct PurchasingContainersListView: View {
                     }
                     Button {
                         sortOrder = "desc"
-                        Task { await load() }
                     } label: {
                         sortOrder == "desc"
                             ? Label(i18n.t("bestSellers.descending"), systemImage: "checkmark")
@@ -4797,7 +5138,8 @@ private struct PurchasingContainersListView: View {
     }
 
     private func subtitle(_ container: ContainerListItem) -> String {
-        var parts = [ContainerLabels.status(container.status), container.location, container.supplier.name]
+        let stage = container.execution?.stage ?? container.logistics?.stage ?? container.status
+        var parts = [i18n.t("container.status.\(stage)"), container.location, container.supplier.name]
         if let country = container.supplier.country?.nilIfBlank {
             parts.append(country)
         }
@@ -4809,80 +5151,40 @@ private struct PurchasingContainersListView: View {
         PurchasePaymentStatus.from(costs: container.costs).label(using: i18n)
     }
 
-    private func scheduleSearch() {
-        searchTask?.cancel()
-        searchTask = Task {
-            if !q.isEmpty { try? await Task.sleep(for: .milliseconds(300)) }
-            guard !Task.isCancelled else { return }
-            await load()
-        }
-    }
-
     private func resetFilters() {
-        let hadQuery = !q.isEmpty
         q = ""
-        searchTask?.cancel()
         status = ""
         sortBy = ""
         sortOrder = "asc"
-        if !hadQuery { Task { await load() } }
     }
 
     @MainActor
     private func load() async {
-        let id = UUID()
-        loadID = id
-        loading = true
-        errorMessage = nil
-        defer { if loadID == id { loading = false } }
-        do {
-            let result = try await ContainersAPI().list(
-                status: status.nilIfBlank,
-                q: q.nilIfBlank,
-                sortBy: sortBy.nilIfBlank,
-                sortOrder: sortBy.isEmpty ? nil : sortOrder,
-                pageSize: pageSize
-            )
-            guard loadID == id, !Task.isCancelled else { return }
-            page = result
-        } catch {
-            guard loadID == id, !Task.isCancelled else { return }
-            page = nil
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not load containers."
-        }
-    }
-
-    @MainActor
-    private func cancelContainer() async {
-        guard let target = cancelTarget else { return }
-        cancelTarget = nil
-        actionError = nil
-        do {
-            _ = try await ContainersAPI().cancel(id: target.id)
-            await load()
-        } catch {
-            actionError = (error as? LocalizedError)?.errorDescription ?? "Could not cancel container."
-        }
+        await pages.reload(scope: query)
     }
 }
 
-private struct PurchasingSuppliersListView: View {
+struct PurchasingSuppliersListView: View {
     @EnvironmentObject private var auth: AuthStore
 
-    private let pageSize = 50
-
+    @EnvironmentObject private var i18n: I18nStore
     @State private var q = ""
-    @State private var page: Paged<Supplier>?
-    @State private var loading = false
-    @State private var errorMessage: String?
+    @State private var deletion: SupplierSelection?
+    @StateObject private var pages = PagedListStore<Supplier, String> { query, page, size in
+        try await SuppliersAPI().list(q: query.nilIfBlank, page: page, pageSize: size)
+    }
     @State private var actionError: String?
     @State private var editing: SupplierEditorTarget?
     @State private var deleteTarget: Supplier?
-    @State private var searchTask: Task<Void, Never>?
-    @State private var loadID = UUID()
+
+    private var query: String { q.nilIfBlank ?? "" }
+
+    private var suppliers: [Supplier] {
+        pages.scope == query ? pages.items : []
+    }
 
     private var canManage: Bool {
-        auth.has("purchasing.manage")
+        auth.has("purchasing.manage") && auth.user?.isDemo != true
     }
 
     var body: some View {
@@ -4894,14 +5196,14 @@ private struct PurchasingSuppliersListView: View {
                     .font(.caption)
                     .foregroundStyle(Theme.danger)
             }
-            if loading && page == nil {
+            if pages.scope != query || !pages.loaded || (pages.loading && suppliers.isEmpty) {
                 LoadingView(label: "Loading...")
-            } else if let errorMessage, page == nil {
-                RetryView(message: errorMessage) { Task { await load() } }
-            } else if let page, page.items.isEmpty {
-                EmptyStateView(text: q.nilIfBlank == nil ? "No suppliers found." : "No suppliers match this search.")
-            } else if let page {
-                ForEach(page.items) { supplier in
+            } else if let message = pages.errorMessage, suppliers.isEmpty {
+                RetryView(message: message) { Task { await pages.retry() } }
+            } else if suppliers.isEmpty {
+                EmptyStateView(text: query.isEmpty ? i18n.plan("No suppliers found.", "未找到供应商。") : i18n.plan("No suppliers match this search.", "未找到匹配的供应商。"))
+            } else {
+                ForEach(suppliers) { supplier in
                     NavigationLink(value: AppRoute.supplierDetail(supplier.id)) {
                         SupplierListRow(supplier: supplier, subtitle: supplierSubtitle(supplier))
                     }
@@ -4917,15 +5219,24 @@ private struct PurchasingSuppliersListView: View {
                         }
                     }
                 }
-            } else {
-                LoadingView(label: "Loading...")
+                PagedListFooter(store: pages)
             }
         }
-        .task {
-            if page == nil { await load() }
+        .spreadsheetImport(.suppliers) { await load() }
+        .recordWorkbookExport(.suppliers, rows: suppliers.map {
+            ExportRow(id: $0.id, title: $0.name, subtitle: supplierSubtitle($0))
+        })
+        .task(id: query) { [query] in
+            guard pages.scope != query || !pages.loaded else { return }
+            await pages.reload(scope: query, debounce: !query.isEmpty)
         }
         .toolbar {
             if canManage {
+                ToolbarItem(placement: .secondaryAction) {
+                    Button(role: .destructive) { deletion = SupplierSelection(items: suppliers) } label: {
+                        Label(i18n.plan("Delete suppliers", "批量删除供应商"), systemImage: "trash")
+                    }.disabled(suppliers.isEmpty)
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         editing = SupplierEditorTarget(supplier: nil, id: UUID().uuidString)
@@ -4934,6 +5245,11 @@ private struct PurchasingSuppliersListView: View {
                     }
                     .accessibilityLabel("New supplier")
                 }
+            }
+        }
+        .sheet(item: $deletion) { selection in
+            SupplierDeletionSheet(items: selection.items) {
+                Task { await load() }
             }
         }
         .sheet(item: $editing) { target in
@@ -4945,25 +5261,20 @@ private struct PurchasingSuppliersListView: View {
         .alert("Delete supplier?", isPresented: Binding(
             get: { deleteTarget != nil },
             set: { if !$0 { deleteTarget = nil } }
-        )) {
+        ), presenting: deleteTarget) { supplier in
             Button("Cancel", role: .cancel) { deleteTarget = nil }
             Button("Delete", role: .destructive) {
-                Task { await deleteSupplier() }
+                Task { await deleteSupplier(supplier) }
             }
-        } message: {
-            Text("Suppliers with containers cannot be deleted.")
-        }
-        .onDisappear {
-            searchTask?.cancel()
+        } message: { _ in
+            Text(i18n.plan("Suppliers with containers or purchase orders cannot be deleted.", "包含货柜或采购订单的供应商不能删除。"))
         }
     }
 
     private var searchBar: some View {
-        BrowsingSearchField(prompt: "Search supplier, country, contact...", query: $q) {
-            searchTask?.cancel()
+        BrowsingSearchField(prompt: i18n.plan("Search supplier, country, contact…", "搜索供应商、国家、联系人…"), query: $q) {
             Task { await load() }
         }
-        .onChange(of: q) { _, _ in scheduleSearch() }
         .padding(.horizontal, Theme.Space.lg)
         .padding(.bottom, Theme.Space.sm)
         .background(Theme.background)
@@ -4979,37 +5290,13 @@ private struct PurchasingSuppliersListView: View {
         ].compactMap { $0?.nilIfBlank }.joined(separator: " - ")
     }
 
-    private func scheduleSearch() {
-        searchTask?.cancel()
-        searchTask = Task {
-            if !q.isEmpty { try? await Task.sleep(for: .milliseconds(300)) }
-            guard !Task.isCancelled else { return }
-            await load()
-        }
-    }
-
     @MainActor
     private func load() async {
-        let id = UUID()
-        loadID = id
-        loading = true
-        errorMessage = nil
-        defer { if loadID == id { loading = false } }
-        do {
-            let result = try await SuppliersAPI().list(q: q.nilIfBlank, pageSize: pageSize)
-            guard loadID == id, !Task.isCancelled else { return }
-            page = result
-        } catch {
-            guard loadID == id, !Task.isCancelled else { return }
-            page = nil
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not load suppliers."
-        }
+        await pages.reload(scope: query)
     }
 
     @MainActor
-    private func deleteSupplier() async {
-        guard let supplier = deleteTarget else { return }
-        deleteTarget = nil
+    private func deleteSupplier(_ supplier: Supplier) async {
         actionError = nil
         do {
             _ = try await SuppliersAPI().remove(id: supplier.id)
@@ -5290,55 +5577,205 @@ private struct NewContainerNativeView: View {
 // Money, Accounting, Cash Accounts, FET, and End of Day now live in
 // FinanceScreens.swift with full action flows.
 
+struct ActivityEntry {
+    struct Action {
+        let key, en, zh: String
+        init(_ key: String, _ en: String, _ zh: String) {
+            self.key = key
+            self.en = en
+            self.zh = zh
+        }
+    }
+
+    static let actions = [
+        Action("sale.confirm", "Sale confirmed", "已确认销售单"),
+        Action("sale.void", "Sale voided", "已作废销售单"),
+        Action("payment.record", "Payment recorded", "已登记收款"),
+        Action("payment.reverse", "Payment reversed", "已冲销收款"),
+        Action("container.receive", "Container received", "集装箱已收货"),
+        Action("container.supplier.change", "Purchase supplier corrected", "采购供应商已更正"),
+        Action("container.unreceive", "Receipt undone", "集装箱已撤销收货"),
+        Action("payable.pay", "Supplier paid", "已付款给供应商"),
+        Action("payable.reverse", "Supplier payment reversed", "已冲销供应商付款"),
+        Action("inventory.adjust", "Stock adjusted", "库存已调整"),
+        Action("inventory.adjust.batch", "Batch adjustment", "批量调整库存"),
+        Action("inventory.sku.purchasing-status", "Purchasing status changed", "采购状态已更改"),
+        Action("auth.login", "Signed in", "已登录"),
+        Action("customers.create", "Customer created", "已创建客户"),
+        Action("customers.update", "Customer updated", "已更新客户"),
+        Action("inventory.skus.create", "SKU created", "已创建 SKU"),
+        Action("inventory.skus.update", "SKU updated", "已更新 SKU"),
+        Action("users.create", "User created", "已创建用户"),
+        Action("users.update", "User updated", "已更新用户"),
+        Action("roles.create", "Role created", "已创建角色"),
+        Action("roles.update", "Role updated", "已更新角色")
+    ]
+
+    let log: AuditLog
+    var reversal: Bool { ["sale.void", "payment.reverse", "container.unreceive", "payable.reverse"].contains(log.action) }
+    var label: Action? { Self.actions.first { $0.key == log.action } }
+    var record: String { [log.entity, text("saleRef") ?? text("containerRef") ?? log.entityId].compactMap { $0 }.joined(separator: " · ") }
+
+    func destination(has: (String) -> Bool) -> AppRoute? {
+        switch log.entity {
+        case "Sale" where has("sales.view"): return log.entityId?.nilIfBlank.map(AppRoute.saleDetail)
+        case "Payment" where has("sales.view"): return text("saleId").map(AppRoute.saleDetail)
+        case "Container" where has("purchasing.view"): return log.entityId?.nilIfBlank.map(AppRoute.containerDetail)
+        case "ContainerCost" where has("purchasing.view"): return text("containerId").map(AppRoute.containerDetail)
+        case "TireSku" where has("inventory.view"): return log.entityId?.nilIfBlank.map(AppRoute.skuDetail)
+        default: return nil
+        }
+    }
+
+    private func text(_ key: String) -> String? {
+        switch log.data?[key] {
+        case .string(let value): return value.nilIfBlank
+        case .number(let value): return value.formatted(.number.grouping(.never))
+        default: return nil
+        }
+    }
+
+    private func number(_ key: String) -> Double? {
+        switch log.data?[key] {
+        case .string(let raw): return Double(raw)
+        case .number(let value): return value
+        default: return nil
+        }
+    }
+
+    private func quantity(_ key: String) -> Int {
+        guard case .array(let rows) = log.data?[key] else { return 0 }
+        return rows.reduce(0) { sum, row in
+            guard case .object(let fields) = row, case .number(let qty) = fields["qty"],
+                  let count = Int(exactly: qty), count > 0, count <= Int.max - sum else { return sum }
+            return sum + count
+        }
+    }
+
+    func summary(chinese: Bool) -> String {
+        var parts: [String] = []
+        func money(_ key: String) {
+            if let value = number(key), value.isFinite { parts.append(AppFormat.money(value)) }
+        }
+        func append(_ key: String) {
+            if let value = text(key) { parts.append(value) }
+        }
+        func delta(_ key: String) {
+            if let amount = number(key), let value = text(key) {
+                parts.append((amount > 0 ? "+" : "") + value)
+            }
+        }
+        switch log.action {
+        case "sale.confirm", "sale.void":
+            money("total")
+            let count = quantity("restocked")
+            if count > 0 { parts.append(chinese ? "\(count) 条轮胎已回库" : "\(count) restocked") }
+        case "payment.record", "payment.reverse":
+            if let method = text("paymentMethodName") ?? text("method"), number("amount") != nil { parts.append(method) }
+            money("amount")
+        case "container.receive": money("grandLanded")
+        case "container.supplier.change":
+            if case .object(let old) = log.data?["oldSupplier"], case .string(let before) = old["name"],
+               case .object(let new) = log.data?["newSupplier"], case .string(let after) = new["name"] {
+                parts.append("\(before) → \(after)")
+            }
+            money("affectedTotal")
+        case "container.unreceive":
+            let count = quantity("pulled")
+            if count > 0 { parts.append(chinese ? "已移出 \(count) 条轮胎" : "\(count) removed from stock") }
+        case "payable.pay": money("paidTotal")
+        case "payable.reverse": money("amountReversed")
+        case "inventory.adjust":
+            append("sku")
+            delta("delta")
+            if let before = text("qtyBefore"), let after = text("qtyAfter") { parts.append("\(before) → \(after)") }
+            append("note")
+        case "inventory.adjust.batch":
+            append("ref")
+            if let count = text("skus") { parts.append(chinese ? "\(count) 个 SKU" : "\(count) SKUs") }
+            delta("totalDelta")
+            append("location")
+            append("note")
+        case "inventory.sku.purchasing-status":
+            append("sku")
+            if let before = text("previousStatus"), let after = text("purchasingStatus") { parts.append("\(before) → \(after)") }
+        default: break
+        }
+        if parts.isEmpty, let method = text("method"), let path = text("path") {
+            parts.append("\(method) \(path)")
+        }
+        append("reason")
+        return parts.joined(separator: " · ")
+    }
+}
+
+private struct ActivityFilter: Equatable {
+    let action: String
+    let session: UUID
+}
+
 struct ActivityNativeView: View {
+    @EnvironmentObject private var auth: AuthStore
     @EnvironmentObject private var i18n: I18nStore
+    @State private var action = ""
+    @StateObject private var pages = PagedListStore<AuditLog, ActivityFilter> { filter, page, size in
+        try await ActivityAPI().list(action: filter.action, page: page, pageSize: size)
+    }
+
+    private var filter: ActivityFilter { .init(action: action.nilIfBlank ?? "", session: auth.sessionRevision) }
 
     var body: some View {
-        AsyncContentView(load: { try await ActivityAPI().list(pageSize: 50) }) { page in
-            List(page.items) { log in
-                RowLine(
-                    title: activityTitle(log),
-                    subtitle: activitySubtitle(log),
-                    trailing: log.entityId
-                )
-            }
-            .listStyle(.plain)
-            .overlay {
-                if page.items.isEmpty {
-                    EmptyStateView(text: i18n.t("activity.empty"))
-                        .allowsHitTesting(false)
+        Group {
+            if auth.has("activity.view"), auth.has("sales.viewAll") {
+                List {
+                    Menu {
+                        Button(i18n.shop("All actions", "全部操作")) { action = "" }
+                        ForEach(ActivityEntry.actions, id: \.key) { item in
+                            Button(i18n.shop(item.en, item.zh)) { action = item.key }
+                        }
+                    } label: {
+                        let selected = ActivityEntry.actions.first { $0.key == action }
+                        let title = selected.map { i18n.shop($0.en, $0.zh) } ?? action.nilIfBlank ?? i18n.shop("All actions", "全部操作")
+                        Label(title, systemImage: "line.3.horizontal.decrease.circle")
+                    }
+                    if pages.scope == filter {
+                        ForEach(pages.items) { log in
+                            let entry = ActivityEntry(log: log)
+                            if let route = entry.destination(has: { auth.has($0) }) {
+                                NavigationLink(value: route) { row(entry) }
+                            } else {
+                                row(entry)
+                            }
+                        }
+                        if pages.items.isEmpty, pages.latestPage != nil, !pages.loading {
+                            EmptyStateView(text: i18n.t("activity.empty"))
+                        }
+                        PagedListFooter(store: pages)
+                    } else { ProgressView() }
                 }
+                .listStyle(.plain)
+                .searchable(text: $action, prompt: Text(i18n.shop("Search action", "搜索操作")))
+                .refreshable { await pages.reload(scope: filter) }
+                .task(id: filter) { [filter] in
+                    let typed = !filter.action.isEmpty && !ActivityEntry.actions.contains { $0.key == filter.action }
+                    await pages.reload(scope: filter, debounce: typed)
+                }
+            } else {
+                EmptyStateView(text: i18n.shop("Access denied", "无权访问"))
             }
         }
     }
 
-    private func activityTitle(_ log: AuditLog) -> String {
-        if log.action == "container.supplier.change" {
-            return i18n.t("activity.containerSupplierChanged")
-        }
-        if log.action == "inventory.adjust.batch" {
-            return i18n.t("activity.stockAdjustedBatch")
-        }
-        return "\(log.action) \(log.entity)"
-    }
-
-    private func activitySubtitle(_ log: AuditLog) -> String {
-        var parts = [log.user?.fullName ?? "System", AppFormat.dateTime(log.createdAt)]
-        if log.action == "container.supplier.change", let data = log.data {
-            if case let .object(oldSupplier)? = data["oldSupplier"],
-               case let .string(oldName)? = oldSupplier["name"],
-               case let .object(newSupplier)? = data["newSupplier"],
-               case let .string(newName)? = newSupplier["name"] {
-                parts.append("\(oldName) → \(newName)")
-            }
-            if case let .number(total)? = data["affectedTotal"] {
-                parts.append(AppFormat.money(total))
-            }
-            if case let .string(reason)? = data["reason"], !reason.isEmpty {
-                parts.append(reason)
-            }
-        }
-        return parts.joined(separator: " · ")
+    private func row(_ entry: ActivityEntry) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+            Text(entry.label.map { i18n.shop($0.en, $0.zh) } ?? entry.log.action)
+                .font(.headline).foregroundStyle(entry.reversal ? Theme.danger : Theme.text)
+            Text([entry.log.user?.fullName ?? i18n.t("activity.system"), AppFormat.dateTime(entry.log.createdAt)]
+                .joined(separator: " · ")).font(.subheadline)
+            let summary = entry.summary(chinese: i18n.language == .zh)
+            if !summary.isEmpty { Text(summary).font(.subheadline) }
+            Text(entry.record).font(.caption).foregroundStyle(Theme.muted)
+        }.padding(.vertical, Theme.Space.xs)
     }
 }
 

@@ -86,8 +86,10 @@ struct SessionUser: Codable, Identifiable, Equatable {
     let isAdmin: Bool
     let permissions: [String]
     let approvalPermissions: [String]?
-    let mfaMethod: String?
+    var mfaMethod: String?
     var demo: Bool? = nil
+    var demoMode: Bool? = nil
+    var isDemo: Bool { demo == true || demoMode == true }
 }
 
 struct MFALoginChallenge: Decodable, Equatable {
@@ -433,9 +435,9 @@ final class APIClient {
         return try decode(data)
     }
 
-    func download(_ path: String, fileName: String, preserveFileName: Bool = false) async throws -> URL {
+    func download(_ path: String, pathSegments: [String] = [], fileName: String, preserveFileName: Bool = false) async throws -> URL {
         try Task.checkCancellation()
-        var request = URLRequest(url: try Self.endpointURL(for: path))
+        var request = URLRequest(url: try Self.endpointURL(for: path, pathSegments: pathSegments))
         request.setValue(UserDefaults.standard.string(forKey: "ts_lang") == "zh" ? "zh" : "en", forHTTPHeaderField: "Accept-Language")
         let requestSession = tokenSnapshot
         if let requestToken = requestSession.value {
@@ -500,6 +502,7 @@ final class APIClient {
     func request<T: Decodable>(
         _ path: String,
         pathComponent: String? = nil,
+        pathSegments: [String] = [],
         method: String = "GET",
         noAuthBounce: Bool = false,
         includeAuth: Bool = true,
@@ -509,6 +512,7 @@ final class APIClient {
         try await performRequest(
             path,
             pathComponent: pathComponent,
+            pathSegments: pathSegments,
             method: method,
             bodyData: nil,
             noAuthBounce: noAuthBounce,
@@ -520,6 +524,7 @@ final class APIClient {
 
     func request<T: Decodable, Body: Encodable>(
         _ path: String,
+        pathSegments: [String] = [],
         method: String = "GET",
         body: Body,
         noAuthBounce: Bool = false,
@@ -530,6 +535,7 @@ final class APIClient {
         let bodyData = try encoder.encode(body)
         return try await performRequest(
             path,
+            pathSegments: pathSegments,
             method: method,
             bodyData: bodyData,
             noAuthBounce: noAuthBounce,
@@ -542,6 +548,7 @@ final class APIClient {
     private func performRequest<T: Decodable>(
         _ path: String,
         pathComponent: String? = nil,
+        pathSegments: [String] = [],
         method: String,
         bodyData: Data?,
         noAuthBounce: Bool,
@@ -556,7 +563,7 @@ final class APIClient {
             throw CancellationError()
         }
         var request = URLRequest(
-            url: try Self.endpointURL(for: path, pathComponent: pathComponent, server: requestServer),
+            url: try Self.endpointURL(for: path, pathComponent: pathComponent, pathSegments: pathSegments, server: requestServer),
             cachePolicy: cachePolicy
         )
         request.setValue(UserDefaults.standard.string(forKey: "ts_lang") == "zh" ? "zh" : "en", forHTTPHeaderField: "Accept-Language")
@@ -642,15 +649,19 @@ final class APIClient {
 
     /// Build the absolute URL for an API path, keeping any query string the
     /// caller already percent-encoded into `path`.
-    private static func endpointURL(for path: String, pathComponent: String? = nil, server: URL = Server.baseURL) throws -> URL {
+    private static func endpointURL(
+        for path: String, pathComponent: String? = nil, pathSegments: [String] = [], server: URL = Server.baseURL
+    ) throws -> URL {
         var components = URLComponents(url: server, resolvingAgainstBaseURL: false)
         let pieces = path.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false)
         components?.path = "/api\(pieces.first.map(String.init) ?? path)"
-        if let pathComponent {
+        let segments = (pathComponent.map { [$0] } ?? []) + pathSegments
+        for segment in segments {
             // Encode this value as one segment after the route has been escaped.
             // Raw slashes, percent signs, and colons must never alter the route.
             let unreserved = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~")
-            guard let encoded = pathComponent.addingPercentEncoding(withAllowedCharacters: unreserved) else {
+            guard !segment.isEmpty, segment != ".", segment != "..",
+                  let encoded = segment.addingPercentEncoding(withAllowedCharacters: unreserved) else {
                 throw APIError(status: 0, message: "The request path component is invalid.")
             }
             components?.percentEncodedPath += "/\(encoded)"

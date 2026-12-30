@@ -236,6 +236,7 @@ private struct UserEditorView: View {
                     Section {
                         SecureField("Password", text: $password)
                             .textContentType(.newPassword)
+                        StaffPasswordActions(password: $password)
                     } header: {
                         Text("Password")
                     } footer: {
@@ -273,6 +274,8 @@ private struct UserEditorView: View {
                     Text(errorMessage).foregroundStyle(.red).font(.subheadline)
                 }
             }
+            .disabled(saving)
+            .interactiveDismissDisabled(saving)
             .navigationTitle(isNew ? "New User" : "Edit User")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -362,6 +365,7 @@ private struct ResetPasswordView: View {
                         .textContentType(.newPassword)
                     SecureField("Confirm password", text: $confirm)
                         .textContentType(.newPassword)
+                    StaffPasswordActions(password: $password, confirm: $confirm)
                 } header: {
                     Text("Reset password for \(user.fullName)")
                 } footer: {
@@ -375,6 +379,8 @@ private struct ResetPasswordView: View {
                     Text(errorMessage).foregroundStyle(.red).font(.subheadline)
                 }
             }
+            .disabled(saving)
+            .interactiveDismissDisabled(saving)
             .navigationTitle("Reset Password")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -985,14 +991,22 @@ enum ApprovalHistoryLoader {
     }
 
     private static func pages(status: ApprovalStatus, fetchPage: PageLoader) async throws -> [ApprovalRequest] {
-        var items: [ApprovalRequest] = []
+        try await allPages { page, size in try await fetchPage(status, page, size) }
+    }
+
+    static func allPages<Row: Identifiable & Codable>(
+        _ fetch: @MainActor (Int, Int) async throws -> Paged<Row>
+    ) async throws -> [Row] {
+        var items: [Row] = []
+        var seen = Set<Row.ID>()
         var page = 1
         while true {
             try Task.checkCancellation()
-            let result = try await fetchPage(status, page, 50)
+            let result = try await fetch(page, 50)
             try Task.checkCancellation()
-            items += result.items
-            if result.items.isEmpty || page * max(1, result.pageSize) >= result.total { return items }
+            guard result.page == page, result.pageSize > 0 else { throw URLError(.cannotParseResponse) }
+            items.append(contentsOf: result.items.filter { seen.insert($0.id).inserted })
+            if result.items.isEmpty || page * result.pageSize >= result.total { return items }
             page += 1
         }
     }
@@ -1018,6 +1032,7 @@ struct ApprovalsNativeView: View {
     @EnvironmentObject private var auth: AuthStore
 
     @State private var tab: ApprovalTab = .pending
+    @State private var renderedTab: ApprovalTab?
     @State private var items: [ApprovalRequest] = []
     @State private var apps: [PaymentApplicationRow] = []
     @State private var loading = false
@@ -1058,7 +1073,7 @@ struct ApprovalsNativeView: View {
                 .background(Theme.background)
 
             Group {
-                if loading && isEmpty {
+                if renderedTab != tab || (loading && isEmpty) {
                     LoadingView(label: "Loading...")
                 } else if isEmpty, let blockingError {
                     RetryView(message: blockingError) { Task { await load() } }
@@ -1096,6 +1111,11 @@ struct ApprovalsNativeView: View {
             )
         }
         .task(id: tab) { await load() }
+        .onChange(of: tab) {
+            approveTarget = nil
+            rejectTarget = nil
+            selected = nil
+        }
     }
 
     private var queueList: some View {
@@ -1114,7 +1134,7 @@ struct ApprovalsNativeView: View {
                     ForEach(apps) { row in
                         PaymentApplicationApprovalCard(
                             row: row,
-                            canDecide: tab == .pending && canDecideApps,
+                            canDecide: tab == .pending && canDecideApps && row.status == "PENDING_APPROVAL" && !loading,
                             deciding: decidingAppID == row.id,
                             onApprove: { approveTarget = row },
                             onReject: { rejectTarget = row }
@@ -1153,13 +1173,21 @@ struct ApprovalsNativeView: View {
     private func load() async {
         requestID += 1
         let current = requestID
+        let requestedTab = tab
+        if renderedTab != requestedTab {
+            items = []
+            apps = []
+            errorMessage = nil
+            appsErrorMessage = nil
+            renderedTab = requestedTab
+        }
         loading = true
 
         // Started together but settled independently: either queue failing has
         // to leave the other one rendering and refreshing, and an all-or-nothing
         // await would freeze both lists on the previous tab's data.
-        async let requests = loadRequests(tab)
-        async let applications = loadApplications(tab)
+        async let requests = loadRequests(requestedTab)
+        async let applications = loadApplications(requestedTab)
 
         do {
             let rows = try await requests
@@ -1192,9 +1220,13 @@ struct ApprovalsNativeView: View {
     private func loadRequests(_ tab: ApprovalTab) async throws -> [ApprovalRequest] {
         switch tab {
         case .pending:
-            return try await ApprovalsAPI().list(status: "PENDING", pageSize: 50).items
+            return try await ApprovalHistoryLoader.allPages { page, size in
+                try await ApprovalsAPI().list(status: "PENDING", page: page, pageSize: size)
+            }
         case .mine:
-            return try await ApprovalsAPI().list(mine: true, pageSize: 50).items
+            return try await ApprovalHistoryLoader.allPages { page, size in
+                try await ApprovalsAPI().list(mine: true, page: page, pageSize: size)
+            }
         case .history:
             return try await ApprovalHistoryLoader.load { status, page, pageSize in
                 try await ApprovalsAPI().list(status: status, page: page, pageSize: pageSize)
@@ -1219,7 +1251,9 @@ struct ApprovalsNativeView: View {
             return []
         case .pending:
             guard canDecideApps else { return [] }
-            return try await api.list(view: "todo", pageSize: 100).items
+            return try await ApprovalHistoryLoader.allPages { page, size in
+                try await api.list(view: "todo", page: page, pageSize: size)
+            }
         case .mine:
             guard auth.has("paymentapps.view") else { return [] }
             // What "Mine" shows of the caller's own applications: the ones still
@@ -1228,16 +1262,23 @@ struct ApprovalsNativeView: View {
             // without it the document silently leaves the only screen that said
             // it was pending. `status` takes one value per request, so the two
             // are fetched side by side and re-sorted newest-first into one list.
-            async let pending = api.list(view: "mine", status: "PENDING_APPROVAL", pageSize: 100)
-            async let rejected = api.list(view: "mine", status: "REJECTED", pageSize: 100)
+            async let pending = ApprovalHistoryLoader.allPages { page, size in
+                try await api.list(view: "mine", status: "PENDING_APPROVAL", page: page, pageSize: size)
+            }
+            async let rejected = ApprovalHistoryLoader.allPages { page, size in
+                try await api.list(view: "mine", status: "REJECTED", page: page, pageSize: size)
+            }
             let (pendingPage, rejectedPage) = try await (pending, rejected)
-            return (pendingPage.items + rejectedPage.items)
+            let rejectedIDs = Set(rejectedPage.map(\.id))
+            return (pendingPage.filter { !rejectedIDs.contains($0.id) } + rejectedPage)
                 .sorted { $0.requestedAt > $1.requestedAt }
         }
     }
 
     @MainActor
     private func approveApplication(_ row: PaymentApplicationRow) async {
+        guard tab == .pending, renderedTab == tab, canDecideApps, decidingAppID == nil,
+              apps.contains(where: { $0.id == row.id && $0.status == "PENDING_APPROVAL" }) else { return }
         decidingAppID = row.id
         defer { decidingAppID = nil }
         do {
@@ -1319,6 +1360,7 @@ private struct ApprovalDetailView: View {
 
                 if let detailError {
                     Text(detailError).foregroundStyle(.red).font(.subheadline)
+                    Button(i18n.t("common.retry")) { Task { await loadDetail() } }
                 }
 
                 if let payload = current.payload, case let rows = ApprovalFormat.rows(payload), !rows.isEmpty {
@@ -1391,7 +1433,7 @@ private struct ApprovalDetailView: View {
                     }
                 }
 
-                if isPending {
+                if isPending && detail != nil {
                     Section("Add a note (optional)") {
                         TextField("Note", text: $note, axis: .vertical).lineLimit(1...4)
                     }
@@ -1482,10 +1524,7 @@ private enum ApprovalFormat {
     }
 
     static func rows(_ value: JSONValue) -> [(String, String)] {
-        guard case let .object(object) = value else { return [] }
-        return object
-            .sorted { $0.key < $1.key }
-            .map { ($0.key, scalar($0.value)) }
+        ApprovalContextFields.rows(value)
     }
 
     static func adjustBatchContext(_ value: JSONValue) -> ApprovalAdjustBatchContext? {
@@ -1521,19 +1560,32 @@ private enum ApprovalFormat {
 
     private static func integer(_ value: JSONValue?) -> Int {
         guard case let .number(number)? = value else { return 0 }
-        return Int(number)
+        return Int(exactly: number) ?? 0
     }
+}
 
-    private static func scalar(_ value: JSONValue) -> String {
+enum ApprovalContextFields {
+    private static let money = Set(["unitPrice", "lineTotal", "total", "subtotal", "taxAmount", "amount", "paid", "costVariance", "priceCost", "priceRetail"])
+
+    static func rows(_ value: JSONValue, prefix: String = "", key: String = "") -> [(String, String)] {
         switch value {
-        case .string(let string): return string
+        case .object(let object):
+            return object.keys.sorted().flatMap { child -> [(String, String)] in
+                guard let nested = object[child] else { return [] }
+                let name = child.replacingOccurrences(of: "([a-z])([A-Z])", with: "$1 $2", options: .regularExpression)
+                let label = [prefix.nilIfBlank, name.capitalized].compactMap { $0 }.joined(separator: " · ")
+                return rows(nested, prefix: label, key: child)
+            }
+        case .array(let array):
+            return array.enumerated().flatMap { offset, element in
+                rows(element, prefix: "\(prefix) \(offset + 1)", key: key)
+            }
+        case .string(let text): return [(prefix, text)]
         case .number(let number):
-            if number == number.rounded() { return String(Int(number)) }
-            return String(number)
-        case .bool(let bool): return bool ? "Yes" : "No"
-        case .null: return "—"
-        case .array(let array): return "\(array.count) item\(array.count == 1 ? "" : "s")"
-        case .object: return "…"
+            if money.contains(key) { return [(prefix, AppFormat.money(number))] }
+            return [(prefix, Int(exactly: number).map(String.init) ?? String(number))]
+        case .bool(let flag): return [(prefix, flag ? "Yes" : "No")]
+        case .null: return []
         }
     }
 }

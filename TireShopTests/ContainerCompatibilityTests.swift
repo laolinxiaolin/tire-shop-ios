@@ -4,6 +4,17 @@ import XCTest
 final class ContainerCompatibilityTests: XCTestCase {
     private let reviewedToken = "2026-11-04T02:29:11.123Z"
 
+    func testBillCleanupPassesOnlyTheReviewedVersionAndReturnsVoidOutcome() async throws {
+        for token in [String?.some(String(repeating: "a", count: 64)), nil] {
+            let id = UUID().uuidString
+            let result = try await makeAPI().deleteCost(id: id, costId: "bill", expectedCostVersion: token)
+            XCTAssertEqual(result.outcome, "VOIDED")
+            let request = try XCTUnwrap(ContainerCompatibilityProtocol.takeRequest(path: "/api/containers/\(id)/costs/bill"))
+            XCTAssertEqual(request.method, "DELETE")
+            XCTAssertEqual(request.query, token.map { "expectedCostVersion=\($0)" })
+        }
+    }
+
     func testContainerLinesDecodeContractBindingsAndPhysicalReceivedQuantity() throws {
         let container = try JSONDecoder().decode(Container.self, from: Data(ContainerCompatibilityFixtures.container.utf8))
         let line = try XCTUnwrap(container.lines.first)
@@ -52,6 +63,36 @@ final class ContainerCompatibilityTests: XCTestCase {
             "expectedContainerUpdatedAt": reviewedToken
         ] as NSDictionary)
         XCTAssertEqual(container.lines.first?.contractLineId, "contract-line")
+    }
+
+    func testShipmentReviewCapturesBothVersionsAndRejectsInsufficientBalance() throws {
+        let container = try JSONDecoder().decode(Container.self, from: Data(ContainerCompatibilityFixtures.container.utf8))
+        func ledger(unshipped: Int) throws -> PurchaseContractLedger {
+            try JSONDecoder().decode(PurchaseContractLedger.self, from: Data("""
+                {"version":12,"quantityStatus":"KNOWN","lines":[
+                    {"id":"contract-line","skuId":"sku-1","skuLabel":"TIRE-1","quantities":{"S":20,"U":\(unshipped)},
+                     "plans":[],"events":[]}]}
+                """.utf8))
+        }
+        let result = try XCTUnwrap(ContainerShipmentReview(container: container, ledger: try ledger(unshipped: 81)))
+        XCTAssertEqual(result.version, 12)
+        XCTAssertEqual(result.updatedAt, reviewedToken)
+        XCTAssertEqual(result.rows.first?.shipped, 20)
+        XCTAssertEqual(result.rows.first?.delta, 80)
+        XCTAssertNil(ContainerShipmentReview(container: container, ledger: try ledger(unshipped: 79)))
+    }
+
+    func testCancellationReasonAndArrivalDayUseReviewedContainerVersion() async throws {
+        let id = UUID().uuidString
+        let api = makeAPI()
+        _ = try await api.cancel(id: id, expectedContainerUpdatedAt: reviewedToken, reason: "Duplicate")
+        let cancellation = try requestJSON(id: id, action: "cancel", method: "POST")
+        XCTAssertEqual(cancellation as NSDictionary, ["reason": "Duplicate", "expectedContainerUpdatedAt": reviewedToken] as NSDictionary)
+        _ = try await api.setStatus(id: id, status: "ARRIVED", expectedContainerUpdatedAt: reviewedToken,
+                                    actualPortArrivalDate: "2026-12-24")
+        let arrival = try requestJSON(id: id, action: "status", method: "POST")
+        XCTAssertEqual(arrival["actualPortArrivalDate"] as? String, "2026-12-24")
+        XCTAssertEqual(arrival["expectedContainerUpdatedAt"] as? String, reviewedToken)
     }
 
     func testReceiveAndCancelSendTheReviewedContainerTimestamp() async throws {
@@ -142,6 +183,7 @@ private final class ContainerCompatibilityProtocol: URLProtocol {
     struct RecordedRequest {
         let method: String?
         let body: Data
+        let query: String?
     }
 
     private static let lock = NSLock()
@@ -159,7 +201,7 @@ private final class ContainerCompatibilityProtocol: URLProtocol {
     override func startLoading() {
         do {
             let url = try XCTUnwrap(request.url)
-            let record = RecordedRequest(method: request.httpMethod, body: try requestData())
+            let record = RecordedRequest(method: request.httpMethod, body: try requestData(), query: url.query)
             Self.lock.lock()
             Self.requests[url.path] = record
             Self.lock.unlock()
@@ -168,7 +210,8 @@ private final class ContainerCompatibilityProtocol: URLProtocol {
                 headerFields: ["Content-Type": "application/json"]
             ))
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: Data(ContainerCompatibilityFixtures.container.utf8))
+            let payload = request.httpMethod == "DELETE" ? #"{"ok":true,"outcome":"VOIDED"}"# : ContainerCompatibilityFixtures.container
+            client?.urlProtocol(self, didLoad: Data(payload.utf8))
             client?.urlProtocolDidFinishLoading(self)
         } catch {
             client?.urlProtocol(self, didFailWithError: error)

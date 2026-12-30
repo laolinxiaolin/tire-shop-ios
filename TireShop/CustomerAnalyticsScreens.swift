@@ -13,7 +13,7 @@ private struct AnalyticsSession: Hashable {
         userId = auth.user?.id
         permissions = (auth.user?.permissions ?? []).sorted()
         isAdmin = auth.user?.isAdmin == true
-        demo = auth.user?.demo == true
+        demo = auth.user?.isDemo == true
         server = Server.baseURLString
         token = APIClient.shared.token
     }
@@ -88,7 +88,7 @@ struct CustomerAnalyticsNativeView: View {
                     } label: {
                         Label(i18n.t(exporting ? "analytics.exporting" : "analytics.export"), systemImage: "square.and.arrow.up")
                     }
-                    .disabled(exporting || resource.loading || data == nil || auth.user?.demo == true)
+                    .disabled(exporting || resource.loading || data == nil || auth.user?.isDemo == true)
                 }
             }
         }
@@ -132,7 +132,7 @@ struct CustomerAnalyticsNativeView: View {
             }
             Section {
                 AnalyticsBasisView(profit: profit)
-                if auth.user?.demo == true {
+                if auth.user?.isDemo == true {
                     Text(i18n.t("analytics.demoExportUnavailable")).font(.footnote).foregroundStyle(Theme.muted)
                 }
                 if let exportError { Text(exportError).foregroundStyle(Theme.danger) }
@@ -197,7 +197,7 @@ struct CustomerAnalyticsNativeView: View {
 
     private func export() async {
         guard let requestScope = scope, data != nil, !resource.loading, !exporting,
-              auth.user?.demo != true else { return }
+              auth.user?.isDemo != true else { return }
         exporting = true
         let generation = UUID()
         exportGeneration = generation
@@ -205,7 +205,7 @@ struct CustomerAnalyticsNativeView: View {
         defer { if exportGeneration == generation { exporting = false } }
         do {
             let url = try await CustomerAnalyticsAPI().export(requestScope.query)
-            guard !Task.isCancelled, exportGeneration == generation, scope == requestScope, auth.user?.demo != true else {
+            guard !Task.isCancelled, exportGeneration == generation, scope == requestScope, auth.user?.isDemo != true else {
                 TemporaryDownloadStore.remove(url)
                 return
             }

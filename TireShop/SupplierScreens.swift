@@ -17,6 +17,7 @@ struct SupplierDetailNativeView: View {
     @State private var editing: SupplierEditTarget?
     @State private var tab: SupplierDetailTab = .containers
     @State private var paymentTarget: String?
+    @State private var paymentsFilter = AccountingRecordFilter(kind: .supplier)
     // Bumped after a pull-to-refresh or a payment-document change so the
     // active tab reloads its list (tabs are recreated on switch, so they
     // otherwise only load once).
@@ -76,7 +77,7 @@ struct SupplierDetailNativeView: View {
             get: { paymentTarget.map { PaymentSheetTarget(id: $0) } },
             set: { paymentTarget = $0?.id }
         )) { target in
-            SupplierPaymentDetailSheet(id: target.id, canReverse: auth.has("payables.pay")) {
+            SupplierPaymentDetailSheet(id: target.id, canReverse: auth.canActOrRequest("payables.pay")) {
                 reloadToken += 1
                 // A reversal changes amountPaid, so the summary figures
                 // (owed/paid to supplier) must refresh too, not just the tab.
@@ -173,7 +174,7 @@ struct SupplierDetailNativeView: View {
                 case .costs:
                     SupplierCostsTab(supplierId: id, reloadToken: reloadToken)
                 case .payments:
-                    SupplierPaymentsTab(supplierId: id, reloadToken: reloadToken) { paymentId in
+                    SupplierPaymentsTab(supplierId: id, reloadToken: reloadToken, filter: $paymentsFilter) { paymentId in
                         paymentTarget = paymentId
                     }
                 case .returns:
@@ -702,6 +703,7 @@ private struct SupplierCostRowView: View {
 private struct SupplierPaymentsTab: View {
     let supplierId: String
     let reloadToken: Int
+    @Binding var filter: AccountingRecordFilter
     let onOpenPayment: (String) -> Void
 
     private let pageSize = 25
@@ -722,6 +724,13 @@ private struct SupplierPaymentsTab: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            AccountingRecordControls(filter: filter, showsExport: false) { updated in
+                guard updated != filter else { return }
+                filter = updated
+                data = nil
+                page = 1
+                errorMessage = nil
+            }
             if let errorMessage, data == nil {
                 RetryView(message: errorMessage) { Task { await load() } }
             } else if let data, data.items.isEmpty {
@@ -771,9 +780,7 @@ private struct SupplierPaymentsTab: View {
                 }
             }
         }
-        .task {
-            if data == nil { await load() }
-        }
+        .task(id: filter) { await load() }
         .onChange(of: reloadToken) { _, _ in
             Task { await load() }
         }
@@ -786,18 +793,19 @@ private struct SupplierPaymentsTab: View {
 
     @MainActor
     private func load(page requested: Int) async {
+        let selected = filter
         let request = requestID + 1
         requestID = request
         loading = true
         errorMessage = nil
         do {
-            let result = try await SuppliersAPI().payments(id: supplierId, page: requested, pageSize: pageSize)
-            guard request == requestID else { return }
+            let result = try await SuppliersAPI().payments(id: supplierId, page: requested, pageSize: pageSize, filter: selected)
+            guard request == requestID, !Task.isCancelled, filter == selected else { return }
             data = result
             page = requested
             loading = false
         } catch {
-            guard request == requestID else { return }
+            guard request == requestID, !Task.isCancelled, filter == selected else { return }
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not load payments."
             loading = false
         }
@@ -805,6 +813,7 @@ private struct SupplierPaymentsTab: View {
 }
 
 private struct SupplierPaymentRowView: View {
+    @EnvironmentObject private var i18n: I18nStore
     let payment: SupplierPaymentRow
 
     var body: some View {
@@ -845,6 +854,10 @@ private struct SupplierPaymentRowView: View {
             .font(.caption)
             .foregroundStyle(Theme.muted)
 
+            if let created = payment.createdAt {
+                Text(i18n.plan("Entry created", "录入时间") + " · " + AppFormat.dateTime(created))
+                    .font(.caption).foregroundStyle(Theme.muted)
+            }
             if !payment.lines.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(payment.lines) { line in
@@ -1010,5 +1023,88 @@ private struct SupplierReturnRowView: View {
         .padding(.vertical, Theme.Space.sm)
         .opacity(record.status == "VOIDED" ? 0.45 : 1)
         .strikethrough(record.status == "VOIDED")
+    }
+}
+
+struct SupplierSelection: Identifiable {
+    let id = UUID()
+    let items: [Supplier]
+}
+
+struct SupplierDeletionSheet: View {
+    @EnvironmentObject private var auth: AuthStore
+    @EnvironmentObject private var i18n: I18nStore
+    @Environment(\.dismiss) private var dismiss
+    let items: [Supplier]
+    let onChange: () -> Void
+    @State private var selected: Set<String> = []
+    @State private var failures: [String: String] = [:]
+    @State private var deleted = 0
+    @State private var busy = false
+    @State private var confirm = false
+    @State private var completed = false
+
+    private func eligible(_ supplier: Supplier) -> Bool {
+        (supplier.count?.containers ?? 0) == 0 && (supplier.count?.purchaseOrders ?? 0) == 0
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if completed {
+                    Text(i18n.plan("Deleted \(deleted) suppliers", "已删除 \(deleted) 家供应商"))
+                    ForEach(items) { item in
+                        if let error = failures[item.id] { RowLine(title: item.name, subtitle: error) }
+                    }
+                } else {
+                    Text(i18n.plan("Suppliers linked to containers or purchase orders will be kept.",
+                                   "将保留已关联货柜或采购订单的供应商。")).font(.footnote)
+                    if busy { ProgressView() }
+                    Button(i18n.plan("Delete \(selected.count) suppliers", "删除 \(selected.count) 家供应商"), role: .destructive) {
+                        confirm = true
+                    }.disabled(selected.isEmpty)
+                    ForEach(items) { item in
+                        Button {
+                            if !selected.insert(item.id).inserted { selected.remove(item.id) }
+                        } label: {
+                            Label(item.name, systemImage: selected.contains(item.id) ? "checkmark.circle.fill" : "circle")
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }.disabled(!eligible(item))
+                    }
+                }
+            }
+            .disabled(busy)
+            .interactiveDismissDisabled(busy)
+            .navigationTitle(i18n.plan("Delete suppliers", "批量删除供应商"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(i18n.t(completed ? "common.done" : "common.cancel")) { dismiss() }.disabled(busy)
+                }
+            }
+            .onChange(of: AppSessionIdentity(auth)) { dismiss() }
+            .confirmationDialog(i18n.plan("Permanently delete \(selected.count) suppliers?", "永久删除 \(selected.count) 家供应商？"),
+                                isPresented: $confirm, titleVisibility: .visible) {
+                Button(i18n.plan("Delete", "删除"), role: .destructive) { Task { await remove() } }
+            }
+        }
+    }
+
+    @MainActor private func remove() async {
+        guard !busy, !completed, !selected.isEmpty else { return }
+        let session = AppSessionIdentity(auth)
+        busy = true
+        defer { busy = false }
+        for item in items where selected.contains(item.id) && eligible(item) {
+            guard !Task.isCancelled, session.isCurrent(auth), auth.has("purchasing.manage"), auth.user?.isDemo != true else { return }
+            do {
+                let removed = try await SuppliersAPI().remove(id: item.id, server: session.server)
+                guard removed.id == item.id else { throw URLError(.badServerResponse) }
+                deleted += 1
+            } catch { failures[item.id] = error.localizedDescription }
+        }
+        guard session.isCurrent(auth) else { return }
+        completed = true
+        onChange()
     }
 }

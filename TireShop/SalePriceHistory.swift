@@ -4,6 +4,15 @@ import SwiftUI
 
 /// Standard catalog prices share the backend's positive, two-decimal limit.
 enum StandardSkuPrice {
+    enum Readiness { case incomplete, unusualOrder, ready }
+
+    static func readiness(wholesale: String, fleet: String, retail: String) -> Readiness {
+        guard let wholesale = parse(wholesale), let fleet = parse(fleet), let retail = parse(retail) else {
+            return .incomplete
+        }
+        return wholesale < fleet && fleet < retail ? .ready : .unusualOrder
+    }
+
     static func parse(_ text: String) -> Double? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.range(of: #"^([0-9]+(\.[0-9]*)?|\.[0-9]+)$"#, options: .regularExpression) != nil,

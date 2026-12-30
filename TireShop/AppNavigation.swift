@@ -254,6 +254,11 @@ struct AppRouteDestinationView: View {
                 SaleDetailNativeView(id: id)
                     .onAppear { navigation.rememberSale(id) }
             }
+        case .filteredSales(let status):
+            authorized(auth.has("sales.view")) {
+                SalesListNativeView(initialStatus: status)
+                    .navigationTitle(i18n.t("nav.sales"))
+            }
         case .bestSellers(let months, let warehouse):
             authorized(auth.has("sales.view")) {
                 SalesListNativeView(
@@ -274,7 +279,7 @@ struct AppRouteDestinationView: View {
                 EmptyStateView(text: "You do not have permission to manage sales.")
             }
         case .startReturn(let saleId, let saleRef):
-            if auth.has("sales.manage") {
+            if auth.has("returns.view") && auth.has("returns.create") && auth.user?.isDemo != true {
                 StartReturnNativeView(saleId: saleId, saleRef: saleRef)
             } else {
                 EmptyStateView(text: "You do not have permission to create returns.")
@@ -333,6 +338,11 @@ struct AppRouteDestinationView: View {
                     saleRef: saleRef,
                     customerName: customerName
                 )
+            }
+        case .customersAtRisk:
+            authorized(auth.has("crm.view")) {
+                CustomerRelationsNativeView(atRisk: true)
+                    .navigationTitle(i18n.t("nav.customerRelations"))
             }
         case .customerDetail(let id, let name):
             authorized(auth.has("customers.view")) {

@@ -101,8 +101,16 @@ struct ShopSettingsNativeView: View {
                         }
                     }
                     tapToPaySection
-                    mailSection
-                    invoiceTemplateSection
+                    if canManage {
+                        if mail != nil { mailSection }
+                        if invoiceTemplate != nil { invoiceTemplateSection }
+                        if loaded && (mail == nil || invoiceTemplate == nil) {
+                            Section {
+                                Text(i18n.accounting("Some email settings could not be loaded.", "部分邮件设置加载失败。"))
+                                Button(i18n.t("common.retry")) { Task { await load() } }.disabled(loading)
+                            }
+                        }
+                    }
                     logoSection
                 }
             }
@@ -277,7 +285,7 @@ struct ShopSettingsNativeView: View {
                 } label: {
                     Label(testingMail ? "Sending..." : "Send", systemImage: "paperplane")
                 }
-                .disabled(!canManage || testingMail || testTo.nilIfBlank == nil)
+                .disabled(!canManage || auth.user?.isDemo == true || testingMail || testTo.nilIfBlank == nil)
             }
         } header: {
             Text("Email Server")
@@ -360,14 +368,15 @@ struct ShopSettingsNativeView: View {
         do {
             async let generalTask = SettingsAPI().general()
             async let brandingTask = SettingsAPI().branding()
-            async let mailTask = SettingsAPI().mail()
-            async let templateTask = SettingsAPI().invoiceTemplate()
+            let includeEmail = canManage
+            async let mailTask: MailConfig? = includeEmail ? try? await SettingsAPI().mail() : nil
+            async let templateTask: InvoiceEmailTemplate? = includeEmail ? try? await SettingsAPI().invoiceTemplate() : nil
             async let warehousesTask = WarehousesAPI().list(activeOnly: true)
 
             let loadedGeneral = try await generalTask
             let loadedBranding = try await brandingTask
-            let loadedMail = try await mailTask
-            let loadedTemplate = try await templateTask
+            let loadedMail = await mailTask
+            let loadedTemplate = await templateTask
             let loadedWarehouses = (try? await warehousesTask) ?? []
 
             warehouses = loadedWarehouses
@@ -397,8 +406,8 @@ struct ShopSettingsNativeView: View {
     private func apply(
         general: GeneralSettings,
         branding: BrandingSettings,
-        mail: MailConfig,
-        template: InvoiceEmailTemplate
+        mail: MailConfig?,
+        template: InvoiceEmailTemplate?
     ) {
         self.general = general
         self.branding = branding
@@ -416,17 +425,18 @@ struct ShopSettingsNativeView: View {
         storefrontLocation = general.storefrontLocation
         storefrontHideOutOfStock = general.storefrontHideOutOfStock ?? false
 
-        mailProvider = mail.provider ?? "smtp"
-        mailHost = mail.host
-        mailPort = "\(mail.port)"
-        mailSecure = mail.secure
-        mailUser = mail.user
         mailPassword = ""
-        mailFrom = mail.from
         resendApiKey = ""
-
-        invoiceSubject = template.subject
-        invoiceBody = template.body
+        if let mail {
+            mailProvider = mail.provider ?? "smtp"
+            mailHost = mail.host
+            mailPort = "\(mail.port)"
+            mailSecure = mail.secure
+            mailUser = mail.user
+            mailFrom = mail.from
+        }
+        invoiceSubject = template?.subject ?? ""
+        invoiceBody = template?.body ?? ""
     }
 
     @MainActor
@@ -463,12 +473,9 @@ struct ShopSettingsNativeView: View {
                 throw APIError(status: 0, message: "Enter a tax rate between 0 and 100%.")
             }
             let fraction = ((percent / 100) * 10000).rounded() / 10000
-            let updated = try await SettingsAPI().updateGeneral(GeneralPatchInput(
-                timezone: timezone,
-                defaultTaxRate: fraction,
-                storefrontLocation: storefrontLocation.nilIfBlank,
-                storefrontHideOutOfStock: storefrontHideOutOfStock
-            ))
+            guard let current = general, canManage else { savingGeneral = false; return }
+            let patch = current.changes(timezone: timezone, tax: fraction, location: storefrontLocation, hideSoldOut: storefrontHideOutOfStock)
+            let updated = try await SettingsAPI().updateGeneral(patch)
             general = updated
             timezone = updated.timezone
             shopClock.update(identifier: updated.timezone)
@@ -532,6 +539,7 @@ struct ShopSettingsNativeView: View {
 
     @MainActor
     private func sendTestMail() async {
+        guard canManage, auth.user?.isDemo != true else { return }
         testingMail = true
         clearMessages()
 
@@ -660,6 +668,18 @@ struct ShopSettingsNativeView: View {
             payload,
             filename: "shop-logo.jpg",
             prefix: "shop-logo"
+        )
+    }
+}
+
+extension GeneralSettings {
+    /// Saving one field should preserve changes made by another operator to the others.
+    func changes(timezone: String, tax: Double, location: String, hideSoldOut: Bool) -> GeneralPatchInput {
+        GeneralPatchInput(
+            timezone: timezone == self.timezone ? nil : timezone,
+            defaultTaxRate: tax == defaultTaxRate ? nil : tax,
+            storefrontLocation: location == storefrontLocation ? nil : location.nilIfBlank,
+            storefrontHideOutOfStock: hideSoldOut == (storefrontHideOutOfStock ?? false) ? nil : hideSoldOut
         )
     }
 }

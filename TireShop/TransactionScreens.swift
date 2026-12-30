@@ -7,6 +7,7 @@ struct NewQuoteNativeView: View {
     @EnvironmentObject private var auth: AuthStore
     @EnvironmentObject private var quote: QuoteStore
     @EnvironmentObject private var i18n: I18nStore
+    @EnvironmentObject private var navigation: AppNavigationModel
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
@@ -20,11 +21,12 @@ struct NewQuoteNativeView: View {
 
     private enum FocusField: Hashable {
         case price(String)
+        case customerFet(String)
         case roundTarget
         case taxRate
     }
 
-    @State private var saving = false
+    private var saving: Bool { quote.submission != nil }
     @State private var errorMessage: String?
     @State private var roundTarget = ""
     @State private var taxRateDraft: String?
@@ -43,7 +45,7 @@ struct NewQuoteNativeView: View {
     @State private var confirmingStartOver = false
     @State private var pickerDestination: PickerDestination?
     @FocusState private var focusedField: FocusField?
-    @ScaledMetric(relativeTo: .body) private var minimumDetailsWidth: CGFloat = 260
+    @ScaledMetric(relativeTo: .body) private var minimumDetailsWidth: CGFloat = 288
     @ScaledMetric(relativeTo: .body) private var minimumCartWidth: CGFloat = 420
     @ScaledMetric(relativeTo: .body) private var minimumItemDescriptionWidth: CGFloat = 160
     @ScaledMetric(relativeTo: .body) private var minimumItemPriceWidth: CGFloat = 120
@@ -86,7 +88,7 @@ struct NewQuoteNativeView: View {
         }
         .task(id: availabilityContext) { await loadAvailability() }
         .task(id: auth.user?.id) {
-            guard auth.has("sales.manage") else { return }
+            guard auth.has("sales.manage"), !saving else { return }
             do { try await quote.loadPricingPolicy(force: true) }
             catch { if !(error is CancellationError) { errorMessage = pricingMessage(error) } }
         }
@@ -177,6 +179,13 @@ struct NewQuoteNativeView: View {
     }
 
     private var checkout: some View {
+        GeometryReader { proxy in
+            let inset = max(Theme.Space.lg, (proxy.size.width - SaleCheckoutLayout.maximumWidth) / 2)
+            checkoutContent(division: proxy.activeDivision?.offsetBy(dx: -inset, dy: 0))
+        }
+    }
+
+    private func checkoutContent(division: CGRect?) -> some View {
         ScrollView {
             if !auth.has("sales.manage") {
                 Text("You do not have permission to manage sales.")
@@ -187,11 +196,12 @@ struct NewQuoteNativeView: View {
                     spacing: Theme.Space.xl,
                     minimumDetailsWidth: minimumDetailsWidth,
                     minimumCartWidth: minimumCartWidth,
-                    forceStack: dynamicTypeSize.isAccessibilitySize
+                    forceStack: dynamicTypeSize.isAccessibilitySize,
+                    division: division
                 ) {
                     VStack(alignment: .leading, spacing: Theme.Space.xl) {
                         customerSection
-                        SaleCheckoutSection("Fulfillment & warehouse") {
+                        SaleCheckoutSection(i18n.t("newQuote.fulfillmentWarehouse")) {
                             fulfillmentSection
                             Divider()
                             warehouseSection
@@ -204,7 +214,7 @@ struct NewQuoteNativeView: View {
                         totalsSection
                     }
                 }
-                .frame(maxWidth: 1040)
+                .frame(maxWidth: SaleCheckoutLayout.maximumWidth)
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, Theme.Space.lg)
                 .padding(.vertical, Theme.Space.xl)
@@ -214,7 +224,7 @@ struct NewQuoteNativeView: View {
     }
 
     private var customerSection: some View {
-        SaleCheckoutSection("Customer") {
+        SaleCheckoutSection(i18n.t("newQuote.customer")) {
             if let customer = quote.customer {
                 VStack(alignment: .leading, spacing: Theme.Space.xs) {
                     Text(customer.name)
@@ -253,7 +263,7 @@ struct NewQuoteNativeView: View {
 
     private var pricingSection: some View {
         SaleCheckoutSection(i18n.t("pricing.title")) {
-            if quote.hasUnconfirmedCreation {
+            if quote.hasUnconfirmedCreation && !saving {
                 Text(i18n.t("pricing.unconfirmedCreation")).foregroundStyle(Theme.danger)
                 if auth.has("sales.view") {
                     NavigationLink(i18n.t("pricing.checkSales")) { SalesListNativeView() }
@@ -305,10 +315,12 @@ struct NewQuoteNativeView: View {
         VStack(alignment: .leading, spacing: Theme.Space.md) {
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 12) { fulfillmentButtons }
+                    .fixedSize(horizontal: true, vertical: false)
                 VStack(alignment: .leading, spacing: 12) { fulfillmentButtons }
             }
 
-            Text(i18n.t(fulfillmentTaxHint))
+            if quote.fulfillment != .pickup { SaleShipmentEditor(quote: quote) }
+            Text(i18n.t(quote.manualFreight ? "shipment.manual" : fulfillmentTaxHint))
                 .font(.footnote)
                 .foregroundStyle(Theme.muted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -415,7 +427,7 @@ struct NewQuoteNativeView: View {
                     }
                 }
 
-                Text("Tire availability and stock relief use this warehouse.")
+                Text(i18n.t("newQuote.warehouseHint"))
                     .font(.footnote)
                     .foregroundStyle(
                         warehouses.contains(where: { $0.code == quote.location }) ? Theme.muted : Theme.danger
@@ -434,12 +446,12 @@ struct NewQuoteNativeView: View {
     }
 
     private var linesSection: some View {
-        SaleCheckoutSection("Items") {
+        SaleCheckoutSection(i18n.t("newQuote.items")) {
             if !priceRequest.skuIds.isEmpty {
                 SalePriceHistoryStatusView(history: priceHistory, request: priceRequest)
             }
             if quote.lines.isEmpty {
-                Text("No items yet")
+                Text(i18n.t("newQuote.noItems"))
                     .foregroundStyle(Theme.muted)
             }
 
@@ -516,6 +528,7 @@ struct NewQuoteNativeView: View {
                             if (line.discount ?? 0) > 0 {
                                 RowLine(title: i18n.t("pricing.additionalAdjustment"), trailing: AppFormat.money(line.discount ?? 0))
                             }
+                            customerFetField(line)
                         }
                     }
 
@@ -539,6 +552,7 @@ struct NewQuoteNativeView: View {
                         .font(.caption)
                     }
 
+                    RowLine(title: i18n.t("saleForm.lineTotal"), trailing: AppFormat.money(line.lineTotal))
                     AdaptiveStack(spacing: Theme.Space.md, stacked: dynamicTypeSize >= .xxLarge) {
                         Text("Qty \(line.qty)")
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -578,7 +592,7 @@ struct NewQuoteNativeView: View {
                 Button {
                     openPicker(.tire)
                 } label: {
-                    Label("Add tire", systemImage: "plus")
+                    Label(i18n.t("newQuote.tireButton"), systemImage: "plus")
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 }
                 .disabled(quote.location.nilIfBlank == nil)
@@ -586,7 +600,7 @@ struct NewQuoteNativeView: View {
                 Button {
                     openPicker(.service)
                 } label: {
-                    Label("Add service", systemImage: "plus")
+                    Label(i18n.t("newQuote.serviceButton"), systemImage: "plus")
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 }
             }
@@ -598,9 +612,34 @@ struct NewQuoteNativeView: View {
         pickerDestination = destination
     }
 
+    @ViewBuilder
+    private func customerFetField(_ line: QuoteLine) -> some View {
+        let label = i18n.t("saleForm.customerFet")
+        AdaptiveStack {
+            Text(label)
+                .font(.subheadline)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            TextField("0.00", text: Binding(
+                get: { line.customerFetText ?? "" },
+                set: { quote.updateCustomerFet(line.id, text: $0) }
+            ))
+            .keyboardType(.decimalPad)
+            .textFieldStyle(.roundedBorder)
+            .focused($focusedField, equals: .customerFet(line.id))
+            .multilineTextAlignment(.trailing)
+            .monospacedDigit()
+            .frame(maxWidth: dynamicTypeSize.isAccessibilitySize ? .infinity : 130, minHeight: 44)
+            .accessibilityLabel("\(label) · \(line.description)")
+        }
+        if !line.hasValidCustomerFet {
+            InlineErrorText(message: i18n.t("saleForm.invalidCustomerFet"))
+        }
+    }
+
     private var totalsSection: some View {
-        SaleCheckoutSection("Totals") {
-            RowLine(title: "Subtotal", trailing: AppFormat.money(quote.subtotal))
+        SaleCheckoutSection(i18n.t("newQuote.totals")) {
+            if quote.deliveryFee > 0 { RowLine(title: i18n.t("shipment.fee"), trailing: AppFormat.money(quote.deliveryFee)) }
+            RowLine(title: i18n.t("newQuote.subtotal"), trailing: AppFormat.money(quote.subtotal))
 
             if quote.taxLookupInProgress {
                 HStack(spacing: Theme.Space.sm) {
@@ -620,7 +659,7 @@ struct NewQuoteNativeView: View {
                 }
             }
 
-            if quote.overrideTaxRate {
+            if quote.overrideTaxRate && !quote.manualFreight {
                 Text(i18n.t("newQuote.taxRateOverride"))
                     .font(.footnote)
                     .foregroundStyle(Theme.muted)
@@ -635,7 +674,7 @@ struct NewQuoteNativeView: View {
                     .foregroundStyle(Theme.muted)
             }
 
-            if auth.user?.isAdmin == true {
+            if auth.user?.isAdmin == true && !quote.manualFreight {
                 AdaptiveStack {
                     Text(i18n.t("newQuote.taxRateLabel"))
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -687,10 +726,10 @@ struct NewQuoteNativeView: View {
             .accessibilityElement(children: .combine)
 
             AdaptiveStack {
-                TextField("Round total", text: $roundTarget)
+                TextField(i18n.t("newQuote.roundTotal"), text: $roundTarget)
                     .keyboardType(.decimalPad)
                     .focused($focusedField, equals: .roundTarget)
-                Button("Apply") {
+                Button(i18n.t("newQuote.roundApply")) {
                     if let target = Double(roundTarget) {
                         quote.roundTotal(to: target)
                         priceDrafts.removeAll()
@@ -710,8 +749,16 @@ struct NewQuoteNativeView: View {
                     .foregroundStyle(Theme.danger)
             }
 
-            PrimaryButton(title: buttonTitle, loading: saving, disabled: !canSubmit) {
-                Task { await submit() }
+            PrimaryButton(title: buttonTitle, loading: quote.submission == .primary, disabled: !canSubmit) {
+                Task { await submit(.primary) }
+            }
+            if auth.has("sales.view") && (quote.canSaveNewDraft || quote.submission == .saveDraft) {
+                SecondaryButton(
+                    title: i18n.t(quote.submission == .saveDraft ? "newQuote.savingDraft" : "newQuote.saveDraft"),
+                    disabled: !canSubmit
+                ) {
+                    Task { await submit(.saveDraft) }
+                }
             }
         }
     }
@@ -795,10 +842,12 @@ struct NewQuoteNativeView: View {
             && !quote.lines.isEmpty
             && !quote.taxLookupInProgress
             && quote.taxLookupError == nil
+            && quote.shipmentIssue == nil
             && quote.pricingEnabled != nil
             && quote.pricingError == nil
             && !quote.pricingLoading
             && !quote.hasUnresolvedPrices
+            && quote.lines.allSatisfy(\.hasValidCustomerFet)
             && !loadingPricePreview
             && !quote.hasUnconfirmedCreation
             && !(loadingAvailability && quote.lines.contains(where: { $0.itemType == "SKU" }))
@@ -814,24 +863,25 @@ struct NewQuoteNativeView: View {
     }
 
     private var buttonTitle: String {
-        if saving { return quote.editingSaleId == nil ? "Confirming..." : "Saving..." }
+        if quote.submission == .primary { return quote.editingSaleId == nil ? "Confirming..." : "Saving..." }
         if quote.pendingConfirmationSaleId != nil { return "Retry confirmation" }
-        if quote.hasUnconfirmedCreation { return i18n.t("pricing.checkSales") }
+        if !saving && quote.hasUnconfirmedCreation { return i18n.t("pricing.checkSales") }
         return quote.editingSaleId == nil ? "Confirm & invoice" : "Save changes"
     }
 
     @MainActor
-    private func submit() async {
-        guard !saving else { return }
+    private func submit(_ intent: QuoteStore.Submission) async {
+        guard canSubmit, intent != .saveDraft || auth.has("sales.view"),
+              quote.beginSubmission(intent) else { return }
         let generation = quote.generation
         let session = AppSessionIdentity(auth)
-        saving = true
         errorMessage = nil
-        defer { saving = false }
+        defer { quote.endSubmission(for: generation) }
 
         do {
             try await quote.loadPricingPolicy(force: true)
-            guard quote.isCurrent(generation), session.isCurrent(auth) else { return }
+            guard quote.isCurrent(generation), session.isCurrent(auth), auth.has("sales.manage"),
+                  intent != .saveDraft || quote.canSaveNewDraft else { return }
             let input = try quote.saleInput()
             if let editingId = quote.editingSaleId {
                 _ = try await SalesAPI().update(id: editingId, body: input)
@@ -875,6 +925,17 @@ struct NewQuoteNativeView: View {
                         throw error
                     }
                     guard quote.isCurrent(generation), session.isCurrent(auth) else { return }
+                    if intent == .saveDraft {
+                        // A saved draft ends here, even if a later detail load
+                        // fails. It must never fall into confirmation retries.
+                        quote.clear()
+                        applyDefaultWarehouse()
+                        BrowsingRecords.changed(.sale, id: sale.id)
+                        if auth.has("sales.view") && navigation.activeDestinationKey == "newQuote" {
+                            navigation.append(.saleDetail(sale.id), to: "newQuote")
+                        }
+                        return
+                    }
                     quote.pendingConfirmationSaleId = sale.id
                     quote.pendingCreationInput = nil
                     quote.pendingCreationIdempotencyKey = nil
@@ -993,7 +1054,7 @@ private struct SaleCheckoutSection<Content: View>: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            Text(LocalizedStringKey(title))
+            Text(title)
                 .font(.subheadline)
                 .foregroundStyle(Theme.muted)
                 .padding(.horizontal, Theme.Space.xs)
@@ -1011,56 +1072,71 @@ private struct SaleCheckoutSection<Content: View>: View {
 }
 
 /// Keeps both checkout columns mounted while the available width changes.
-private struct SaleCheckoutLayout: Layout {
+struct SaleCheckoutLayout: Layout {
+    static let maximumWidth: CGFloat = 1040
+
     let spacing: CGFloat
     let minimumDetailsWidth: CGFloat
     let minimumCartWidth: CGFloat
     let forceStack: Bool
+    let division: CGRect?
+
+    private var splitWidth: CGFloat {
+        max(BrowsingWorkspaceLayout.minimumSplitWidth, minimumDetailsWidth + spacing + minimumCartWidth)
+    }
+
+    /// Column positions are relative to the inset scroll content. On a partial
+    /// fold each column can use the same narrow layout supported on a phone.
+    func columns(width: CGFloat) -> (details: Range<CGFloat>, cart: Range<CGFloat>, stacked: Bool) {
+        if let division, division.height > division.width, division.width > 0,
+           division.minX > 0, division.maxX < width {
+            let margin = max(0, (spacing - division.width) / 2)
+            let leading = CGFloat.zero..<max(0, division.minX - margin)
+            let trailing = min(width, division.maxX + margin)..<width
+            if !forceStack, leading.upperBound >= 288, width - trailing.lowerBound >= 288 {
+                return (leading, trailing, false)
+            }
+            let wider = leading.upperBound >= width - trailing.lowerBound ? leading : trailing
+            return (wider, wider, true)
+        }
+        guard !forceStack, width >= splitWidth else {
+            let inset = max(0, (width - 720) / 2)
+            let single = inset..<(width - inset)
+            return (single, single, true)
+        }
+        let details = min(max(minimumDetailsWidth, width * 0.31), max(minimumDetailsWidth, 320))
+        return (0..<details, (details + spacing)..<width, false)
+    }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         guard subviews.count == 2 else { return .zero }
-        return measurements(proposal: proposal, subviews: subviews).size
+        let width = max(0, proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? splitWidth)
+        let layout = columns(width: width)
+        let details = subviews[0].sizeThatFits(self.proposal(for: layout.details))
+        let cart = subviews[1].sizeThatFits(self.proposal(for: layout.cart))
+        let height = layout.stacked ? details.height + spacing + cart.height : max(details.height, cart.height)
+        return CGSize(width: width, height: height)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         guard subviews.count == 2 else { return }
-        let measured = measurements(proposal: ProposedViewSize(width: bounds.width, height: nil), subviews: subviews)
+        let layout = columns(width: bounds.width)
+        let details = self.proposal(for: layout.details)
+        let cartY = layout.stacked ? subviews[0].sizeThatFits(details).height + spacing : 0
         subviews[0].place(
-            at: CGPoint(x: bounds.minX, y: bounds.minY),
+            at: CGPoint(x: bounds.minX + layout.details.lowerBound, y: bounds.minY),
             anchor: .topLeading,
-            proposal: ProposedViewSize(width: measured.details.width, height: nil)
+            proposal: details
         )
         subviews[1].place(
-            at: CGPoint(
-                x: measured.stacked ? bounds.minX : bounds.minX + measured.details.width + spacing,
-                y: measured.stacked ? bounds.minY + measured.details.height + spacing : bounds.minY
-            ),
+            at: CGPoint(x: bounds.minX + layout.cart.lowerBound, y: bounds.minY + cartY),
             anchor: .topLeading,
-            proposal: ProposedViewSize(width: measured.cart.width, height: nil)
+            proposal: self.proposal(for: layout.cart)
         )
     }
 
-    private func measurements(
-        proposal: ProposedViewSize,
-        subviews: Subviews
-    ) -> (size: CGSize, details: CGSize, cart: CGSize, stacked: Bool) {
-        let splitWidth = max(760, minimumDetailsWidth + spacing + minimumCartWidth)
-        let availableWidth = max(0, proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? splitWidth)
-        let stacked = forceStack || availableWidth < splitWidth
-        let width = stacked ? min(availableWidth, 720) : availableWidth
-        let detailsWidth = stacked ? width : min(
-            max(minimumDetailsWidth, width * 0.31),
-            max(minimumDetailsWidth, 320)
-        )
-        let cartWidth = stacked ? width : max(0, width - detailsWidth - spacing)
-        let details = subviews[0].sizeThatFits(ProposedViewSize(width: detailsWidth, height: nil))
-        let cart = subviews[1].sizeThatFits(ProposedViewSize(width: cartWidth, height: nil))
-        return (
-            CGSize(width: width, height: stacked ? details.height + spacing + cart.height : max(details.height, cart.height)),
-            CGSize(width: detailsWidth, height: details.height),
-            CGSize(width: cartWidth, height: cart.height),
-            stacked
-        )
+    private func proposal(for column: Range<CGFloat>) -> ProposedViewSize {
+        ProposedViewSize(width: column.upperBound - column.lowerBound, height: nil)
     }
 }
 
@@ -1173,9 +1249,6 @@ struct EditSaleNativeView: View {
         do {
             let sale = try await SalesAPI().get(id: id)
             guard !Task.isCancelled, quote.isCurrent(generation), session.isCurrent(auth) else { return }
-            guard sale.fulfillment != .freight else {
-                throw APIError(status: 400, message: "sales.freightEditInWeb")
-            }
             guard sale.status == "DRAFT" else {
                 throw APIError(status: 400, message: "This sale is no longer editable (\(sale.status)).")
             }
@@ -1240,8 +1313,20 @@ struct SkuDetailNativeView: View {
     @EnvironmentObject private var auth: AuthStore
     @EnvironmentObject private var i18n: I18nStore
 
-    let sku: TireSku
-    var initialLocation: String? = nil
+    @State private var showingPhotos = false
+    @State private var refreshed: TireSku?
+    @State private var needsReload = false
+    @State private var reloading = false
+    @State private var reloadError: String?
+    private let original: TireSku
+    private let initialLocation: String?
+
+    init(sku: TireSku, initialLocation: String? = nil) {
+        self.original = sku
+        self.initialLocation = initialLocation
+    }
+
+    private var sku: TireSku { refreshed ?? original }
 
     private var onHand: Int {
         sku.inventory.reduce(0) { $0 + $1.qtyOnHand }
@@ -1249,6 +1334,12 @@ struct SkuDetailNativeView: View {
 
     var body: some View {
         List {
+            if let reloadError {
+                InlineErrorText(message: reloadError)
+                Button(i18n.t("common.retry")) { Task { await reload() } }
+            } else if needsReload {
+                ProgressView()
+            }
             Section {
                 RowLine(title: "\(sku.size) - \(sku.brand)", subtitle: "\(sku.model) - \(sku.sku)", trailing: sku.active ? "Active" : "Inactive")
                 RowLine(title: "On hand", trailing: String(onHand))
@@ -1257,6 +1348,8 @@ struct SkuDetailNativeView: View {
                 RowLine(title: i18n.t("sku.fleet"), trailing: sku.priceFleet.map(AppFormat.money) ?? i18n.t("salePrice.fleetUnset"))
                 RowLine(title: "Cost", trailing: AppFormat.money(sku.priceCost))
             }
+
+            SkuPurchasingSection(sku: sku).id(sku.id)
 
             Section("Inventory") {
                 ForEach(sku.inventory) { item in
@@ -1268,10 +1361,13 @@ struct SkuDetailNativeView: View {
                 }
             }
 
-            Section("Specs") {
-                RowLine(title: "Category", trailing: sku.category)
-                RowLine(title: "Position", trailing: sku.position)
-                RowLine(title: "Segment", trailing: sku.segment ?? "-")
+            Section(i18n.shop("Specifications", "规格参数")) {
+                if let code = sku.itemCode?.nilIfBlank { RowLine(title: CatalogField.itemCode.title(i18n), trailing: code) }
+                if let code = sku.productCode?.nilIfBlank { RowLine(title: CatalogField.productCode.title(i18n), trailing: code) }
+                if let notes = sku.notes?.nilIfBlank { Text(notes).textSelection(.enabled) }
+                ForEach([CatalogField.category, .position, .segment], id: \.self) { field in
+                    RowLine(title: field.title(i18n), trailing: field.value(for: sku, at: nil, attributes: [], i18n: i18n) ?? "—")
+                }
                 RowLine(title: "Reorder point", trailing: "\(sku.reorderPoint)")
                 RowLine(title: "LI & SR", trailing: sku.loadIndex ?? "-")
                 RowLine(title: "Tread depth", trailing: sku.treadDepth32 ?? "-")
@@ -1282,13 +1378,16 @@ struct SkuDetailNativeView: View {
 
             Section {
                 if auth.has("inventory.manage") {
+                    Button { showingPhotos = true } label: {
+                        Label(i18n.t("skuImages.title"), systemImage: "photo.on.rectangle")
+                    }
                     NavigationLink("Edit tire") {
-                        SkuFormNativeView(editing: sku)
+                        SkuFormNativeView(editing: sku, onSaved: { needsReload = true })
                     }
                 }
                 if auth.canActOrRequest("inventory.adjust") {
                     NavigationLink("Adjust stock") {
-                        AdjustStockNativeView(sku: sku, initialLocation: initialLocation)
+                        AdjustStockNativeView(sku: sku, initialLocation: initialLocation, onSaved: { needsReload = true })
                     }
                 }
                 NavigationLink("Stock history") {
@@ -1300,8 +1399,30 @@ struct SkuDetailNativeView: View {
                     }
                 }
             }
+            .disabled(needsReload || reloading)
         }
         .navigationTitle("Tire")
+        .refreshable { await reload() }
+        .task(id: needsReload) { if needsReload { await reload() } }
+        .sheet(isPresented: $showingPhotos) {
+            SkuImagesManagementSheet(skuId: sku.id, skuLabel: sku.sku)
+        }
+    }
+
+    @MainActor private func reload() async {
+        guard !reloading else { return }
+        let session = AppSessionIdentity(auth)
+        reloading = true
+        reloadError = nil
+        defer { reloading = false }
+        do {
+            let updated = try await InventoryAPI().getSku(id: original.id)
+            guard !Task.isCancelled, session.isCurrent(auth) else { return }
+            refreshed = updated
+            needsReload = false
+        } catch {
+            if !Task.isCancelled, session.isCurrent(auth) { reloadError = error.localizedDescription }
+        }
     }
 }
 
@@ -1470,13 +1591,21 @@ struct SkuAddToQuoteView: View {
 }
 
 struct SkuFormNativeView: View {
+    @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var auth: AuthStore
     @EnvironmentObject private var i18n: I18nStore
 
     let editing: TireSku?
+    var onSaved: (() -> Void)? = nil
 
     @State private var sku = ""
+    @State private var itemCode = ""
+    @State private var productCode = ""
+    @State private var notes = ""
+    @State private var attributes: [TireAttribute]?
+    @State private var attributeError: String?
+    @State private var seeded = false
     @State private var brand = ""
     @State private var model = ""
     @State private var size = ""
@@ -1501,29 +1630,40 @@ struct SkuFormNativeView: View {
         Form {
             Section("Tire") {
                 if editing != nil {
-                    TextField(i18n.t("sku.fieldSku"), text: $sku)
+                    catalogField(.sku, $sku, required: true)
                 } else {
+                    let preview = SkuPreview.code(size: size, ply: plyRating, model: model, brand: brand, position: position)
+                    if !preview.isEmpty {
+                        Text(preview).font(.subheadline.monospaced().bold()).textSelection(.enabled)
+                    }
                     Text(i18n.t("sku.autoGenerated"))
                         .font(.footnote)
                         .foregroundStyle(Theme.muted)
                 }
-                TextField("Brand", text: $brand)
-                TextField(i18n.t("sku.fieldModel"), text: $model)
-                TextField("Size", text: $size)
-                TextField("Category", text: $category)
-                TextField("Position", text: $position)
-                TextField("Segment", text: $segment)
+                catalogField(.itemCode, $itemCode)
+                catalogField(.productCode, $productCode)
+                catalogField(.brand, $brand, required: true)
+                catalogField(.model, $model, required: true)
+                catalogField(.size, $size, required: true)
+                if let attributes {
+                    attributePicker(.category, $category, attributes)
+                    attributePicker(.position, $position, attributes)
+                    attributePicker(.segment, $segment, attributes)
+                } else if let attributeError {
+                    InlineErrorText(message: attributeError)
+                    Button(i18n.t("common.retry")) { Task { await loadAttributes() } }
+                } else {
+                    ProgressView()
+                }
+                catalogField(.notes, $notes)
             }
 
-            Section("Specs") {
-                TextField("LI & SR", text: $loadIndex)
-                TextField("Tread depth", text: $treadDepth32)
-                    .keyboardType(.decimalPad)
-                TextField("Max load", text: $maxLoadSingleLb)
-                    .keyboardType(.numberPad)
-                TextField("Weight", text: $weightLb)
-                    .keyboardType(.decimalPad)
-                TextField("Ply rating", text: $plyRating)
+            Section(i18n.shop("Specifications", "规格参数")) {
+                catalogField(.loadIndex, $loadIndex)
+                catalogField(.treadDepth, $treadDepth32, keyboard: .decimalPad)
+                catalogField(.maxLoad, $maxLoadSingleLb, keyboard: .numberPad)
+                catalogField(.weight, $weightLb, keyboard: .decimalPad)
+                catalogField(.plyRating, $plyRating)
             }
 
             Section("Pricing") {
@@ -1545,15 +1685,25 @@ struct SkuFormNativeView: View {
                     Text(i18n.t("sku.pricingPermissionRequired"))
                         .foregroundStyle(Theme.muted)
                 }
-                TextField("Cost", text: $priceCost)
-                    .keyboardType(.decimalPad)
-                TextField("Reorder point", text: $reorderPoint)
-                    .keyboardType(.numberPad)
+                switch StandardSkuPrice.readiness(wholesale: priceWholesale, fleet: priceFleet, retail: priceRetail) {
+                case .incomplete:
+                    Text(i18n.shop("Set all three prices above zero before enabling the new pricing policy.", "启用新定价政策前，请填写三个正数价格。"))
+                        .font(.footnote).foregroundStyle(Theme.muted)
+                case .unusualOrder:
+                    Label(i18n.shop("Check the price order with an administrator. Wholesale should be below fleet, and fleet below retail.", "价格顺序不常见，请与管理员确认批发价 < 车队价 < 零售价。"), systemImage: "exclamationmark.triangle")
+                        .font(.footnote).foregroundStyle(Theme.warning)
+                case .ready: EmptyView()
+                }
+                catalogField(.priceCost, $priceCost, keyboard: .decimalPad)
+                catalogField(.reorderPoint, $reorderPoint, keyboard: .numberPad)
                 if editing != nil {
                     Toggle("Active", isOn: $active)
                 }
             }
 
+            if !validSpecs {
+                InlineErrorText(message: i18n.shop("Enter nonnegative numbers. Max load and reorder point must be whole numbers.", "请输入非负数。最大载重和补货点必须为整数。"))
+            }
             if let errorMessage {
                 Section {
                     Text(errorMessage)
@@ -1570,6 +1720,53 @@ struct SkuFormNativeView: View {
         }
         .navigationTitle(editing == nil ? "New tire" : "Edit tire")
         .onAppear(perform: seed)
+        .task { if attributes == nil { await loadAttributes() } }
+        .disabled(saving)
+    }
+
+    private func catalogField(_ field: CatalogField, _ value: Binding<String>,
+                              required: Bool = false, keyboard: UIKeyboardType = .default) -> some View {
+        let title = field.title(i18n) + (required ? " *" : "")
+        return AdaptiveStack {
+            Text(title)
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
+                .accessibilityHidden(true)
+            TextField(title, text: value, prompt: Text("—"), axis: .vertical)
+                .lineLimit(field == .notes ? 2...6 : 1...3)
+                .multilineTextAlignment(textSize.isAccessibilitySize ? .leading : .trailing)
+                .keyboardType(keyboard)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .frame(minWidth: 90, maxWidth: .infinity)
+                .accessibilityLabel(title)
+        }
+    }
+
+    private func attributePicker(_ field: CatalogField, _ value: Binding<String>, _ list: [TireAttribute]) -> some View {
+        let options = list.filter { $0.kind == field.rawValue.uppercased() && $0.active }
+        return Picker(field.title(i18n) + (field == .segment ? "" : " *"), selection: value) {
+            Text(field == .segment ? "—" : i18n.t("common.select")).tag("")
+            if !value.wrappedValue.isEmpty, !options.contains(where: { $0.value == value.wrappedValue }) {
+                Text(value.wrappedValue).tag(value.wrappedValue)
+            }
+            ForEach(options) { option in
+                Text(option.displayLabel(i18n.language)).tag(option.value)
+            }
+        }
+    }
+
+    @MainActor private func loadAttributes() async {
+        attributeError = nil
+        do { attributes = try await TireAttributesAPI().list() }
+        catch { attributeError = error.localizedDescription }
+    }
+
+    private var validSpecs: Bool {
+        let decimals = [treadDepth32, weightLb, priceCost].compactMap { $0.nilIfBlank }
+        let integers = [maxLoadSingleLb, reorderPoint].compactMap { $0.nilIfBlank }
+        return decimals.allSatisfy { Double($0).map { $0.isFinite && $0 >= 0 } == true }
+            && integers.allSatisfy { Int32($0).map { $0 >= 0 } == true }
     }
 
     private var canManagePrices: Bool { auth.has("pricing.manage") }
@@ -1578,14 +1775,14 @@ struct SkuFormNativeView: View {
         LabeledContent(title) {
             TextField("0.00", text: text)
                 .keyboardType(.decimalPad)
-                .multilineTextAlignment(.trailing)
+                .multilineTextAlignment(textSize.isAccessibilitySize ? .leading : .trailing)
                 .accessibilityLabel(title)
                 .frame(minWidth: 90)
         }
     }
 
     private var isValid: Bool {
-        (editing == nil || sku.nilIfBlank != nil)
+        attributes != nil && validSpecs && (editing == nil || sku.nilIfBlank != nil)
             && brand.nilIfBlank != nil && model.nilIfBlank != nil && size.nilIfBlank != nil
             && category.nilIfBlank != nil && position.nilIfBlank != nil
             && (!canManagePrices || validStandardPrices)
@@ -1601,7 +1798,11 @@ struct SkuFormNativeView: View {
     }
 
     private func seed() {
-        guard let editing, sku.isEmpty else { return }
+        guard let editing, !seeded else { return }
+        seeded = true
+        itemCode = editing.itemCode ?? ""
+        productCode = editing.productCode ?? ""
+        notes = editing.notes ?? ""
         sku = editing.sku
         brand = editing.brand
         model = editing.model
@@ -1632,7 +1833,7 @@ struct SkuFormNativeView: View {
             errorMessage = i18n.t("sku.pricingPermissionRequired")
             return
         }
-        guard isValid else { return }
+        guard isValid, !saving else { return }
         saving = true
         errorMessage = nil
 
@@ -1647,18 +1848,21 @@ struct SkuFormNativeView: View {
                     position: position,
                     segment: segment.nilIfBlank,
                     loadIndex: loadIndex.nilIfBlank,
-                    treadDepth32: Double(treadDepth32),
-                    maxLoadSingleLb: Int(maxLoadSingleLb),
-                    weightLb: Double(weightLb),
+                    treadDepth32: treadDepth32.nilIfBlank.flatMap(Double.init),
+                    maxLoadSingleLb: maxLoadSingleLb.nilIfBlank.flatMap(Int.init),
+                    weightLb: weightLb.nilIfBlank.flatMap(Double.init),
                     plyRating: plyRating.nilIfBlank,
                     priceWholesale: canManagePrices && priceWholesale != (editing.priceWholesale ?? "") ? priceWholesale.nilIfBlank.flatMap(StandardSkuPrice.parse) : nil,
                     clearPriceWholesale: canManagePrices && priceWholesale != (editing.priceWholesale ?? "") && priceWholesale.nilIfBlank == nil,
                     priceFleet: canManagePrices && priceFleet != (editing.priceFleet ?? "") ? priceFleet.nilIfBlank.flatMap(StandardSkuPrice.parse) : nil,
                     clearPriceFleet: canManagePrices && priceFleet != (editing.priceFleet ?? "") && priceFleet.nilIfBlank == nil,
                     priceRetail: canManagePrices && priceRetail != editing.priceRetail ? StandardSkuPrice.parse(priceRetail) : nil,
-                    priceCost: Double(priceCost),
-                    reorderPoint: Int(reorderPoint),
-                    active: active
+                    priceCost: priceCost.nilIfBlank.flatMap(Double.init),
+                    reorderPoint: reorderPoint.nilIfBlank.flatMap(Int.init),
+                    active: active,
+                    itemCode: itemCode == (editing.itemCode ?? "") ? nil : itemCode.trimmingCharacters(in: .whitespacesAndNewlines),
+                    productCode: productCode == (editing.productCode ?? "") ? nil : productCode.trimmingCharacters(in: .whitespacesAndNewlines),
+                    notes: notes == (editing.notes ?? "") ? nil : notes.trimmingCharacters(in: .whitespacesAndNewlines)
                 ))
                 BrowsingRecords.changed(.inventory, id: updated.id)
             } else {
@@ -1670,19 +1874,23 @@ struct SkuFormNativeView: View {
                     position: position,
                     segment: segment.nilIfBlank,
                     loadIndex: loadIndex.nilIfBlank,
-                    treadDepth32: Double(treadDepth32),
-                    maxLoadSingleLb: Int(maxLoadSingleLb),
-                    weightLb: Double(weightLb),
+                    treadDepth32: treadDepth32.nilIfBlank.flatMap(Double.init),
+                    maxLoadSingleLb: maxLoadSingleLb.nilIfBlank.flatMap(Int.init),
+                    weightLb: weightLb.nilIfBlank.flatMap(Double.init),
                     plyRating: plyRating.nilIfBlank,
                     priceRetail: StandardSkuPrice.parse(priceRetail) ?? 0,
                     priceWholesale: priceWholesale.nilIfBlank.flatMap(StandardSkuPrice.parse),
                     priceFleet: priceFleet.nilIfBlank.flatMap(StandardSkuPrice.parse),
-                    priceCost: Double(priceCost),
-                    reorderPoint: Int(reorderPoint),
-                    active: active
+                    priceCost: priceCost.nilIfBlank.flatMap(Double.init),
+                    reorderPoint: reorderPoint.nilIfBlank.flatMap(Int.init),
+                    active: active,
+                    itemCode: itemCode.nilIfBlank,
+                    productCode: productCode.nilIfBlank,
+                    notes: notes.nilIfBlank
                 ))
                 BrowsingRecords.changed(.inventory, id: created.id)
             }
+            onSaved?()
             dismiss()
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "Something went wrong."
@@ -1709,6 +1917,7 @@ struct AdjustStockNativeView: View {
 
     let sku: TireSku
     let initialLocation: String?
+    private let onSaved: (() -> Void)?
 
     @State private var sign = 1
     @State private var quantity = ""
@@ -1722,9 +1931,10 @@ struct AdjustStockNativeView: View {
     @State private var errorMessage: String?
     @State private var approvalRequestId: String?
 
-    init(sku: TireSku, initialLocation: String? = nil) {
+    init(sku: TireSku, initialLocation: String? = nil, onSaved: (() -> Void)? = nil) {
         self.sku = sku
         self.initialLocation = initialLocation
+        self.onSaved = onSaved
         let seedLocation = initialLocation?.nilIfBlank
             ?? sku.inventory.first(where: { $0.qtyOnHand > 0 })?.location
             ?? sku.inventory.first?.location
@@ -1876,6 +2086,7 @@ struct AdjustStockNativeView: View {
             switch result {
             case .immediate:
                 BrowsingRecords.changed(.inventory, id: sku.id)
+                onSaved?()
                 dismiss()
             case .approval(let request):
                 approvalRequestId = request.id
@@ -3584,7 +3795,11 @@ struct ReturnRefundSelection {
 }
 
 struct StartReturnNativeView: View {
-    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var i18n: I18nStore
+    @State private var options = ReturnOptions()
+    @State private var pricing = false
+    @State private var createdId: String?
+    @State private var uncertain = false
     @EnvironmentObject private var auth: AuthStore
 
     let saleId: String
@@ -3601,72 +3816,101 @@ struct StartReturnNativeView: View {
     @State private var selectedQuantities: [String: Int] = [:]
 
     var body: some View {
+        if let createdId {
+            ReturnDetailNativeView(id: createdId)
+        } else {
+            form
+        }
+    }
+
+    private var form: some View {
         AsyncContentView(load: { try await ReturnsAPI().returnable(saleId: saleId) }) { returnable in
             Form {
-                Section("Sale") {
-                    RowLine(title: saleRef ?? returnable.saleRef ?? "Sale", subtitle: returnable.saleStatus)
-                    RowLine(title: "Returnable lines", trailing: "\(returnable.lines.count)")
+                Section(i18n.plan("Sale", "销售单")) {
+                    RowLine(title: saleRef ?? returnable.saleRef ?? i18n.plan("Sale", "销售单"), subtitle: i18n.t("status.\(returnable.saleStatus)"))
+                    RowLine(title: i18n.plan("Returnable lines", "可退货明细"), trailing: "\(returnable.lines.count)")
                 }
 
-                Section("Return") {
-                    Picker("Refund method", selection: Binding(
-                        get: { refundSelection.method },
-                        set: { refundSelection.selectMethod($0) }
-                    )) {
-                        Text("Store credit").tag("STORE_CREDIT")
-                        Text("Original").tag("ORIGINAL")
-                        Text("Cash").tag("CASH")
-                        Text("Check").tag("CHECK")
-                        Text("Card").tag("CARD")
-                    }
-                    if refundSelection.requiresPaymentMethod {
-                        if loadingRefundMethods {
-                            ProgressView("Loading payment methods...")
-                        } else if let refundMethodsError {
-                            Text(refundMethodsError).foregroundStyle(Theme.danger)
-                            Button("Retry payment methods") { Task { await loadRefundMethods() } }
-                        } else {
-                            Picker("Payment method", selection: $refundSelection.paymentMethodId) {
-                                Text("Choose payment method").tag("")
-                                ForEach(ReturnRefundSelection.availableMethods(refundMethods)) { method in
-                                    Text("\(method.name) — \(method.account.name) (\(method.account.code))")
-                                        .tag(method.id)
-                                }
+                ReturnOptionsFields(sale: returnable, options: $options, pricing: $pricing)
+                Section(i18n.plan("Refund", "退款")) {
+                    if !options.replacing {
+                        Picker(i18n.plan("Refund method", "退款方式"), selection: Binding(
+                            get: { refundSelection.method },
+                            set: { refundSelection.selectMethod($0) }
+                        )) {
+                            Text(i18n.plan("Store credit", "店内余额")).tag("STORE_CREDIT")
+                            if returnable.originalPaymentMethodId != nil {
+                                Text(returnable.originalPaymentMethodName?.nilIfBlank ?? i18n.plan("Original tender", "原付款方式")).tag("ORIGINAL")
                             }
-                            if ReturnRefundSelection.availableMethods(refundMethods).isEmpty {
-                                Text("No active refund payment methods are available.")
-                                    .foregroundStyle(Theme.muted)
+                            Text(i18n.plan("Cash", "现金")).tag("CASH")
+                            Text(i18n.plan("Check", "支票")).tag("CHECK")
+                            Text(i18n.plan("Card", "银行卡")).tag("CARD")
+                        }
+                        if refundSelection.requiresPaymentMethod {
+                            if loadingRefundMethods {
+                                ProgressView(i18n.plan("Loading payment methods...", "正在加载付款方式…"))
+                            } else if let refundMethodsError {
+                                Text(refundMethodsError).foregroundStyle(Theme.danger)
+                                Button(i18n.plan("Retry payment methods", "重新加载付款方式")) { Task { await loadRefundMethods() } }
+                            } else {
+                                Picker(i18n.plan("Payment method", "付款方式"), selection: $refundSelection.paymentMethodId) {
+                                    Text(i18n.plan("Choose payment method", "请选择付款方式")).tag("")
+                                    ForEach(ReturnRefundSelection.availableMethods(refundMethods)) { method in
+                                        Text("\(method.name) — \(method.account.name) (\(method.account.code))")
+                                            .tag(method.id)
+                                    }
+                                }
+                                if ReturnRefundSelection.availableMethods(refundMethods).isEmpty {
+                                    Text(i18n.plan("No active refund payment methods are available.", "暂无可用的退款方式。"))
+                                        .foregroundStyle(Theme.muted)
+                                }
                             }
                         }
                     }
-                    TextField("Reason", text: $reason)
-                    TextField("Notes", text: $notes, axis: .vertical)
+                    TextField(i18n.plan("Reason", "原因"), text: $reason)
+                    TextField(i18n.plan("Notes", "备注"), text: $notes, axis: .vertical)
                 }
 
-                Section("Lines") {
+                Section(i18n.plan("Lines", "明细")) {
                     ForEach(returnable.lines, id: \.saleLineId) { line in
                         VStack(alignment: .leading, spacing: Theme.Space.sm) {
                             Toggle(isOn: includedBinding(lineId: line.saleLineId, maximum: line.qtyRemaining)) {
                                 RowLine(
                                     title: line.description,
-                                    subtitle: "\(line.qtyRemaining) remaining",
+                                    subtitle: i18n.plan("\(line.qtyRemaining) remaining of \(line.qtySold)", "共售 \(line.qtySold) 件，可退 \(line.qtyRemaining) 件"),
                                     trailing: AppFormat.money(line.unitPrice)
                                 )
                             }
+                            .disabled(line.qtyRemaining <= 0)
 
                             if selectedQuantity(for: line.saleLineId) > 0 {
                                 Stepper(
-                                    "Quantity: \(selectedQuantity(for: line.saleLineId))",
+                                    i18n.plan("Quantity", "数量") + " · \(selectedQuantity(for: line.saleLineId))",
                                     value: quantityBinding(lineId: line.saleLineId, maximum: line.qtyRemaining),
                                     in: 1...max(1, line.qtyRemaining)
                                 )
                                 .font(.subheadline)
+                                if options.type == "WARRANTY" {
+                                    Label(i18n.plan("Defective tires are scrapped.", "质保退回的故障轮胎将报废。"), systemImage: "trash")
+                                        .font(.footnote).foregroundStyle(.secondary)
+                                } else {
+                                    Picker(i18n.plan("Inventory", "库存处理"), selection: Binding(
+                                        get: { options.scrap.contains(line.saleLineId) },
+                                        set: { scrap in
+                                            if scrap { options.scrap.insert(line.saleLineId) }
+                                            else { options.scrap.remove(line.saleLineId) }
+                                        })) {
+                                        Text(i18n.plan("Restock", "重新入库")).tag(false)
+                                        Text(i18n.plan("Scrap", "报废")).tag(true)
+                                    }
+                                }
                             }
                         }
                         .padding(.vertical, Theme.Space.xs)
                     }
                 }
 
+                ReturnEstimateSection(sale: returnable, options: options, quantities: selectedQuantities)
                 if let errorMessage {
                     Section {
                         Text(errorMessage)
@@ -3675,14 +3919,15 @@ struct StartReturnNativeView: View {
                 }
 
                 Section {
-                    Button(saving ? "Creating..." : "Create draft return") {
+                    Button(saving ? i18n.plan("Creating...", "正在创建…") : i18n.plan("Create draft return", "创建退货草稿")) {
                         Task { await create(returnable: returnable) }
                     }
                     .disabled(
-                        !auth.has("sales.manage")
-                            || returnable.lines.isEmpty
-                            || selectedQuantities.values.allSatisfy { $0 <= 0 }
-                            || (refundSelection.requiresPaymentMethod &&
+                        !auth.has("returns.create") || !auth.has("returns.view") || auth.user?.isDemo == true
+                            || uncertain || pricing
+                            || options.input(for: returnable, quantities: selectedQuantities, refund: refundSelection.method,
+                                             tender: nil, reason: reason, notes: notes) == nil
+                            || (!options.replacing && refundSelection.requiresPaymentMethod &&
                                 (loadingRefundMethods || (try? refundSelection.resolvedPaymentMethodId(methods: refundMethods)) == nil))
                             || saving
                     )
@@ -3690,7 +3935,7 @@ struct StartReturnNativeView: View {
             }
             .disabled(saving)
         }
-        .navigationTitle("Return")
+        .navigationTitle(i18n.plan("Return", "退货"))
         .task { await loadRefundMethods() }
     }
 
@@ -3710,46 +3955,30 @@ struct StartReturnNativeView: View {
 
     @MainActor
     private func create(returnable: Returnable) async {
-        guard !saving else { return }
-        guard auth.has("sales.manage") else {
-            errorMessage = "You do not have permission to create returns."
-            return
-        }
+        guard !saving, !uncertain, !pricing, returnable.saleId == saleId,
+              auth.has("returns.create"), auth.has("returns.view"), auth.user?.isDemo != true else { return }
+        let session = AppSessionIdentity(auth)
         saving = true
         errorMessage = nil
-
+        defer { saving = false }
         do {
-            let paymentMethodId = try refundSelection.resolvedPaymentMethodId(methods: refundMethods)
-            let lines = returnable.lines.compactMap { line -> ReturnLineInput? in
-                let quantity = min(line.qtyRemaining, max(0, selectedQuantities[line.saleLineId] ?? 0))
-                guard quantity > 0 else { return nil }
-                return ReturnLineInput(
-                    saleLineId: line.saleLineId,
-                    qty: quantity,
-                    inventoryDisposition: "RESTOCK"
-                )
-            }
-            guard !lines.isEmpty else {
-                throw APIError(status: 0, message: "Select at least one item to return.")
-            }
-            _ = try await ReturnsAPI().create(saleId: saleId, body: CreateReturnInput(
-                type: "RETURN",
-                reason: reason.nilIfBlank,
-                restockingFee: nil,
-                refundMethod: refundSelection.method,
-                paymentMethodId: paymentMethodId,
-                notes: notes.nilIfBlank,
-                lines: lines,
-                replacementLines: nil,
-                warrantyDisposition: nil,
-                supplierId: nil
-            ))
-            dismiss()
+            let method = options.replacing ? nil : try refundSelection.resolvedPaymentMethodId(methods: refundMethods)
+            guard let body = options.input(for: returnable, quantities: selectedQuantities, refund: refundSelection.method,
+                                           tender: method, reason: reason, notes: notes) else { return }
+            let draft = try await ReturnsAPI().create(saleId: saleId, body: body)
+            guard session.isCurrent(auth) else { return }
+            guard draft.saleId == saleId else { throw URLError(.badServerResponse) }
+            createdId = draft.id
+            NotificationCenter.default.post(name: .returnDraftDidChange, object: nil)
         } catch {
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? "Something went wrong."
+            guard session.isCurrent(auth) else { return }
+            let status = (error as? APIError)?.status
+            uncertain = (status ?? 0) < 400 || status == 408 || (status ?? 0) >= 500
+            errorMessage = uncertain
+                ? i18n.plan("Unable to confirm creation. Check the returns list before creating another draft.",
+                            "无法确认是否已创建，请先查看退货列表。")
+                : error.localizedDescription
         }
-
-        saving = false
     }
 
     private func selectedQuantity(for lineId: String) -> Int {

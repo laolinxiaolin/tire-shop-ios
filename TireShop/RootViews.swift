@@ -10,6 +10,7 @@ enum AppRoute: Hashable {
     case skuForm(String?)
     case adjustStock(String)
     case saleDetail(String)
+    case filteredSales(DashboardSaleStatus)
     case bestSellers(months: Int, warehouse: String?)
     case orderDetail(String)
     case editSale(String)
@@ -29,6 +30,7 @@ enum AppRoute: Hashable {
     case paymentApplicationEditor(id: String?, vendorId: String?)
     case tapToPay(invoiceId: String, amount: Double, saleId: String?, saleRef: String?, customerName: String?)
     case customerDetail(id: String, name: String)
+    case customersAtRisk
     case customerAnalyticsDetail(customerId: String, query: CustomerAnalyticsQuery)
     case employeeDetail(String)
     case skuPicker
@@ -212,6 +214,8 @@ struct RootNavigatorView: View {
     @EnvironmentObject private var presentationContext: ScenePresentationContext
     @State private var showTapToPayAnnouncement = false
     @StateObject private var checkReminders = CheckReminderStore()
+    @State private var orderUnread = ShopUnreadCounts.empty
+    @State private var feedBadge = FeedBadge()
 
     private var visiblePinned: [Destination] {
         tabs.visiblePinned(auth: auth)
@@ -248,7 +252,7 @@ struct RootNavigatorView: View {
     var body: some View {
         GeometryReader { proxy in
             Group {
-                if usesSidebar(availableWidth: proxy.size.width) {
+                if BrowsingWorkspaceLayout.usesSidebar(width: proxy.size.width, horizontalSizeClass: horizontalSizeClass) {
                     regularNavigation
                 } else {
                     compactNavigation
@@ -264,6 +268,8 @@ struct RootNavigatorView: View {
         }
         .tint(Theme.primary)
         .environmentObject(checkReminders)
+        .modifier(ShopBadgeRefresh(counts: $orderUnread))
+        .modifier(FeedBadgeRefresh(badge: $feedBadge))
         .task(id: auth.user?.id) {
             checkReminders.reset(for: auth.user?.id)
             if canAccessChecks {
@@ -314,6 +320,7 @@ struct RootNavigatorView: View {
                 .tabItem {
                     Label(destination.localizedTitle(using: i18n), systemImage: destination.systemImage)
                 }
+                .badge(destination.key == "notifications" ? feedBadge.unread : orderUnread.count(for: destination.key))
                 .tag(destination.key)
             }
 
@@ -323,6 +330,7 @@ struct RootNavigatorView: View {
             .tabItem {
                 Label(i18n.t("nav.more"), systemImage: "line.3.horizontal")
             }
+            .badge(orderUnread.moreCount(pinned: visiblePinned.map(\.key)))
             .tag(AppNavigationModel.moreKey)
         }
     }
@@ -332,6 +340,7 @@ struct RootNavigatorView: View {
             DestinationDirectory(selection: sidebarSelection)
                 .navigationTitle("TireShop")
                 .listStyle(.sidebar)
+                .navigationSplitViewColumnWidth(BrowsingWorkspaceLayout.sidebarWidth)
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     Button {
                         navigation.append(.customizeTabs, to: navigation.selectedDestinationKey)
@@ -366,10 +375,6 @@ struct RootNavigatorView: View {
         DestinationRegistry.destination(for: navigation.activeDestinationKey).flatMap { destination in
             DestinationRegistry.isVisible(destination, auth: auth) ? destination : nil
         }
-    }
-
-    private func usesSidebar(availableWidth: CGFloat) -> Bool {
-        horizontalSizeClass == .regular && availableWidth >= 700
     }
 
     private func handleKeyboardGeometry(_ notification: Notification) {
@@ -434,6 +439,11 @@ struct NavigationShell<Content: View>: View {
                 .navigationTitle(title)
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
+                    if pathOwner == "dashboard" || pathOwner == AppNavigationModel.moreKey {
+                        ToolbarItem(placement: .topBarLeading) {
+                            FeedButton { navigation.append(.module("notifications"), to: pathOwner) }
+                        }
+                    }
                     ToolbarItem(placement: .topBarTrailing) {
                         AvatarButton(name: auth.user?.fullName) {
                             navigation.append(.profile, to: pathOwner)
@@ -527,6 +537,32 @@ struct DestinationView: View {
             ApiKeysNativeView()
         case "warehouses":
             WarehousesNativeView()
+        case "retailInquiries":
+            RetailInquiriesView()
+        case "storefrontSettings":
+            StorefrontSettingsView()
+        case "storefrontVisitors":
+            StorefrontVisitorsView()
+        case "replenishment":
+            ReplenishmentScreen()
+        case "suppliers":
+            PurchasingSuppliersListView()
+        case "warehousePerformance":
+            WarehousePerformanceScreen()
+        case "accountingPeriods":
+            AccountingPeriodsScreen()
+        case "stripeClearing":
+            StripeClearingScreen()
+        case "fetLedger":
+            FETLedgerScreen()
+        case "fetSources":
+            FETSourcesScreen()
+        case "contactDirectory":
+            ContactDirectoryView()
+        case "tiers":
+            PriceTiersScreen()
+        case "taxData":
+            TaxDataNativeView()
         case "shopSettings":
             ShopSettingsNativeView()
         default:
@@ -558,6 +594,8 @@ struct DestinationLabelStyle: LabelStyle {
 }
 
 struct DestinationDirectory: View {
+    @Environment(\.shopUnread) private var orderUnread
+    @Environment(\.feedUnread) private var feedUnread
     @Environment(\.dynamicTypeSize) private var textSize
     @EnvironmentObject private var auth: AuthStore
     @EnvironmentObject private var i18n: I18nStore
@@ -625,8 +663,16 @@ struct DestinationDirectory: View {
 
     private func label(_ destination: Destination) -> some View {
         Label {
-            Text(destination.localizedTitle(using: i18n))
-                .foregroundStyle(.primary)
+            HStack(spacing: Theme.Space.sm) {
+                Text(destination.localizedTitle(using: i18n)).foregroundStyle(.primary)
+                let count = destination.key == "notifications" ? feedUnread : orderUnread.count(for: destination.key)
+                if count > 0 {
+                    Text(count.formatted()).font(.caption.bold().monospacedDigit())
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .foregroundStyle(.white).background(Color.red, in: Capsule())
+                        .accessibilityLabel(i18n.shop("\(count) unread", "\(count) 条未读"))
+                }
+            }
         } icon: {
             Image(systemName: destination.systemImage)
                 .foregroundStyle(Theme.primary)
@@ -719,7 +765,21 @@ struct ProfileView: View {
                     }
                 }
 
+                Section {
+                    NavigationLink {
+                        PhoneUploadView().id(auth.sessionRevision)
+                    } label: {
+                        Label(i18n.shop("Upload from phone", "手机上传"), systemImage: "qrcode.viewfinder")
+                    }
+                }
+
                 Section(i18n.t("profile.mfaTitle")) {
+                    NavigationLink {
+                        AccountSettingsView(user: user)
+                            .id(user.id)
+                    } label: {
+                        Label(i18n.t("profile.settings"), systemImage: "person.badge.key")
+                    }
                     LabeledContent(i18n.t("profile.mfaStatus"), value: mfaStatus(user.mfaMethod))
                 }
             }

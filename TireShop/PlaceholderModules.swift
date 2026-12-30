@@ -18,52 +18,56 @@ private enum DayFormat {
 
 struct NotificationsNativeView: View {
     @EnvironmentObject private var auth: AuthStore
+    @EnvironmentObject private var i18n: I18nStore
+    @StateObject private var pages = PagedListStore<AppNotification, AppSessionIdentity> { session, page, size in
+        let api = NotificationsAPI()
+        let result = try await api.list(page: page, pageSize: size)
+        try Task.checkCancellation()
+        let markedRead: Bool
+        if page == 1, result.unread > 0, session.token == APIClient.shared.token,
+           (try? await api.markAllRead(server: session.server)) != nil {
+            NotificationCenter.default.post(name: .feedMarkedRead, object: session)
+            markedRead = true
+        } else {
+            markedRead = false
+        }
+        let items = markedRead ? result.items.map { $0.markingRead() } : result.items
+        return Paged(items: items, total: result.total, page: result.page, pageSize: result.pageSize)
+    }
 
     var body: some View {
-        AsyncContentView(load: loadAndMark) { page in
-            notificationList(items: notifications(for: page))
-        }
-    }
-
-    @ViewBuilder
-    private func notificationList(items: [AppNotification]) -> some View {
-        if items.isEmpty {
-            EmptyStateView(text: "No notifications yet.")
-        } else {
-            List(items) { note in
-                NotificationRow(note: note)
+        let session = AppSessionIdentity(auth)
+        List {
+            if pages.scope == session {
+                ForEach(pages.items) { note in
+                    if let destination = note.destination(canViewOrders: auth.canOperateShopOrders) {
+                        NavigationLink(value: destination) { NotificationRow(note: note) }
+                    } else {
+                        NotificationRow(note: note)
+                    }
+                }
+                if pages.items.isEmpty && pages.latestPage != nil {
+                    EmptyStateView(text: i18n.shop("No notifications yet.", "暂无通知。"))
+                }
+                PagedListFooter(store: pages)
             }
-            .listStyle(.plain)
+            if auth.has("payments.collect") || auth.has("settings.manage") {
+                NavigationLink(value: AppRoute.tapToPayEducation) {
+                    Label(i18n.shop("Learn about Tap to Pay on iPhone", "了解 iPhone 轻触收款"), systemImage: "wave.3.right.circle")
+                }
+            }
         }
+        .listStyle(.plain)
+        .task(id: session) { await pages.reload(scope: session) }
+        .refreshable { await pages.reload(scope: session) }
     }
+}
 
-    private func notifications(for page: NotificationsPage) -> [AppNotification] {
-        guard let launchNotification else { return page.items }
-        guard !page.items.contains(where: { $0.id == launchNotification.id }) else { return page.items }
-        return [launchNotification] + page.items
-    }
-
-    private var launchNotification: AppNotification? {
-        guard auth.has("payments.collect") || auth.has("settings.manage") else { return nil }
-        return AppNotification(
-            id: "local-tap-to-pay-on-iphone-launch",
-            type: "tap_to_pay_on_iphone_launch",
-            title: "Tap to Pay on iPhone is available",
-            body: "Open an unpaid invoice to accept Apple Pay, contactless cards, and other contactless digital wallets on an eligible iPhone. Use Card / manual payment as the fallback.",
-            entityType: "tap_to_pay_on_iphone",
-            entityId: nil,
-            readAt: nil,
-            createdAt: "2026-07-02T00:00:00Z"
-        )
-    }
-
-    private func loadAndMark() async throws -> NotificationsPage {
-        let api = NotificationsAPI()
-        let page = try await api.list(pageSize: 50)
-        if page.unread > 0 {
-            _ = try? await api.markAllRead()
-        }
-        return page
+private extension AppNotification {
+    func markingRead() -> Self {
+        var copy = self
+        if copy.readAt == nil { copy.readAt = Date().ISO8601Format() }
+        return copy
     }
 }
 
@@ -120,7 +124,9 @@ struct MonthlySalesNativeView: View {
     @State private var activeRequest: UUID?
     @State private var errorMessage: String?
     @State private var showingColumns = false
-    @State private var selectedColumns: [MonthlySalesColumnKey] = []
+    @State private var layout = TableColumns(.monthlySales, defaults: MonthlySalesColumnKey.allCases)
+    @State private var columnsReady = false
+    private var selectedColumns: [MonthlySalesColumnKey] { layout.visible }
     @State private var activeExport: UUID?
     @State private var exportTarget: ExportTarget?
 
@@ -160,7 +166,7 @@ struct MonthlySalesNativeView: View {
                             Label(activeExport != nil ? "Exporting..." : "Export", systemImage: "square.and.arrow.up")
                         }
                     }
-                    .disabled(activeRequest != nil || activeExport != nil || selectedColumns.isEmpty)
+                    .disabled(activeRequest != nil || activeExport != nil || !columnsReady)
                     .font(.subheadline)
 
                     StatGrid(stats: [
@@ -168,10 +174,12 @@ struct MonthlySalesNativeView: View {
                         ("Amount", AppFormat.money(report.summary.amount)),
                         ("Sales tax", AppFormat.money(report.summary.salesTax)),
                         ("Total FET", AppFormat.money(report.summary.totalFet)),
+                        (i18n.shop("Total cost", "总成本"), AppFormat.money(report.summary.totalCost)),
                         ("Gross profit", AppFormat.money(report.summary.amount - report.summary.totalCost))
                     ])
 
-                    SectionHeader("\(report.summary.lineCount) lines")
+                    let count = report.summary.lineCount
+                    SectionHeader(i18n.shop(count == 1 ? "1 line" : "\(count) lines", "共 \(count) 条明细"))
 
                     LazyVStack(spacing: 0) {
                         ForEach(report.rows.indices, id: \.self) { index in
@@ -191,9 +199,16 @@ struct MonthlySalesNativeView: View {
             exportTarget = nil
         }
         .task { if snapshot == nil { await load() } }
-        .task { if selectedColumns.isEmpty { await loadPreferences() } }
+        .task(id: auth.sessionRevision) {
+            guard canView, !columnsReady else { return }
+            let session = AppSessionIdentity(auth)
+            let prefs = try? await UsersAPI().preferences()
+            guard session.isCurrent(auth), !Task.isCancelled else { return }
+            layout = TableColumns(.monthlySales, defaults: MonthlySalesColumnKey.allCases, settings: prefs ?? .init())
+            columnsReady = true
+        }
         .sheet(isPresented: $showingColumns) {
-            MonthlySalesColumnsSheet(columns: $selectedColumns)
+            ColumnEditor(layout) { layout = $0 }
         }
         .sheet(item: $exportTarget) { target in
             QuickLookSheet(url: target.url)
@@ -231,19 +246,6 @@ struct MonthlySalesNativeView: View {
     }
 
     @MainActor
-    private func loadPreferences() async {
-        guard let prefs = try? await UsersAPI().preferences(),
-              let keys = prefs.monthlySalesColumns, !keys.isEmpty else {
-            selectedColumns = MonthlySalesColumnKey.defaults
-            return
-        }
-        selectedColumns = keys.compactMap { MonthlySalesColumnKey(rawValue: $0) }
-        if selectedColumns.isEmpty {
-            selectedColumns = MonthlySalesColumnKey.defaults
-        }
-    }
-
-    @MainActor
     private func export(_ mode: ExportMode) async {
         guard canView, let snapshot, snapshot.data(for: period) != nil, !selectedColumns.isEmpty,
               activeRequest == nil, activeExport == nil, !Task.isCancelled else { return }
@@ -274,12 +276,13 @@ private struct ExportTarget: Identifiable {
     var id: String { url.absoluteString }
 }
 
-enum MonthlySalesColumnKey: String, CaseIterable, Identifiable {
+enum MonthlySalesColumnKey: String, CaseIterable, Identifiable, TableField {
     case date = "date"
     case itemCode = "itemCode"
     case productCode = "productCode"
     case invoiceNo = "invoiceNo"
     case fulfillment = "fulfillment"
+    case salesperson
     case brand = "brand"
     case pattern = "pattern"
     case size = "size"
@@ -295,39 +298,53 @@ enum MonthlySalesColumnKey: String, CaseIterable, Identifiable {
     case paymentMethod = "paymentMethod"
     case unitFet = "unitFet"
     case totalFet = "totalFet"
+    case address, rateSource
 
     var id: String { rawValue }
 
     var key: String { rawValue }
 
-    var label: String {
+    @MainActor func title(_ i18n: I18nStore) -> String {
         switch self {
-        case .date: return "Date"
-        case .itemCode: return "Item"
-        case .productCode: return "Product"
-        case .invoiceNo: return "Invoice #"
-        case .fulfillment: return "Fulfillment"
-        case .brand: return "Brand"
-        case .pattern: return "Pattern"
-        case .size: return "Size"
-        case .pr: return "PR"
-        case .loadIndex: return "Load index"
-        case .salesPrice: return "Sales price"
-        case .qty: return "Qty"
-        case .amount: return "Amount"
-        case .taxRate: return "Tax rate"
-        case .salesTax: return "Sales tax"
-        case .unitCost: return "Unit cost"
-        case .totalCost: return "Total cost"
-        case .paymentMethod: return "Payment"
-        case .unitFet: return "Unit FET"
-        case .totalFet: return "Total FET"
+        case .date: return i18n.shop("Date", "日期")
+        case .itemCode: return i18n.shop("Item code", "货号")
+        case .productCode: return i18n.shop("Product code", "产品代码")
+        case .invoiceNo: return i18n.shop("Invoice #", "发票号")
+        case .fulfillment: return i18n.t("accounting.monthlySales.fulfillment")
+        case .salesperson: return i18n.shop("Salesperson", "销售员")
+        case .brand: return i18n.shop("Brand", "品牌")
+        case .pattern: return i18n.shop("Pattern", "花纹")
+        case .size: return i18n.shop("Size", "规格")
+        case .pr: return i18n.shop("PR", "层级")
+        case .loadIndex: return i18n.shop("Load index", "载重指数")
+        case .salesPrice: return i18n.shop("Sales price", "销售单价")
+        case .qty: return i18n.shop("Qty", "数量")
+        case .amount: return i18n.shop("Amount", "金额")
+        case .taxRate: return i18n.shop("Tax rate", "税率")
+        case .salesTax: return i18n.shop("Sales tax", "销售税")
+        case .unitCost: return i18n.shop("Unit cost", "单位成本")
+        case .totalCost: return i18n.shop("Total cost", "总成本")
+        case .paymentMethod: return i18n.shop("Payment", "付款方式")
+        case .unitFet: return i18n.shop("Unit FET", "单条联邦消费税")
+        case .totalFet: return i18n.shop("Total FET", "联邦消费税总额")
+        case .address: return i18n.shop("Address", "地址")
+        case .rateSource: return i18n.shop("Tax rate source", "税率来源")
         }
     }
 
-    func value(_ row: MonthlySalesRow) -> String {
+    func value(_ row: MonthlySalesRow, language: AppLanguage = .en) -> String {
         switch self {
-        case .date: return AppFormat.shortDate(row.date)
+        case .salesperson: return row.salesperson?.nilIfBlank ?? "—"
+        case .address: return row.address?.nilIfBlank ?? "—"
+        case .rateSource:
+            guard let source = row.rateSource?.nilIfBlank else { return "—" }
+            if language == .zh {
+                let names = ["LOCATION": "地址", "OVERRIDE": "手动指定", "EXEMPT": "免税",
+                             "DEFAULT": "默认", "CHANNEL": "销售渠道", "BACKFILLED": "历史补录"]
+                return names[source] ?? source
+            }
+            return source.capitalized
+        case .date: return AppFormat.calendarDate(row.date, locale: language.locale, timeZone: ShopClock.timeZone)
         case .itemCode: return row.itemCode
         case .productCode: return row.productCode
         case .invoiceNo: return row.invoiceNo
@@ -350,10 +367,6 @@ enum MonthlySalesColumnKey: String, CaseIterable, Identifiable {
         }
     }
 
-    static var defaults: [MonthlySalesColumnKey] {
-        [.date, .invoiceNo, .fulfillment, .brand, .size, .pattern, .amount, .paymentMethod]
-    }
-
     private static func trimmedNum(_ value: Double) -> String {
         String(format: value == value.rounded() ? "%.0f" : "%.2f", value)
     }
@@ -366,30 +379,16 @@ private struct MonthlySalesRowView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            AdaptiveStack {
-                Text(row.invoiceNo)
-                    .font(.subheadline)
-                    .fontWeight(.semibold)
-                    .foregroundStyle(Theme.text)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Text(AppFormat.money(row.amount))
-                    .font(.subheadline)
-                    .fontWeight(.semibold)
-                    .foregroundStyle(Theme.text)
-            }
-            Text("\(row.brand) \(row.size) \(row.pattern)".trimmingCharacters(in: .whitespaces))
-                .font(.footnote)
-                .foregroundStyle(Theme.muted)
             EvenColumnGrid(minimumColumnWidth: 130, horizontalSpacing: Theme.Space.sm, verticalSpacing: Theme.Space.sm) {
                 ForEach(columns) { column in
                     VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                        Text(column == .fulfillment ? i18n.t("accounting.monthlySales.fulfillment") : column.label)
+                        Text(column.title(i18n))
                             .font(.caption2)
                             .foregroundStyle(Theme.muted)
                         if column == .fulfillment {
                             SaleFulfillmentBadge(fulfillment: row.fulfillment)
                         } else {
-                            Text(column.value(row))
+                            Text(column.value(row, language: i18n.language).nilIfBlank ?? "—")
                                 .font(.caption)
                                 .foregroundStyle(Theme.text)
                         }
@@ -402,116 +401,11 @@ private struct MonthlySalesRowView: View {
     }
 }
 
-private struct MonthlySalesColumnsSheet: View {
-    @EnvironmentObject private var i18n: I18nStore
-    @Binding var columns: [MonthlySalesColumnKey]
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var snapshot: [MonthlySalesColumnKey] = []
-    @State private var saving = false
-    @State private var errorMessage: String?
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    Text("Columns render in the order listed. The last visible column can't be hidden.")
-                        .font(.caption)
-                        .foregroundStyle(Theme.muted)
-                }
-                ForEach(columns) { column in
-                    HStack {
-                        Image(systemName: "line.3.horizontal")
-                            .foregroundStyle(Theme.muted)
-                        Text(column == .fulfillment ? i18n.t("accounting.monthlySales.fulfillment") : column.label)
-                        Spacer()
-                        Button {
-                            remove(column)
-                        } label: {
-                            Image(systemName: "minus.circle.fill")
-                                .foregroundStyle(canRemove ? Theme.danger : Theme.muted)
-                        }
-                        .disabled(!canRemove)
-                    }
-                }
-                .onMove(perform: move)
-                Section("Add column") {
-                    let available = MonthlySalesColumnKey.allCases.filter { !columns.contains($0) }
-                    if available.isEmpty {
-                        Text("All columns are shown.").foregroundStyle(Theme.muted)
-                    }
-                    ForEach(available) { column in
-                        Button {
-                            columns.append(column)
-                        } label: {
-                            Label(column == .fulfillment ? i18n.t("accounting.monthlySales.fulfillment") : column.label, systemImage: "plus")
-                        }
-                    }
-                }
-                if let errorMessage {
-                    Section {
-                        Text(errorMessage).foregroundStyle(.red).font(.subheadline)
-                    }
-                }
-            }
-            .navigationTitle("Columns")
-            .navigationBarTitleDisplayMode(.inline)
-            .environment(\.editMode, .constant(.active))
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Close") {
-                        // Revert local edits; only Done persists.
-                        columns = snapshot
-                        dismiss()
-                    }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button(saving ? "Saving..." : "Done") {
-                        Task { await save() }
-                    }
-                    .disabled(saving || columns.isEmpty)
-                }
-            }
-            .onAppear {
-                snapshot = columns
-            }
-        }
-    }
-
-    private var canRemove: Bool {
-        columns.count > 1
-    }
-
-    private func remove(_ column: MonthlySalesColumnKey) {
-        guard canRemove else { return }
-        columns.removeAll { $0 == column }
-    }
-
-    private func move(from source: IndexSet, to destination: Int) {
-        columns.move(fromOffsets: source, toOffset: destination)
-    }
-
-    @MainActor
-    private func save() async {
-        saving = true
-        errorMessage = nil
-        do {
-            _ = try await UsersAPI().updatePreferences(
-                UserPreferencesPatch(monthlySalesColumns: columns.map(\.key))
-            )
-            snapshot = columns
-            dismiss()
-        } catch {
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not save column preferences."
-        }
-        saving = false
-    }
-}
-
 // MARK: - Commissions
 
 struct CommissionsNativeView: View {
     @EnvironmentObject private var i18n: I18nStore
+    @EnvironmentObject private var auth: AuthStore
     private let pageSize = 25
     private let statuses: [(String, String)] = [
         ("", "common.all"),
@@ -521,11 +415,21 @@ struct CommissionsNativeView: View {
     ]
 
     @State private var status = ""
-    @State private var page = 1
-    @State private var data: Paged<CommissionEntry>?
+    @State private var from = DayFormat.monthStart
+    @State private var to = DayFormat.today
+    @State private var showingDates = false
+    @State private var loadedFilter: CommissionFilter?
+    @State private var requestFilter: CommissionFilter?
+    @State private var page: Paged<CommissionEntry>?
     @State private var loading = false
     @State private var requestID = 0
     @State private var errorMessage: String?
+
+    private var filter: CommissionFilter {
+        CommissionFilter(period: SalesDateWindow(from: from, to: to), status: status.nilIfBlank)
+    }
+
+    private var data: Paged<CommissionEntry>? { loadedFilter == filter ? page : nil }
 
     private var totalPages: Int {
         guard let data, data.pageSize > 0 else { return 1 }
@@ -534,16 +438,31 @@ struct CommissionsNativeView: View {
 
     var body: some View {
         AdaptiveFilterList(page: data?.page, onRefresh: { await load() }) {
-            statusFilter
+            VStack(spacing: 0) {
+                Button { showingDates = true } label: {
+                    Label {
+                        Text("\(AppFormat.shortDate(from)) – \(AppFormat.shortDate(to))")
+                            .font(.subheadline.weight(.medium))
+                            .multilineTextAlignment(.leading)
+                    } icon: {
+                        Image(systemName: "calendar")
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .padding(.horizontal, Theme.Space.lg)
+                .accessibilityHint(i18n.t("salesList.range.custom"))
+                statusFilter
+            }
         } rows: {
-            if loading && data == nil {
+            if (loading || requestFilter != filter) && data == nil {
                 LoadingView(label: "Loading...")
             } else if let errorMessage, data == nil {
                 RetryView(message: errorMessage) { Task { await load() } }
             } else if let data {
                 if let errorMessage { InlineErrorText(message: errorMessage) }
                 if data.items.isEmpty {
-                    EmptyStateView(text: "No commissions found.")
+                    EmptyStateView(text: i18n.t("commission.noEntries"))
                 }
                 ForEach(data.items) { entry in
                     CommissionRow(entry: entry)
@@ -561,17 +480,22 @@ struct CommissionsNativeView: View {
                     singularLabel: "entry",
                     loading: loading
                 ) {
-                    page = max(1, data.page - 1)
-                    Task { await load() }
+                    Task { await load(page: max(1, data.page - 1)) }
                 } onNext: {
-                    page = min(totalPages, data.page + 1)
-                    Task { await load() }
+                    Task { await load(page: min(totalPages, data.page + 1)) }
                 }
             }
         }
         .background(Theme.background)
-        .task {
-            if data == nil { await load() }
+        .workbookExport(.commissions(filter), enabled: !loading && data != nil)
+        .sheet(isPresented: $showingDates) {
+            CommissionDatesSheet(from: from, to: to) { start, end in
+                from = start
+                to = end
+            }
+        }
+        .task(id: filter) {
+            await load()
         }
     }
 
@@ -582,8 +506,6 @@ struct CommissionsNativeView: View {
                     CompactFilterChip(title: i18n.t(option.1), selected: status == option.0) {
                         guard status != option.0 else { return }
                         status = option.0
-                        page = 1
-                        Task { await load() }
                     }
                 }
             }
@@ -594,38 +516,87 @@ struct CommissionsNativeView: View {
     }
 
     @MainActor
-    private func load() async {
+    private func load(page requestedPage: Int = 1) async {
+        let selection = filter
+        guard selection.period.isValid, !Task.isCancelled,
+              DestinationRegistry.isVisible("commissions", auth: auth) else { return }
+        let session = AppSessionIdentity(auth)
         requestID += 1
         let request = requestID
+        requestFilter = selection
         loading = true
+        defer { if request == requestID { loading = false } }
         errorMessage = nil
         do {
             let result = try await CommissionsAPI().list(
-                status: status.nilIfBlank,
-                page: page,
-                pageSize: pageSize
+                status: selection.status, period: selection.period,
+                page: requestedPage, pageSize: pageSize
             )
-            guard request == requestID else { return }
-            data = result
+            guard request == requestID, selection == filter, !Task.isCancelled, session.isCurrent(auth) else { return }
+            loadedFilter = selection
+            page = result
         } catch {
-            guard request == requestID else { return }
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not load commissions."
+            guard request == requestID, selection == filter, !Task.isCancelled, session.isCurrent(auth),
+                  !(error is CancellationError), (error as? URLError)?.code != .cancelled else { return }
+            errorMessage = error.localizedDescription
         }
-        loading = false
+    }
+}
+
+private struct CommissionDatesSheet: View {
+    @EnvironmentObject private var i18n: I18nStore
+    @Environment(\.dismiss) private var dismiss
+    @State var from: Date
+    @State var to: Date
+    let apply: (Date, Date) -> Void
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    AdaptiveDatePicker(i18n.t("salesList.from"), selection: $from, in: ...Date(), displayedComponents: .date)
+                    AdaptiveDatePicker(i18n.t("salesList.to"), selection: $to, in: ...Date(), displayedComponents: .date)
+                    if !SalesDateWindow(from: from, to: to).isValid {
+                        Text(i18n.t("salesList.rangeInvalid")).foregroundStyle(Theme.danger)
+                    }
+                } footer: {
+                    Text(i18n.t("commission.ledgerHint"))
+                }
+                Button(i18n.t("salesList.range.month")) {
+                    from = DayFormat.monthStart
+                    to = DayFormat.today
+                }
+            }
+            .navigationTitle(i18n.t("salesList.range.custom"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(i18n.t("common.cancel")) { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(i18n.t("common.done")) {
+                        apply(from, to)
+                        dismiss()
+                    }
+                    .disabled(!SalesDateWindow(from: from, to: to).isValid)
+                }
+            }
+        }
     }
 }
 
 private struct CommissionRow: View {
+    @EnvironmentObject private var i18n: I18nStore
     let entry: CommissionEntry
 
     var body: some View {
         Group {
             if let sale = entry.sale {
                 NavigationLink(value: AppRoute.saleDetail(sale.id)) {
-                    content(saleLabel: sale.ref ?? "Sale")
+                    content(saleLabel: sale.ref ?? i18n.t("screen.saleDetail"))
                 }
             } else {
-                content(saleLabel: entry.note?.isEmpty == false ? "Rollover" : "-")
+                content(saleLabel: entry.note?.isEmpty == false ? i18n.t("commission.rollover") : "-")
             }
         }
         .padding(.vertical, Theme.Space.xs)
@@ -634,7 +605,7 @@ private struct CommissionRow: View {
     private func content(saleLabel: String) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
             AdaptiveStack(alignment: .firstTextBaseline) {
-                Text(entry.employee?.fullName ?? "Unknown employee")
+                Text(entry.employee?.fullName ?? i18n.t("commission.unknown"))
                     .font(.body)
                     .fontWeight(.semibold)
                     .foregroundStyle(Theme.text)
@@ -646,7 +617,7 @@ private struct CommissionRow: View {
             }
 
             AdaptiveStack {
-                Text("\(AppFormat.shortDate(entry.createdAt)) · \(saleLabel)")
+                Text("\(AppFormat.shortDate(entry.ledgerDate)) · \(saleLabel)")
                     .frame(maxWidth: .infinity, alignment: .leading)
                 Text(statusLabel(entry.status))
             }
@@ -665,14 +636,19 @@ private struct CommissionRow: View {
 
     private func basisLabel(_ basis: String) -> String {
         switch basis {
-        case "GROSS_PROFIT": return "Gross profit"
-        case "REVENUE": return "Revenue"
+        case "GROSS_PROFIT": return i18n.t("commission.profit")
+        case "REVENUE": return i18n.t("commission.revenue")
         default: return basis.replacingOccurrences(of: "_", with: " ").capitalized
         }
     }
 
     private func statusLabel(_ status: String) -> String {
-        status.replacingOccurrences(of: "_", with: " ").capitalized
+        switch status {
+        case "ACCRUED": return i18n.t("commission.accrued")
+        case "PAID": return i18n.t("status.PAID")
+        case "VOID": return i18n.t("commission.void")
+        default: return status.replacingOccurrences(of: "_", with: " ").capitalized
+        }
     }
 }
 
@@ -688,6 +664,8 @@ struct BrandInfoNativeView: View {
     @State private var loaded = false
     @State private var errorMessage: String?
     @State private var editing: BrandEditTarget?
+    @State private var deleting: BrandInfo?
+    @EnvironmentObject private var i18n: I18nStore
 
     var body: some View {
         Group {
@@ -699,6 +677,7 @@ struct BrandInfoNativeView: View {
                 EmptyStateView(text: "No brands yet. Add one with +.")
             } else {
                 List {
+                    if let errorMessage { InlineErrorText(message: errorMessage) }
                     ForEach(brands) { brand in
                         Button { editing = BrandEditTarget(brand: brand, id: brand.id) } label: {
                             RowLine(
@@ -709,7 +688,9 @@ struct BrandInfoNativeView: View {
                         }
                         .tint(Theme.text)
                     }
-                    .onDelete(perform: delete)
+                    .onDelete { offsets in
+                        if let index = offsets.first { deleting = brands[index] }
+                    }
                 }
                 .listStyle(.plain)
             }
@@ -718,6 +699,18 @@ struct BrandInfoNativeView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Button { editing = BrandEditTarget(brand: nil, id: "new") } label: {
                     Label("New brand", systemImage: "plus")
+                }
+            }
+        }
+        .confirmationDialog(i18n.shop("Delete this brand?", "删除该品牌？"), isPresented: Binding(
+            get: { deleting != nil }, set: { if !$0 { deleting = nil } }
+        ), titleVisibility: .visible, presenting: deleting) { brand in
+            Button(brand.name, role: .destructive) {
+                Task {
+                    do {
+                        _ = try await BrandsAPI().remove(id: brand.id)
+                        await load()
+                    } catch { errorMessage = error.localizedDescription }
                 }
             }
         }
@@ -741,15 +734,6 @@ struct BrandInfoNativeView: View {
         loaded = true
     }
 
-    private func delete(_ offsets: IndexSet) {
-        let targets = offsets.map { brands[$0] }
-        Task {
-            for brand in targets {
-                _ = try? await BrandsAPI().remove(id: brand.id)
-            }
-            await load()
-        }
-    }
 }
 
 private struct BrandEditorView: View {
@@ -758,6 +742,7 @@ private struct BrandEditorView: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var name = ""
+    @EnvironmentObject private var i18n: I18nStore
     @State private var introEn = ""
     @State private var introZh = ""
     @State private var country = ""
@@ -774,6 +759,9 @@ private struct BrandEditorView: View {
                     TextField("Name", text: $name)
                     TextField("Country", text: $country)
                     TextField("Founded year", text: $foundedYear).keyboardType(.numberPad)
+                    if !validYear {
+                        InlineErrorText(message: i18n.shop("Enter a year from 1800 to 2200.", "请输入 1800 至 2200 年之间的年份。"))
+                    }
                     TextField("Website", text: $website).keyboardType(.URL).textInputAutocapitalization(.never)
                     Toggle("Active", isOn: $active)
                 }
@@ -795,11 +783,16 @@ private struct BrandEditorView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") { Task { await save() } }
-                        .disabled(saving || name.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .disabled(saving || name.nilIfBlank == nil || introEn.nilIfBlank == nil || introZh.nilIfBlank == nil || !validYear)
                 }
             }
             .onAppear(perform: seed)
         }
+    }
+
+    private var validYear: Bool {
+        guard let text = foundedYear.nilIfBlank else { return true }
+        return Int(text).map { (1800...2200).contains($0) } == true
     }
 
     private func seed() {
@@ -844,178 +837,169 @@ private struct BrandEditorView: View {
 // MARK: - Tire Attributes
 
 struct TireAttributesNativeView: View {
+    @EnvironmentObject private var i18n: I18nStore
+    @EnvironmentObject private var auth: AuthStore
     @State private var attributes: [TireAttribute] = []
     @State private var loaded = false
+    @State private var busy = false
     @State private var errorMessage: String?
-    @State private var addingKind: String?
-    @State private var renameTarget: TireAttribute?
-    @State private var renameText = ""
-
-    private let kinds: [(String, String)] = [
-        ("CATEGORY", "Category"),
-        ("POSITION", "Position"),
-        ("SEGMENT", "Segment")
-    ]
+    @State private var editor: AttributeDraft?
+    @State private var deleting: TireAttribute?
 
     var body: some View {
-        Group {
-            if !loaded {
-                LoadingView(label: "Loading...")
-            } else if let errorMessage, attributes.isEmpty {
-                RetryView(message: errorMessage) { Task { await load() } }
-            } else {
-                List {
-                    ForEach(kinds, id: \.0) { kind, title in
-                        Section {
-                            ForEach(attributes.filter { $0.kind == kind }) { attr in
-                                attributeRow(attr)
+        List {
+            if let errorMessage { RetryView(message: errorMessage) { Task { await load() } } }
+            if !loaded { ProgressView() }
+            if loaded {
+                ForEach([CatalogField.category, .position, .segment], id: \.self) { field in
+                    let kind = field.rawValue.uppercased()
+                    Section(field.title(i18n)) {
+                        ForEach(attributes.filter { $0.kind == kind }) { item in
+                            attributeRow(item)
+                        }
+                        if auth.has("inventory.config") {
+                            Button { editor = AttributeDraft(kind: kind) } label: {
+                                Label(i18n.shop("Add", "添加"), systemImage: "plus.circle")
                             }
-                            Button {
-                                addingKind = kind
-                            } label: {
-                                Label("Add \(title.lowercased())", systemImage: "plus.circle")
-                            }
-                        } header: {
-                            Text(title)
                         }
                     }
                 }
-                .listStyle(.insetGrouped)
             }
         }
+        .disabled(busy)
         .task { if !loaded { await load() } }
-        .sheet(item: Binding(get: { addingKind.map { KindBox(kind: $0) } }, set: { addingKind = $0?.kind })) { box in
-            TireAttributeEditorView(kind: box.kind) {
-                addingKind = nil
-                Task { await load() }
-            }
+        .refreshable { await load() }
+        .sheet(item: $editor) { draft in
+            TireAttributeEditorView(draft: draft) { Task { await load() } }
         }
-        .alert("Rename label", isPresented: Binding(get: { renameTarget != nil }, set: { if !$0 { renameTarget = nil } })) {
-            TextField("Label", text: $renameText)
-            Button("Cancel", role: .cancel) { renameTarget = nil }
-            Button("Save") { Task { await commitRename() } }
+        .confirmationDialog(i18n.shop("Delete this attribute?", "删除此属性？"), isPresented: Binding(
+            get: { deleting != nil }, set: { if !$0 { deleting = nil } }
+        ), titleVisibility: .visible, presenting: deleting) { item in
+            Button(item.label, role: .destructive) { Task { await change(item, remove: true) } }
         }
     }
 
-    private func attributeRow(_ attr: TireAttribute) -> some View {
+    private func attributeRow(_ item: TireAttribute) -> some View {
         AdaptiveStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(attr.label).foregroundStyle(Theme.text)
-                Text(attr.value).font(.caption).foregroundStyle(Theme.muted)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.label).font(.headline)
+                Text(item.value + " · " + item.usageCount.formatted() + " SKU").font(.caption.monospaced())
+                if let en = item.labelEn { Text(en).font(.subheadline) }
+                if let zh = item.labelZh { Text(zh).font(.subheadline) }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Text("\(attr.usageCount)").font(.caption).foregroundStyle(Theme.muted)
-            Button {
-                Task { await toggle(attr) }
-            } label: {
-                Text(attr.active ? "Active" : "Off")
-                    .font(.caption)
-                    .fontWeight(.semibold)
-                    .foregroundStyle(attr.active ? Theme.primary : Theme.muted)
+            if auth.has("inventory.config") {
+                Menu {
+                    Button(i18n.shop("Edit labels", "编辑名称")) { editor = AttributeDraft(kind: item.kind, original: item) }
+                    Button(item.active ? i18n.shop("Deactivate", "停用") : i18n.shop("Activate", "启用")) {
+                        Task { await change(item, remove: false) }
+                    }
+                    Button(i18n.shop("Delete", "删除"), role: .destructive) { deleting = item }
+                        .disabled(item.usageCount > 0)
+                } label: {
+                    Label(item.active ? i18n.shop("Active", "已启用") : i18n.shop("Off", "已停用"), systemImage: "ellipsis.circle")
+                        .foregroundStyle(item.active ? Theme.primary : Theme.muted)
+                        .frame(minHeight: 44)
+                }
             }
-            .buttonStyle(.borderless)
-        }
-        .swipeActions {
-            Button("Delete", role: .destructive) { Task { await remove(attr) } }
-            Button("Rename") {
-                renameText = attr.label
-                renameTarget = attr
-            }
-            .tint(Theme.primary)
         }
     }
 
-    @MainActor
-    private func load() async {
+    @MainActor private func load() async {
         do {
             attributes = try await TireAttributesAPI().list()
             errorMessage = nil
-        } catch {
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not load attributes."
-        }
-        loaded = true
+            loaded = true
+        } catch { if !Task.isCancelled { errorMessage = error.localizedDescription; loaded = true } }
     }
 
-    @MainActor
-    private func toggle(_ attr: TireAttribute) async {
-        _ = try? await TireAttributesAPI().update(id: attr.id, body: TireAttributePatchInput(label: nil, active: !attr.active))
-        await load()
-    }
-
-    @MainActor
-    private func remove(_ attr: TireAttribute) async {
-        _ = try? await TireAttributesAPI().remove(id: attr.id)
-        await load()
-    }
-
-    @MainActor
-    private func commitRename() async {
-        guard let target = renameTarget else { return }
-        let label = renameText.trimmingCharacters(in: .whitespaces)
-        renameTarget = nil
-        _ = try? await TireAttributesAPI().update(id: target.id, body: TireAttributePatchInput(label: label.isEmpty ? target.value : label, active: nil))
-        await load()
+    @MainActor private func change(_ item: TireAttribute, remove: Bool) async {
+        guard !busy, auth.has("inventory.config") else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            if remove { _ = try await TireAttributesAPI().remove(id: item.id) }
+            else { _ = try await TireAttributesAPI().update(id: item.id, body: .init(active: !item.active)) }
+            await load()
+        } catch { errorMessage = error.localizedDescription }
     }
 }
 
-private struct KindBox: Identifiable {
+struct AttributeDraft: Identifiable {
     let kind: String
-    var id: String { kind }
+    let original: TireAttribute?
+    var value, label, english, chinese: String
+    var id: String { original?.id ?? kind }
+
+    init(kind: String, original: TireAttribute? = nil) {
+        self.kind = kind
+        self.original = original
+        value = original?.value ?? ""
+        label = original?.label ?? ""
+        english = original?.labelEn ?? ""
+        chinese = original?.labelZh ?? ""
+    }
+
+    var displayName: String { label.nilIfBlank ?? english.nilIfBlank ?? chinese.nilIfBlank ?? value }
+    var patch: TireAttributePatchInput {
+        // Empty strings explicitly clear translations. Omitted fields stay unchanged.
+        TireAttributePatchInput(label: displayName == original?.label ? nil : displayName,
+                                labelEn: english.nilIfBlank == original?.labelEn ? nil : (english.nilIfBlank ?? ""),
+                                labelZh: chinese.nilIfBlank == original?.labelZh ? nil : (chinese.nilIfBlank ?? ""))
+    }
 }
 
 private struct TireAttributeEditorView: View {
-    let kind: String
+    @State var draft: AttributeDraft
     let onSaved: () -> Void
-
+    @EnvironmentObject private var auth: AuthStore
+    @EnvironmentObject private var i18n: I18nStore
     @Environment(\.dismiss) private var dismiss
-    @State private var value = ""
-    @State private var label = ""
     @State private var saving = false
     @State private var errorMessage: String?
 
     var body: some View {
         NavigationStack {
             Form {
-                Section {
-                    TextField("Value (e.g. LONG_HAUL)", text: $value).textInputAutocapitalization(.characters)
-                    TextField("Label (e.g. Long Haul)", text: $label)
-                } header: {
-                    Text(kind.capitalized)
-                } footer: {
-                    Text("Value is the stored code; label is shown in the app.")
+                if let errorMessage { InlineErrorText(message: errorMessage) }
+                TextField(i18n.shop("Stored code", "属性代码"), text: $draft.value)
+                    .textInputAutocapitalization(.characters).autocorrectionDisabled().disabled(draft.original != nil)
+                Section(i18n.shop("Default label", "默认名称")) {
+                    TextField(draft.value, text: $draft.label)
                 }
-                if let errorMessage {
-                    Text(errorMessage).foregroundStyle(.red).font(.subheadline)
+                Section(i18n.shop("Storefront labels", "商城名称")) {
+                    TextField("English", text: $draft.english)
+                    TextField("简体中文", text: $draft.chinese)
                 }
             }
-            .navigationTitle("New \(kind.capitalized)")
+            .disabled(saving)
+            .interactiveDismissDisabled(saving)
+            .navigationTitle(i18n.shop("Tire attribute", "轮胎属性"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { Button(i18n.t("common.cancel")) { dismiss() }.disabled(saving) }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") { Task { await save() } }
-                        .disabled(saving || value.trimmingCharacters(in: .whitespaces).isEmpty)
+                    Button(i18n.t("common.save")) { Task { await save() } }
+                        .disabled(saving || draft.value.nilIfBlank == nil)
                 }
             }
         }
     }
 
-    @MainActor
-    private func save() async {
+    @MainActor private func save() async {
+        guard let code = draft.value.nilIfBlank, auth.has("inventory.config"), !saving else { return }
         saving = true
-        errorMessage = nil
-        let trimmedValue = value.trimmingCharacters(in: .whitespaces)
-        let trimmedLabel = label.trimmingCharacters(in: .whitespaces)
+        defer { saving = false }
         do {
-            _ = try await TireAttributesAPI().create(
-                TireAttributeCreateInput(kind: kind, value: trimmedValue, label: trimmedLabel.isEmpty ? trimmedValue : trimmedLabel)
-            )
+            if let item = draft.original {
+                _ = try await TireAttributesAPI().update(id: item.id, body: draft.patch)
+            } else {
+                _ = try await TireAttributesAPI().create(.init(kind: draft.kind, value: code, label: draft.displayName,
+                                                               labelEn: draft.english.nilIfBlank, labelZh: draft.chinese.nilIfBlank))
+            }
             onSaved()
             dismiss()
-        } catch {
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not save."
-        }
-        saving = false
+        } catch { errorMessage = error.localizedDescription }
     }
 }
 

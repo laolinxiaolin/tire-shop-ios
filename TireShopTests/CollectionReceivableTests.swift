@@ -5,6 +5,78 @@ final class CollectionReceivableTests: XCTestCase {
     private let invoices: [(id: String, balance: Double)] = [("first", 243.29), ("second", 100)]
     private var originals: [String: Double] { Dictionary(uniqueKeysWithValues: invoices) }
 
+    private func plan(_ first: String, _ second: String = "", extra: String = "",
+                      method: String = "1000", existing: Double? = nil) -> ReceivableCollectionPlan {
+        var draft = ReceivableCollectionDraft()
+        draft.setAllocation(first, invoiceId: "first")
+        draft.setAllocation(second, invoiceId: "second")
+        return ReceivableCollectionPlan(invoices: invoices, draft: draft, creditText: extra,
+                                        methodCode: method, existingCredit: existing)
+    }
+
+    func testCreditAttachesToLastFullySettledInvoiceEvenWhenNextIsPartial() throws {
+        let result = plan("243.29", "30", extra: "25.46")
+        XCTAssertTrue(result.canSubmit)
+        XCTAssertTrue(result.needsConfirmation)
+        XCTAssertEqual(result.applications, [
+            .init(invoiceId: "first", amount: 268.75), .init(invoiceId: "second", amount: 30)
+        ])
+        XCTAssertEqual(result.totalApplied, 273.29)
+        XCTAssertEqual(result.totalReceived, 298.75)
+        XCTAssertEqual(result.totalShort, 70)
+        XCTAssertEqual(result.shortCount, 1)
+        XCTAssertEqual(result.credit, 25.46)
+        let fee = try ReceivableCollectionFee.total(applications: result.applications, excess: 0,
+                                                    paymentMethodAccountCode: "1020", feeRate: "0.03")
+        XCTAssertEqual(fee, Decimal(string: "8.96"))
+    }
+
+    func testOffsettingRowDifferencesStillRequireExplicitReview() {
+        let result = plan("253.29", "90")
+        XCTAssertTrue(result.canSubmit)
+        XCTAssertTrue(result.needsConfirmation)
+        XCTAssertEqual(result.totalReceived, 343.29)
+        XCTAssertEqual(result.totalApplied, 333.29)
+        XCTAssertEqual(result.invoiceCredit, ["first": 10])
+        XCTAssertEqual(result.totalShort, 10)
+        XCTAssertEqual(result.credit, 10)
+        XCTAssertFalse(plan("243.29").needsConfirmation)
+        XCTAssertTrue(plan("242").needsConfirmation)
+        XCTAssertEqual(plan("242").shortCount, 1)
+        XCTAssertEqual(plan("242").totalShort, 1.29)
+    }
+
+    func testCreditAndPartialPaymentGuards() {
+        XCTAssertEqual(plan("100", extra: "10").problem, .needsFullInvoice)
+        XCTAssertEqual(plan("243.29", extra: "-0.25").problem, .invalidCredit)
+        XCTAssertEqual(plan("243.29", extra: "0.005").problem, .invalidCredit)
+        XCTAssertEqual(plan("243.29", extra: "9999999999.99").problem, .invalidCredit)
+        XCTAssertEqual(plan("243.30", "101").problem, .unsupportedCent)
+        XCTAssertEqual(plan("243.30", extra: "0.01").applications.first?.amount, 243.31)
+        XCTAssertTrue(plan("243.30", extra: "0.01").canSubmit)
+        XCTAssertEqual(plan("244", method: "2400", existing: 500).problem, .redeemingCredit)
+        XCTAssertEqual(plan("200", method: "2400", existing: 199.99).problem, .insufficientCredit)
+        XCTAssertTrue(plan("200", method: "2400", existing: 200).canSubmit)
+        XCTAssertFalse(plan("243.29", "12.345").canSubmit)
+        XCTAssertFalse(plan("", "").canSubmit)
+    }
+
+    func testCreditCalculationUsesReviewedBalanceAndSurvivesMissingLegacyField() throws {
+        var draft = ReceivableCollectionDraft()
+        draft.setAllocation("250", invoiceId: "first")
+        draft.setAdjustment(.init(direction: .reduce, amountText: "0.29"), invoiceId: "first", original: 243.29)
+        let plan = ReceivableCollectionPlan(invoices: invoices, draft: draft, creditText: "3", methodCode: "1010", existingCredit: nil)
+        XCTAssertEqual(plan.totalApplied, 243)
+        XCTAssertEqual(plan.credit, 10)
+        XCTAssertEqual(plan.applications, [.init(invoiceId: "first", amount: 253)])
+        XCTAssertTrue(plan.needsConfirmation)
+        let json = #"{"customer":{"id":"c","name":"Cash customer"},"totalBalance":0,"openInvoices":[],"storeCredit":15.25}"#
+        let decoder = JSONDecoder()
+        XCTAssertEqual(try decoder.decode(ReceivableCustomerDetail.self, from: Data(json.utf8)).storeCredit, 15.25)
+        let legacy = json.replacingOccurrences(of: #","storeCredit":15.25"#, with: "")
+        XCTAssertNil(try decoder.decode(ReceivableCustomerDetail.self, from: Data(legacy.utf8)).storeCredit)
+    }
+
     func testFullQuickSplitFollowsRepeatedAdjustmentsAndKeepsOriginalSnapshot() throws {
         var draft = ReceivableCollectionDraft()
         XCTAssertEqual(draft.split(invoices: invoices, totalCents: 34_329), 0)
