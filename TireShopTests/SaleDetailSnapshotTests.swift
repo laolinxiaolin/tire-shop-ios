@@ -18,7 +18,8 @@ final class SaleDetailSnapshotTests: XCTestCase {
         for (name, size) in [("phone", CGSize(width: 393, height: 852)), ("tablet", CGSize(width: 1024, height: 1366))] {
             var loadedSalespeople = false
             let view = NavigationStack {
-                SaleDetailNativeView(id: sale.id, saleLoader: { _ in sale }, skuDetailsLoader: { _ in [:] },
+                SaleDetailNativeView(id: sale.id, warehouseCodes: ["MAIN", "NORTH"],
+                    saleLoader: { _ in sale }, skuDetailsLoader: { _ in [:] },
                     salespersonLoader: {
                         loadedSalespeople = true
                         return [CustomerSalesperson(id: "employee-1", fullName: "Alex Rivera", status: "ACTIVE"),

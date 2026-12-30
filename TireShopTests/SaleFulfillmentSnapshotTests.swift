@@ -3,7 +3,7 @@ import UIKit
 import XCTest
 @testable import TireShop
 
-/// Render the production fulfillment, status, and payment badges together to
+/// Render the production warehouse, fulfillment, status and payment badges together to
 /// verify their distinct shapes/colors in both languages and appearances.
 @MainActor
 final class SaleFulfillmentSnapshotTests: XCTestCase {
@@ -74,9 +74,9 @@ private struct FulfillmentExamples: View {
             VStack(alignment: .leading, spacing: 16) {
                 Text(i18n.t("salesList.col.fulfillment"))
                     .font(.title2.bold())
-                row(ref: "INV-1026", customer: "Regional Freight Fleet", fulfillment: .freight, status: "INVOICED", methods: ["Check"])
-                row(ref: "INV-1024", customer: "North Coast Fleet", fulfillment: .pickup, status: "PAID", methods: ["Cash"])
-                row(ref: "INV-1025", customer: "Pacific Tire", fulfillment: .delivery, status: "INVOICED", methods: ["Card"])
+                row(ref: "INV-1026", customer: "Regional Freight Fleet", codes: ["MAIN", "NORTH"], fulfillment: .freight, status: "INVOICED", methods: ["Check"])
+                row(ref: "INV-1024", customer: "North Coast Fleet", codes: ["NORTH"], fulfillment: .pickup, status: "PAID", methods: ["Cash"])
+                row(ref: "INV-1025", customer: "Pacific Tire", codes: ["MAIN"], fulfillment: .delivery, status: "INVOICED", methods: ["Card"])
             }
             .padding(16)
         }
@@ -84,21 +84,12 @@ private struct FulfillmentExamples: View {
         .background(Theme.background)
     }
 
-    private func row(ref: String, customer: String, fulfillment: SaleFulfillment, status: String, methods: [String]) -> some View {
+    private func row(ref: String, customer: String, codes: [String], fulfillment: SaleFulfillment, status: String, methods: [String]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(ref).font(.subheadline.bold())
             Text(customer).font(.body.weight(.semibold))
             Text("$480.00").font(.subheadline.bold().monospacedDigit())
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    SalesStatusBadge(status: status)
-                    SalesPaymentMethodBadge(methods: methods)
-                }
-                VStack(alignment: .leading, spacing: 8) {
-                    SalesStatusBadge(status: status)
-                    SalesPaymentMethodBadge(methods: methods)
-                }
-            }
+            SalesRowBadges(codes: codes, status: status, methods: methods)
             SaleFulfillmentBadge(fulfillment: fulfillment)
         }
         .frame(maxWidth: .infinity, alignment: .leading)

@@ -25,6 +25,12 @@ This folder is the SwiftUI starting point for converting the Expo/React Native a
 
 The main tab and More-menu modules now have native SwiftUI data-loading screens for dashboard, inventory, sales, customers, customer relations, work orders, returns, inventory counts, purchasing, vendors, money, accounting, cash accounts, FET, EOD, employees, commissions, activity, approvals, users, roles, API keys, and shop settings. Work orders include status filtering plus task and status actions. The larger transaction areas now have native first-pass flows for quote creation/confirmation, sale editing, SKU detail/create/edit, stock adjustment, Tap to Pay intent loading, return draft creation, customer creation, inventory count creation, employee create/edit, commission payout, vendor create/edit/refunds, CRM outreach, and SKU/customer pickers.
 
+## Sales by warehouse
+
+In Sales, choose a warehouse code above the list or tap **Mixed** for invoices shipped from multiple warehouses. The filter menu includes full warehouse names and inactive sites for historical sales. Local accounts stay within their assigned warehouse.
+
+Each invoice shows its shipping codes, with the primary warehouse first. A mixed invoice appears under each applicable warehouse and counts once at its full value in the filtered totals. Both Excel exports use the selected filter. Use **All warehouses** for a combined total across sites. This requires the [PR #550 sales API](https://github.com/laolinxiaolin/tire-shop/pull/550) for warehouse filtering and additional shipping codes.
+
 ## December 28–29 web comparison
 
 This pass uses the [web and API source at 06ec87b](https://github.com/laolinxiaolin/tire-shop/commit/06ec87b3580898c76027146da4f5406889e20428). More shows modules according to the signed-in user's permissions. Profile includes account security and phone uploads.

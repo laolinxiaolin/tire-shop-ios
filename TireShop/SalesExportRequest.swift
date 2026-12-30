@@ -19,6 +19,7 @@ struct SalesExportRequest: Equatable {
     var q: String?
     var status: SaleStatus?
     var fulfillment: SaleFulfillment?
+    var location: String?
     var paymentMethodIds: [String] = []
     var from: String?
     var to: String?
@@ -33,7 +34,7 @@ struct SalesExportRequest: Equatable {
         components.path = lines ? "/sales/export-lines" : "/sales/export"
         let parameters: [(String, String?)] = [
             ("q", q?.nilIfBlank), ("status", status?.nilIfBlank),
-            ("fulfillment", fulfillment?.rawValue),
+            ("fulfillment", fulfillment?.rawValue), ("location", location?.nilIfBlank),
             ("paymentMethodIds", paymentMethodIds.isEmpty ? nil : paymentMethodIds.joined(separator: ",")),
             ("from", from), ("to", to), ("sortBy", sortBy?.nilIfBlank),
             ("sortOrder", sortBy?.nilIfBlank == nil ? nil : sortOrder),

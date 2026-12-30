@@ -121,6 +121,7 @@
 		2121926966CF0707284A2535 /* SaleVoid.swift in Sources */ = {isa = PBXBuildFile; fileRef = D71E3507A28141E77514F01D /* SaleVoid.swift */; };
 		C416FD7682D64F5B76ECEC71 /* SalesExportRequest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A3B4E7FD936E435BF6EDACB /* SalesExportRequest.swift */; };
 		AD49CE9CC2C28213745E8BA2 /* SalesSelection.swift in Sources */ = {isa = PBXBuildFile; fileRef = D225220C642E2DCB19D7CECB /* SalesSelection.swift */; };
+		B5EE72201435192F99B159DB /* SalesWarehouse.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C7F613A9C52229A898FEDDB /* SalesWarehouse.swift */; };
 		67DED845EB0AA5BBB0AE3A15 /* Services.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1782DD0F092018F372E6865E /* Services.swift */; };
 		C3D4CD55072FBD511C927CE7 /* SessionStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7FA4AB024B3DF70120413E31 /* SessionStorage.swift */; };
 		54868FD03BCB032E4C153D5F /* SharedViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 867D8A179010B63034C1EDCF /* SharedViews.swift */; };
@@ -360,6 +361,7 @@
 		D71E3507A28141E77514F01D /* SaleVoid.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SaleVoid.swift"; sourceTree = "<group>"; };
 		5A3B4E7FD936E435BF6EDACB /* SalesExportRequest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SalesExportRequest.swift"; sourceTree = "<group>"; };
 		D225220C642E2DCB19D7CECB /* SalesSelection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SalesSelection.swift"; sourceTree = "<group>"; };
+		4C7F613A9C52229A898FEDDB /* SalesWarehouse.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SalesWarehouse.swift"; sourceTree = "<group>"; };
 		1782DD0F092018F372E6865E /* Services.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Services.swift"; sourceTree = "<group>"; };
 		7FA4AB024B3DF70120413E31 /* SessionStorage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SessionStorage.swift"; sourceTree = "<group>"; };
 		867D8A179010B63034C1EDCF /* SharedViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SharedViews.swift"; sourceTree = "<group>"; };
@@ -633,6 +635,7 @@
 				D71E3507A28141E77514F01D /* SaleVoid.swift */,
 				5A3B4E7FD936E435BF6EDACB /* SalesExportRequest.swift */,
 				D225220C642E2DCB19D7CECB /* SalesSelection.swift */,
+				4C7F613A9C52229A898FEDDB /* SalesWarehouse.swift */,
 				1782DD0F092018F372E6865E /* Services.swift */,
 				7FA4AB024B3DF70120413E31 /* SessionStorage.swift */,
 				867D8A179010B63034C1EDCF /* SharedViews.swift */,
@@ -1002,6 +1005,7 @@
 				2121926966CF0707284A2535 /* SaleVoid.swift in Sources */,
 				C416FD7682D64F5B76ECEC71 /* SalesExportRequest.swift in Sources */,
 				AD49CE9CC2C28213745E8BA2 /* SalesSelection.swift in Sources */,
+				B5EE72201435192F99B159DB /* SalesWarehouse.swift in Sources */,
 				67DED845EB0AA5BBB0AE3A15 /* Services.swift in Sources */,
 				C3D4CD55072FBD511C927CE7 /* SessionStorage.swift in Sources */,
 				54868FD03BCB032E4C153D5F /* SharedViews.swift in Sources */,
@@ -1258,7 +1262,7 @@
 			buildSettings = {
 
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2026122902;
+				CURRENT_PROJECT_VERSION = 2026123001;
 				DEVELOPMENT_TEAM = C8S3S8T2K2;
 				DEVELOPMENT_ASSET_PATHS = "";
 				ENABLE_PREVIEWS = YES;
@@ -1287,7 +1291,7 @@
 			buildSettings = {
 
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2026122902;
+				CURRENT_PROJECT_VERSION = 2026123001;
 				DEVELOPMENT_TEAM = C8S3S8T2K2;
 				DEVELOPMENT_ASSET_PATHS = "";
 				ENABLE_PREVIEWS = YES;
@@ -1316,7 +1320,7 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2026122902;
+				CURRENT_PROJECT_VERSION = 2026123001;
 				DEVELOPMENT_TEAM = C8S3S8T2K2;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
@@ -1339,7 +1343,7 @@
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2026122902;
+				CURRENT_PROJECT_VERSION = 2026123001;
 				DEVELOPMENT_TEAM = C8S3S8T2K2;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;

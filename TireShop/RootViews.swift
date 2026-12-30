@@ -9,7 +9,7 @@ enum AppRoute: Hashable {
     case skuDetail(String)
     case skuForm(String?)
     case adjustStock(String)
-    case saleDetail(String)
+    case saleDetail(String, warehouseCodes: [String] = [])
     case filteredSales(DashboardSaleStatus)
     case bestSellers(months: Int, warehouse: String?)
     case orderDetail(String)

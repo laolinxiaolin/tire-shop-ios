@@ -1062,6 +1062,7 @@ struct SaleListItem: Codable, Identifiable, Equatable {
     let ref: String?
     let status: SaleStatus
     let location: String
+    let warehouseCodes: [String]
     let channel: String?
     let customer: CustomerSummary
     let customerId: String
@@ -1078,7 +1079,7 @@ struct SaleListItem: Codable, Identifiable, Equatable {
     let tireQty: Int
     let sampleDescription: String?
     let extraLineCount: Int
-    let grossProfit: String
+    let grossProfit: String?
     let paymentMethods: [String]
     let salespersonId: String?
     let salesperson: CustomerSalesperson?
@@ -1088,6 +1089,7 @@ struct SaleListItem: Codable, Identifiable, Equatable {
         case ref
         case status
         case location
+        case warehouseCodes
         case channel
         case customer
         case customerId
@@ -1117,6 +1119,11 @@ struct SaleListItem: Codable, Identifiable, Equatable {
         ref = try container.decodeIfPresent(String.self, forKey: .ref)
         status = try container.decode(SaleStatus.self, forKey: .status)
         location = try container.decode(String.self, forKey: .location)
+        // Older servers only send the primary warehouse. Keep it first even
+        // when the list is empty or contains only additional stock sources.
+        let codes = try container.decodeIfPresent([String].self, forKey: .warehouseCodes) ?? []
+        var seen = Set<String>()
+        warehouseCodes = ([location] + codes).compactMap(\.nilIfBlank).filter { seen.insert($0).inserted }
         channel = try container.decodeIfPresent(String.self, forKey: .channel)
         customer = try container.decode(CustomerSummary.self, forKey: .customer)
         customerId = try container.decode(String.self, forKey: .customerId)
@@ -1133,7 +1140,7 @@ struct SaleListItem: Codable, Identifiable, Equatable {
         tireQty = try container.decode(Int.self, forKey: .tireQty)
         sampleDescription = try container.decodeIfPresent(String.self, forKey: .sampleDescription)
         extraLineCount = try container.decode(Int.self, forKey: .extraLineCount)
-        grossProfit = try container.decode(String.self, forKey: .grossProfit)
+        grossProfit = try container.decodeIfPresent(String.self, forKey: .grossProfit)
         paymentMethods = try container.decodeIfPresent([String].self, forKey: .paymentMethods) ?? []
         salespersonId = try container.decodeIfPresent(String.self, forKey: .salespersonId)
         if let salesperson = try? container.decodeIfPresent(CustomerSalesperson.self, forKey: .salesperson) {
@@ -1151,6 +1158,7 @@ struct SaleListItem: Codable, Identifiable, Equatable {
         try container.encodeIfPresent(ref, forKey: .ref)
         try container.encode(status, forKey: .status)
         try container.encode(location, forKey: .location)
+        try container.encode(warehouseCodes, forKey: .warehouseCodes)
         try container.encodeIfPresent(channel, forKey: .channel)
         try container.encode(customer, forKey: .customer)
         try container.encode(customerId, forKey: .customerId)
@@ -1167,7 +1175,7 @@ struct SaleListItem: Codable, Identifiable, Equatable {
         try container.encode(tireQty, forKey: .tireQty)
         try container.encodeIfPresent(sampleDescription, forKey: .sampleDescription)
         try container.encode(extraLineCount, forKey: .extraLineCount)
-        try container.encode(grossProfit, forKey: .grossProfit)
+        try container.encodeIfPresent(grossProfit, forKey: .grossProfit)
         try container.encode(paymentMethods, forKey: .paymentMethods)
         try container.encodeIfPresent(salespersonId, forKey: .salespersonId)
         try container.encodeIfPresent(salesperson, forKey: .salesperson)
@@ -1178,7 +1186,7 @@ struct SalesSummary: Codable, Equatable {
     let count: Int
     let tireQty: Int
     let taxAmount: String
-    let grossProfit: String
+    let grossProfit: String?
     let total: String
     var chargedTotal: String? = nil
     var surchargeTotal: String? = nil

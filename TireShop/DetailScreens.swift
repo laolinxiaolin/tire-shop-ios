@@ -49,6 +49,7 @@ struct SaleDetailNativeView: View {
     @Environment(\.dismiss) private var dismiss
 
     let id: String
+    var warehouseCodes: [String] = []
     var saleLoader: (String) async throws -> Sale = { try await SalesAPI().get(id: $0) }
     var skuDetailsLoader: ([String]) async throws -> [String: TireSku] = {
         try await SaleDetailSkuLoader().load(itemIDs: $0)
@@ -163,7 +164,12 @@ struct SaleDetailNativeView: View {
                     if let reason = sale.manualTaxRateReason {
                         RowLine(title: i18n.t("shipment.reason"), subtitle: reason)
                     }
-                    RowLine(title: "Warehouse", subtitle: sale.location)
+                    AdaptiveStack {
+                        Text(i18n.t("saleForm.warehouse"))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        // The detail endpoint currently returns just the primary site.
+                        SaleWarehouseBadges(codes: warehouseCodes.first == sale.location ? warehouseCodes : [sale.location])
+                    }
                     if canAssignSalesperson(for: sale) || sale.salesperson != nil {
                         salespersonRows(sale)
                     }

@@ -90,14 +90,20 @@ final class DestinationLayoutTests: XCTestCase {
         local.user = SessionUser(id: "local", email: "staff@example.invalid", fullName: "Site manager",
             roleId: "role_manager", roleName: "Manager", homeWarehouse: "NORTH", isAdmin: false,
             permissions: ["inventory.view", "purchasing.view", "purchasing.receive", "customers.manage",
-                          "customers.view", "customers.viewAll", "users.manageLocal", "transfers.view", "payments.collect"],
+                          "customers.view", "customers.viewAll", "users.manageLocal", "transfers.view", "payments.collect",
+                          "sales.view", "sales.viewAll"],
             approvalPermissions: ["inventory.adjust"], mfaMethod: nil,
             warehouseScope: "LOCAL", warehouseId: "2", warehouseCode: "NORTH")
         local.ready = true
+        let sales = try XCTUnwrap(DestinationRegistry.destination(for: "sales"))
         let fixture: Customer = try await CustomersAPI(client: APIClient(session: URLSession(configuration: config))).get(id: "fixture")
         for layout in layouts {
             i18n.setLanguage(layout.language)
             window.overrideUserInterfaceStyle = layout.language == .zh ? .dark : .light
+            let localSales = NavigationShell(title: sales.localizedTitle(using: i18n), pathOwner: sales.key) {
+                DestinationView(destination: sales)
+            }
+            try await check(localSales, in: parent, key: "localSales", auth: local, i18n: i18n, layout: layout)
             try await check(NavigationStack { WarehouseReceivingScreen() }, in: parent, key: "localReceiving",
                             auth: local, i18n: i18n, layout: layout)
             try await check(NavigationStack { CustomerWarehousePricing(customer: fixture) }, in: parent, key: "warehousePricing",
@@ -207,7 +213,18 @@ final class DestinationLayoutTests: XCTestCase {
         // stop at the safe area. Compare their widths to the usable window.
         let safeArea = view.window?.safeAreaInsets ?? .zero
         let usableWidth = layout.size.width - safeArea.left - safeArea.right
-        let lists = scrollViews.filter { $0.bounds.width >= usableWidth * 0.75 }
+        // The Sales results occupy only the leading pane on wide screens.
+        let isSales = key == "sales" || key == "localSales"
+        let lists = scrollViews.filter { $0.bounds.width >= usableWidth * 0.75 || (isSales && $0 is UICollectionView) }
+        if isSales {
+            let results = try XCTUnwrap(lists.compactMap { $0 as? UICollectionView }.first, "Missing sales results: \(name)")
+            if layout.name == "phone" {
+                // Phone filters and totals are pinned outside the list. A scope
+                // mismatch or decoding error must not pass as a valid empty view.
+                let rowCount = (0..<results.numberOfSections).reduce(0) { $0 + results.numberOfItems(inSection: $1) }
+                XCTAssertEqual(rowCount, key == "localSales" ? 2 : 3, name)
+            }
+        }
         if ["orders", "returns", "commissions", "workOrders"].contains(key), layout.type < .xxLarge {
             // A refresh control on the pinned horizontal bar can move its
             // buttons behind the navigation bar even when the list fits.
@@ -377,12 +394,53 @@ private final class LayoutProtocol: URLProtocol {
             "warehouse":{"code":"MAIN","name":"Central distribution center"}}
             """
         case "/api/sales":
-            body = """
-            {"items":[{"id":"fixture","ref":"INV-12345678","status":"PAID","location":"MAIN","customer":\(customer),
+            let location = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
+                .first(where: { $0.name == "location" })?.value
+            // The NORTH manager lacks cost access, so the API withholds profit.
+            func profit(_ value: String) -> String {
+                location == "NORTH" ? "" : #","grossProfit":"\#(value)""#
+            }
+            let main = """
+            {"id":"fixture","ref":"INV-12345678","status":"PAID","location":"MAIN","warehouseCodes":["MAIN"],"customer":\(customer),
             "customerId":"fixture","subtotal":"128950.75","taxRate":"0","taxAmount":"0","total":"128950.75",
             "createdAt":"2026-01-01T00:00:00Z","lines":[],"tireQty":128,"extraLineCount":0,"grossProfit":"8000",
-            "paymentMethods":["CASH"]}],"total":1,"page":1,"pageSize":100}
+            "paymentMethods":["CASH"]}
             """
+            let north = """
+            {"id":"north-order","ref":"INV-12345679","status":"PAID","location":"NORTH","warehouseCodes":["NORTH"],"channel":"ONLINE",
+            "customer":{"id":"fleet","name":"Northern Commercial Fleet Maintenance and Distribution Services"},
+            "customerId":"fleet","subtotal":"900.00","taxRate":"0.07","taxAmount":"63.00","total":"963.00",
+            "createdAt":"2026-01-02T00:00:00Z","lines":[],"tireQty":4,"extraLineCount":0\(profit("185")),
+            "paymentMethods":["CARD"]}
+            """
+            let mixed = """
+            {"id":"mixed-order","ref":"INV-12345680","status":"PAID","location":"NORTH","warehouseCodes":["NORTH","MAIN"],
+            "customer":\(customer),"customerId":"fixture","subtotal":"500.00","taxRate":"0.07","taxAmount":"35.00","total":"535.00",
+            "createdAt":"2026-01-03T00:00:00Z","lines":[],"tireQty":2,"extraLineCount":0\(profit("150")),
+            "paymentMethods":["CASH","CARD"]}
+            """
+            switch location {
+            case "@mixed":
+                body = """
+                {"items":[\(mixed)],"total":1,"page":1,"pageSize":50,
+                "summary":{"count":1,"tireQty":2,"taxAmount":"35.00","grossProfit":"150","total":"535.00"}}
+                """
+            case "NORTH":
+                body = """
+                {"items":[\(mixed),\(north)],"total":2,"page":1,"pageSize":50,
+                "summary":{"count":2,"tireQty":6,"taxAmount":"98.00","total":"1498.00"}}
+                """
+            case "MAIN":
+                body = """
+                {"items":[\(mixed),\(main)],"total":2,"page":1,"pageSize":50,
+                "summary":{"count":2,"tireQty":130,"taxAmount":"35.00","grossProfit":"8150","total":"129485.75"}}
+                """
+            default:
+                body = """
+                {"items":[\(mixed),\(north),\(main)],"total":3,"page":1,"pageSize":50,
+                "summary":{"count":3,"tireQty":134,"taxAmount":"98.00","grossProfit":"8335","total":"130448.75"}}
+                """
+            }
         case "/api/receivables", "/api/payables":
             body = """
             {"items":[],"total":0,"page":1,"pageSize":25,

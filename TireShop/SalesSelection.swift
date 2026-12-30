@@ -28,17 +28,19 @@ struct SalesSelection {
 
     var summary: SalesSummary? {
         guard !rows.isEmpty else { return nil }
-        func sum(_ value: (SaleListItem) -> String) -> String {
+        func sum(_ value: (SaleListItem) -> String?) -> String? {
             var result: Decimal = 0
             for row in rows.values {
-                guard let amount = Decimal(string: value(row), locale: Locale(identifier: "en_US_POSIX")) else { return "—" }
+                // A withheld profit makes the whole selection's profit unavailable.
+                guard let raw = value(row) else { return nil }
+                guard let amount = Decimal(string: raw, locale: Locale(identifier: "en_US_POSIX")) else { return "—" }
                 result += amount
             }
             return NSDecimalNumber(decimal: result).stringValue
         }
         return SalesSummary(count: count, tireQty: rows.values.reduce(0) { $0 + $1.tireQty },
-                            taxAmount: sum { $0.taxAmount }, grossProfit: sum { $0.grossProfit },
-                            total: sum { $0.total }, chargedTotal: sum { $0.chargedTotal ?? $0.total },
+                            taxAmount: sum { $0.taxAmount } ?? "—", grossProfit: sum { $0.grossProfit },
+                            total: sum { $0.total } ?? "—", chargedTotal: sum { $0.chargedTotal ?? $0.total },
                             surchargeTotal: sum { $0.surchargeTotal ?? "0" })
     }
 }

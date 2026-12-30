@@ -3122,6 +3122,10 @@ struct SalesListNativeView: View {
     @State private var q = ""
     @State private var status = ""
     @State private var fulfillment: SaleFulfillment?
+    @State private var warehouseFilter: SalesWarehouseFilter = .all
+    @State private var warehouses: [Warehouse] = []
+    @State private var loadingWarehouses = false
+    @State private var warehouseLoadFailed = false
     @State private var paymentMethods: [PaymentMethod] = []
     @State private var paymentMethodIds = Set<String>()
     @State private var paymentMethodsLoading = false
@@ -3171,12 +3175,17 @@ struct SalesListNativeView: View {
         self.initialBestSellerWarehouse = initialBestSellerWarehouse
     }
 
+    private var location: String? {
+        warehouseFilter.location(localCode: auth.localWarehouseCode)
+    }
+
     private var hasActiveFilters: Bool {
-        !status.isEmpty || fulfillment != nil || !paymentMethodIds.isEmpty || range != .all || !sortBy.isEmpty
+        activeFilterCount > 0
     }
 
     private var activeFilterCount: Int {
         [
+            warehouseFilter == .all ? nil : location,
             status.isEmpty ? nil : status,
             fulfillment?.rawValue,
             paymentMethodIds.isEmpty ? nil : "paymentMethods",
@@ -3187,6 +3196,13 @@ struct SalesListNativeView: View {
 
     private var activeSummary: String? {
         var parts: [String] = []
+        switch warehouseFilter {
+        case .all: break
+        case .warehouse(let code):
+            let name = warehouses.first { $0.code == code }?.name
+            parts.append(name.map { "\(code) · \($0)" } ?? code)
+        case .mixed: parts.append(i18n.t("salesList.mixedWarehouses"))
+        }
         if !status.isEmpty { parts.append(SalesLabels.status(status)) }
         if let fulfillment { parts.append(i18n.t("sales.fulfillment.\(fulfillment.rawValue)")) }
         let selectedMethods = paymentMethods.filter { paymentMethodIds.contains($0.id) }.map(\.name)
@@ -3202,7 +3218,7 @@ struct SalesListNativeView: View {
 
     private var exportRequest: SalesExportRequest {
         SalesExportRequest(
-            q: q.nilIfBlank, status: status.nilIfBlank, fulfillment: fulfillment,
+            q: q.nilIfBlank, status: status.nilIfBlank, fulfillment: fulfillment, location: location,
             paymentMethodIds: paymentMethodIds.sorted(), from: dateParams.from, to: dateParams.to,
             sortBy: sortBy.nilIfBlank, sortOrder: sortBy.isEmpty ? nil : sortOrder,
             ids: selecting ? selection.ids : nil
@@ -3234,6 +3250,9 @@ struct SalesListNativeView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Theme.background)
         .task { await loadPaymentMethods() }
+        .task(id: selectedView) {
+            if selectedView == .sales && warehouses.isEmpty { await loadWarehouses() }
+        }
         .task(id: selectedView) {
             guard selectedView == .sales else { return }
             if items.isEmpty {
@@ -3339,7 +3358,7 @@ struct SalesListNativeView: View {
     @ViewBuilder
     private var selectedSaleDetail: some View {
         if let id = navigation.selectedSaleID {
-            SaleDetailNativeView(id: id)
+            SaleDetailNativeView(id: id, warehouseCodes: items.first { $0.id == id }?.warehouseCodes ?? [])
                 .id("\(id)-\(saleDetailRevision)")
         } else {
             BrowsingSelectionPrompt(
@@ -3385,7 +3404,9 @@ struct SalesListNativeView: View {
                         .listRowBackground(navigation.selectedSaleID == sale.id ? Theme.primary.opacity(0.12) : Theme.background)
                         .accessibilityAddTraits(navigation.selectedSaleID == sale.id ? .isSelected : [])
                     } else {
-                        NavigationLink(value: AppRoute.saleDetail(sale.id)) { saleRow(sale) }
+                        NavigationLink(value: AppRoute.saleDetail(sale.id, warehouseCodes: sale.warehouseCodes)) {
+                            saleRow(sale)
+                        }
                     }
                 }
                 .contextMenu { saleActions(sale) }
@@ -3488,14 +3509,13 @@ struct SalesListNativeView: View {
                 }
                 AdaptiveStack {
                     Text(i18n.t("salesList.col.tax") + " " + AppFormat.money(sale.taxAmount))
-                    Text(i18n.t("salesList.col.grossProfit") + " " + AppFormat.money(sale.grossProfit))
+                    if auth.canViewCost, let profit = sale.grossProfit {
+                        Text(i18n.t("salesList.col.grossProfit") + " " + AppFormat.money(profit))
+                    }
                 }.font(.caption.monospacedDigit())
             }
 
-            AdaptiveStack {
-                SalesStatusBadge(status: sale.status)
-                SalesPaymentMethodBadge(methods: displayedPaymentMethods(sale))
-            }
+            SalesRowBadges(codes: sale.warehouseCodes, status: sale.status, methods: sale.paymentMethods)
             AdaptiveStack {
                 SaleFulfillmentBadge(fulfillment: sale.fulfillment)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -3530,10 +3550,6 @@ struct SalesListNativeView: View {
         return "\(tireLabel) · \(skuLabel)"
     }
 
-    private func displayedPaymentMethods(_ sale: SaleListItem) -> [String] {
-        sale.paymentMethods
-    }
-
     private var salesHeader: some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
             HStack(spacing: Theme.Space.sm) {
@@ -3561,6 +3577,16 @@ struct SalesListNativeView: View {
                 if selection.count > 0 && !exportRequest.canExport(lines: true) {
                     InlineErrorText(message: i18n.t("workbook.smallerSelection"))
                 }
+            }
+
+            SalesWarehouseBar(selection: warehouseFilter, localCode: auth.localWarehouseCode,
+                              warehouses: warehouses, loading: loadingWarehouses, select: updateWarehouse)
+            if warehouseLoadFailed {
+                AdaptiveStack {
+                    Text(i18n.t("bestSellers.warehousesFailed")).foregroundStyle(Theme.danger)
+                    Button(i18n.t("common.retry")) { Task { await loadWarehouses() } }
+                }
+                .font(.caption)
             }
 
             HStack(spacing: Theme.Space.sm) {
@@ -3614,12 +3640,13 @@ struct SalesListNativeView: View {
                         let active = fulfillment == method
                         let id = method?.rawValue ?? "ALL"
                         let title = i18n.t("sales.fulfillment.\(id)")
+                        let chipTitle = method == .freight ? i18n.shop("Freight", "货运") : title
                         Button {
                             updateFulfillment(method)
                         } label: {
-                            Text(textSize.isAccessibilitySize && method == nil ? i18n.t("common.all") : title)
+                            Text(textSize.isAccessibilitySize && method == nil ? i18n.t("common.all") : chipTitle)
                                 .font(.caption.weight(.semibold))
-                                .padding(.horizontal, Theme.Space.md)
+                                .padding(.horizontal, 7)
                                 .padding(.vertical, 6)
                                 .background(active ? (method?.badgeForeground ?? Theme.primary) : (method?.badgeBackground ?? Theme.card))
                                 .foregroundStyle(active ? (method == nil ? Theme.primaryText : Theme.card) : (method?.badgeForeground ?? Theme.text))
@@ -3690,7 +3717,26 @@ struct SalesListNativeView: View {
 
     private var filterMenu: some View {
         Menu {
-            Toggle(i18n.shop("Show tire, tax and profit details", "显示轮胎、税额和毛利"), isOn: $expandedRows)
+            Toggle(auth.canViewCost
+                   ? i18n.shop("Show tire, tax and profit details", "显示轮胎、税额和毛利")
+                   : i18n.shop("Show tire and tax details", "显示轮胎和税额"), isOn: $expandedRows)
+            Menu(i18n.t("saleForm.warehouse")) {
+                Text(i18n.t("salesList.warehouseHint"))
+                Button { updateWarehouse(.all) } label: {
+                    menuLabel(auth.localWarehouseCode ?? i18n.t("inventory.allWarehouses"), selected: warehouseFilter == .all)
+                }
+                if !auth.isLocal {
+                    ForEach(warehouses) { site in
+                        Button { updateWarehouse(.warehouse(site.code)) } label: {
+                            let inactive = site.active ? "" : " (\(i18n.t("warehouses.inactive")))"
+                            menuLabel("\(site.code) · \(site.name)\(inactive)", selected: warehouseFilter == .warehouse(site.code))
+                        }
+                    }
+                }
+                Button { updateWarehouse(.mixed) } label: {
+                    menuLabel(i18n.t("salesList.mixedWarehouses"), selected: warehouseFilter == .mixed)
+                }
+            }
             Menu(i18n.t("salesList.paymentMethods")) {
                 ForEach(paymentMethods) { method in
                     Button {
@@ -3789,11 +3835,13 @@ struct SalesListNativeView: View {
                 summaryPill(title: selection.count > 0 ? i18n.shop("Selected", "已选") : i18n.t("salesList.title"), value: "\(summary.count)")
                 summaryPill(title: i18n.t("salesList.col.tiresSold"), value: "\(summary.tireQty)")
                 summaryPill(title: i18n.t("salesList.col.tax"), value: AppFormat.money(summary.taxAmount))
-                summaryPill(
-                    title: i18n.t("salesList.col.grossProfit"),
-                    value: AppFormat.money(summary.grossProfit),
-                    valueColor: (Double(summary.grossProfit) ?? 0) < 0 ? Theme.danger : Theme.success
-                )
+                if auth.canViewCost, let profit = summary.grossProfit {
+                    summaryPill(
+                        title: i18n.t("salesList.col.grossProfit"),
+                        value: AppFormat.money(profit),
+                        valueColor: (Double(profit) ?? 0) < 0 ? Theme.danger : Theme.success
+                    )
+                }
                 summaryPill(title: i18n.t("salesList.col.total"), value: AppFormat.money(summary.chargedTotal ?? summary.total))
                 if let fee = summary.surchargeTotal, (Double(fee) ?? 0) > 0 {
                     summaryPill(title: i18n.shop("Included card fees", "含刷卡费"), value: AppFormat.money(fee))
@@ -3836,6 +3884,18 @@ struct SalesListNativeView: View {
         guard status != value else { return }
         status = value
         reloadForChangedFilters()
+    }
+
+    private func updateWarehouse(_ value: SalesWarehouseFilter) {
+        guard value != warehouseFilter else { return }
+        setWarehouse(value)
+        reloadForChangedFilters()
+    }
+
+    private func setWarehouse(_ value: SalesWarehouseFilter) {
+        warehouseFilter = value
+        scrollSaleID = nil
+        if let id = navigation.selectedSaleID { navigation.clearSale(ifSelected: id) }
     }
 
     private func updateFulfillment(_ value: SaleFulfillment?) {
@@ -3882,6 +3942,7 @@ struct SalesListNativeView: View {
             q = ""
         }
         status = ""
+        if warehouseFilter != .all { setWarehouse(.all) }
         fulfillment = nil
         paymentMethodIds.removeAll()
         range = .all
@@ -3923,6 +3984,24 @@ struct SalesListNativeView: View {
             if !q.isEmpty { try? await Task.sleep(for: .milliseconds(300)) }
             guard !Task.isCancelled else { return }
             await load()
+        }
+    }
+
+    @MainActor
+    private func loadWarehouses() async {
+        guard !auth.isLocal, !loadingWarehouses else { return }
+        let identity = AppSessionIdentity(auth)
+        loadingWarehouses = true
+        warehouseLoadFailed = false
+        defer { loadingWarehouses = false }
+        do {
+            // Keep inactive sites available for historical invoices.
+            let sites = try await WarehousesAPI().list()
+            guard identity.isCurrent(auth), !Task.isCancelled else { return }
+            warehouses = sites
+        } catch {
+            guard identity.isCurrent(auth), !Task.isCancelled else { return }
+            warehouseLoadFailed = true
         }
     }
 
@@ -4000,6 +4079,7 @@ struct SalesListNativeView: View {
                 q: query,
                 status: requestedStatus,
                 fulfillment: fulfillment,
+                location: location,
                 paymentMethodIds: paymentMethodIds.sorted(),
                 from: dateParams.from,
                 to: dateParams.to,
@@ -4053,6 +4133,7 @@ struct SalesListNativeView: View {
                 q: query,
                 status: requestedStatus,
                 fulfillment: fulfillment,
+                location: location,
                 paymentMethodIds: paymentMethodIds.sorted(),
                 from: dateParams.from,
                 to: dateParams.to,
@@ -5705,8 +5786,8 @@ struct ActivityEntry {
 
     func destination(has: (String) -> Bool) -> AppRoute? {
         switch log.entity {
-        case "Sale" where has("sales.view"): return log.entityId?.nilIfBlank.map(AppRoute.saleDetail)
-        case "Payment" where has("sales.view"): return text("saleId").map(AppRoute.saleDetail)
+        case "Sale" where has("sales.view"): return log.entityId?.nilIfBlank.map { AppRoute.saleDetail($0) }
+        case "Payment" where has("sales.view"): return text("saleId").map { AppRoute.saleDetail($0) }
         case "Container" where has("purchasing.view"): return log.entityId?.nilIfBlank.map(AppRoute.containerDetail)
         case "ContainerCost" where has("purchasing.view"): return text("containerId").map(AppRoute.containerDetail)
         case "TireSku" where has("inventory.view"): return log.entityId?.nilIfBlank.map(AppRoute.skuDetail)

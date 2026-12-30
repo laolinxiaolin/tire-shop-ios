@@ -249,9 +249,9 @@ struct AppRouteDestinationView: View {
             } else {
                 EmptyStateView(text: "You do not have permission to adjust inventory.")
             }
-        case .saleDetail(let id):
+        case .saleDetail(let id, let warehouseCodes):
             authorized(auth.has("sales.view")) {
-                SaleDetailNativeView(id: id)
+                SaleDetailNativeView(id: id, warehouseCodes: warehouseCodes)
                     .onAppear { navigation.rememberSale(id) }
             }
         case .filteredSales(let status):

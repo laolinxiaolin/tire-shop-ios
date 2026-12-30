@@ -133,20 +133,52 @@ final class SalesReportingTests: XCTestCase {
         XCTAssertTrue(SaleFulfillment.editableCases.contains(.freight))
     }
 
-    func testFulfillmentFiltersPersistAcrossCursorPagesAndClearForAllSales() async throws {
+    func testSalesWarehouseFiltersRespectLocalAssignmentsAndAllowMixedInvoices() {
+        XCTAssertNil(SalesWarehouseFilter.all.location(localCode: nil))
+        XCTAssertEqual(SalesWarehouseFilter.warehouse("MAIN").location(localCode: nil), "MAIN")
+        XCTAssertEqual(SalesWarehouseFilter.mixed.location(localCode: nil), "@mixed")
+        XCTAssertEqual(SalesWarehouseFilter.all.location(localCode: "NORTH"), "NORTH")
+        XCTAssertEqual(SalesWarehouseFilter.warehouse("MAIN").location(localCode: "NORTH"), "NORTH")
+        XCTAssertEqual(SalesWarehouseFilter.mixed.location(localCode: "NORTH"), "@mixed")
+    }
+
+    func testWarehouseFiltersApplyToBothWorkbooksWithAndWithoutSelection() throws {
+        for location in ["SAV", "@mixed"] {
+            for lines in [false, true] {
+                var request = SalesExportRequest(fulfillment: .pickup, location: location, paymentMethodIds: ["cash"])
+                let path = lines ? "/sales/export-lines" : "/sales/export"
+                func query() throws -> [String: String] {
+                    let components = try XCTUnwrap(URLComponents(string: request.path(lines: lines)))
+                    XCTAssertEqual(components.path, path)
+                    return Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+                }
+
+                var expected = ["fulfillment": "PICKUP", "location": location, "paymentMethodIds": "cash"]
+                XCTAssertEqual(try query(), expected)
+                request.ids = ["b", "a"]
+                expected["ids"] = "a,b"
+                XCTAssertEqual(try query(), expected)
+                request.location = nil
+                expected.removeValue(forKey: "location")
+                XCTAssertEqual(try query(), expected)
+            }
+        }
+    }
+
+    func testWarehouseAndFulfillmentFiltersPersistAcrossCursorPagesAndClearForAllSales() async throws {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [SalesReportingStubProtocol.self]
         let api = SalesAPI(client: APIClient(session: URLSession(configuration: configuration)))
 
         let first = try await api.list(
-            q: "Cash", status: "PAID", fulfillment: .pickup,
+            q: "Cash", status: "PAID", fulfillment: .pickup, location: "SAV",
             paymentMethodIds: ["cash", "legacy-check"],
             from: "2026-09-01", to: "2026-09-27", page: 1, pageSize: 50
         )
         XCTAssertEqual(first.summary?.count, 75)
 
         let continuation = try await api.list(
-            q: "Cash", status: "PAID", fulfillment: .pickup,
+            q: "Cash", status: "PAID", fulfillment: .pickup, location: "SAV",
             paymentMethodIds: ["cash", "legacy-check"],
             from: "2026-09-01", to: "2026-09-27", page: 2, pageSize: 50,
             before: "2026-09-15T12:00:00Z", beforeId: "sale-50", summary: false
@@ -158,7 +190,22 @@ final class SalesReportingTests: XCTestCase {
         let delivery = try await api.list(fulfillment: .delivery, page: 1, pageSize: 50)
         XCTAssertEqual(delivery.summary?.count, 20)
 
-        let all = try await api.list(fulfillment: nil, paymentMethodIds: [], page: 1, pageSize: 50)
+        let all = try await api.list(fulfillment: nil, location: nil, paymentMethodIds: [], page: 1, pageSize: 50)
+        XCTAssertEqual(all.summary?.count, 95)
+    }
+
+    func testMixedWarehouseFilterPersistsAcrossSortedPages() async throws {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [SalesReportingStubProtocol.self]
+        let api = SalesAPI(client: APIClient(session: URLSession(configuration: configuration)))
+        let first = try await api.list(location: "@mixed", sortBy: "total", sortOrder: "desc", page: 1, pageSize: 50)
+        XCTAssertEqual(first.summary?.count, 54)
+        let next = try await api.list(
+            location: "@mixed", sortBy: "total", sortOrder: "desc", page: 2, pageSize: 50, summary: false
+        )
+        XCTAssertEqual(next.page, 2)
+        XCTAssertNil(next.summary)
+        let all = try await api.list(location: nil, page: 1, pageSize: 50)
         XCTAssertEqual(all.summary?.count, 95)
     }
 
@@ -186,20 +233,46 @@ final class SalesReportingTests: XCTestCase {
             (#", "fulfillment":null"#, SaleFulfillment.delivery),
             ("", SaleFulfillment.delivery)
         ] {
-            let json = """
-            {"id":"sale-1","ref":"S-1","status":"PAID","location":"MAIN",
-             "customer":{"id":"customer-1","name":"Customer"},"customerId":"customer-1",
-             "subtotal":"100.00","taxRate":"0.00","taxAmount":"0.00","total":"100.00",
-             "createdAt":"2026-09-27T12:00:00Z","lines":[],"invoice":null,
-             "tireQty":0,"sampleDescription":null,"extraLineCount":0,"grossProfit":"50.00"
-             \(field)}
-            """
+            let json = saleJSON(field)
             let sale = try decode(Sale.self, json)
             let listItem = try decode(SaleListItem.self, json)
             XCTAssertEqual(sale.fulfillment ?? .delivery, expected)
             XCTAssertEqual(listItem.fulfillment ?? .delivery, expected)
             let roundTrip = try JSONDecoder().decode(SaleListItem.self, from: JSONEncoder().encode(listItem))
             XCTAssertEqual(roundTrip.fulfillment, listItem.fulfillment)
+        }
+    }
+
+    func testWarehouseSalesWithoutCostAccessLoadAndDoNotSumPartialProfits() throws {
+        let mixed = saleJSON(#", "warehouseCodes":["MAIN","NORTH"]"#, includeProfit: false)
+        let result = try decode(SalesListResponse.self, """
+        {"items":[\(mixed)],"total":1,"page":1,"pageSize":50,
+         "summary":{"count":1,"tireQty":0,"taxAmount":"0","total":"100.00"}}
+        """)
+        let row = try XCTUnwrap(result.items.first)
+        XCTAssertEqual(row.warehouseCodes, ["MAIN", "NORTH"])
+        XCTAssertNil(row.grossProfit)
+        XCTAssertNil(result.summary?.grossProfit)
+        XCTAssertEqual(result.summary?.total, "100.00")
+        var selection = SalesSelection()
+        selection.select([row, try decode(SaleListItem.self, saleJSON("", id: "sale-2"))])
+        XCTAssertEqual(selection.summary?.count, 2)
+        XCTAssertEqual(selection.summary?.total, "200")
+        XCTAssertNil(selection.summary?.grossProfit)
+    }
+
+    func testSaleListPreservesDistinctWarehousesAndFallsBackToPrimaryLocation() throws {
+        for (field, expected) in [
+            ("", ["MAIN"]),
+            (#", "warehouseCodes":null"#, ["MAIN"]),
+            (#", "warehouseCodes":[]"#, ["MAIN"]),
+            (#", "warehouseCodes":["SAV"," ","WEST"]"#, ["MAIN", "SAV", "WEST"]),
+            (#", "warehouseCodes":["MAIN","SAV","SAV","MAIN","WEST"]"#, ["MAIN", "SAV", "WEST"])
+        ] {
+            let item = try decode(SaleListItem.self, saleJSON(field))
+            XCTAssertEqual(item.warehouseCodes, expected)
+            let roundTrip = try JSONDecoder().decode(SaleListItem.self, from: JSONEncoder().encode(item))
+            XCTAssertEqual(roundTrip.warehouseCodes, expected)
         }
     }
 
@@ -228,6 +301,17 @@ final class SalesReportingTests: XCTestCase {
         }
     }
 
+    private func saleJSON(_ field: String, id: String = "sale-1", includeProfit: Bool = true) -> String {
+        let profit = includeProfit ? #","grossProfit":"50.00""# : ""
+        return """
+        {"id":"\(id)","ref":"S-1","status":"PAID","location":"MAIN",
+         "customer":{"id":"customer-1","name":"Customer"},"customerId":"customer-1",
+         "subtotal":"100.00","taxRate":"0.00","taxAmount":"0.00","total":"100.00",
+         "createdAt":"2026-09-27T12:00:00Z","lines":[],"invoice":null,
+         "tireQty":0,"sampleDescription":null,"extraLineCount":0\(profit)\(field)}
+        """
+    }
+
     private func decode<T: Decodable>(_ type: T.Type, _ json: String) throws -> T {
         try JSONDecoder().decode(type, from: Data(json.utf8))
     }
@@ -250,12 +334,16 @@ private final class SalesReportingStubProtocol: URLProtocol {
             }
             let body: String
             switch query {
-            case ["q": "Cash", "status": "PAID", "fulfillment": "PICKUP", "paymentMethodIds": "cash,legacy-check",
+            case ["q": "Cash", "status": "PAID", "fulfillment": "PICKUP", "location": "SAV", "paymentMethodIds": "cash,legacy-check",
                   "from": "2026-09-01", "to": "2026-09-27", "page": "1", "pageSize": "50"]:
                 body = Self.fullResponse(count: 75)
-            case ["q": "Cash", "status": "PAID", "fulfillment": "PICKUP", "paymentMethodIds": "cash,legacy-check",
+            case ["q": "Cash", "status": "PAID", "fulfillment": "PICKUP", "location": "SAV", "paymentMethodIds": "cash,legacy-check",
                   "from": "2026-09-01", "to": "2026-09-27", "page": "2", "pageSize": "50",
                   "before": "2026-09-15T12:00:00Z", "beforeId": "sale-50", "summary": "false"]:
+                body = #"{"items":[],"total":null,"page":2,"pageSize":50}"#
+            case ["location": "@mixed", "sortBy": "total", "sortOrder": "desc", "page": "1", "pageSize": "50"]:
+                body = Self.fullResponse(count: 54)
+            case ["location": "@mixed", "sortBy": "total", "sortOrder": "desc", "page": "2", "pageSize": "50", "summary": "false"]:
                 body = #"{"items":[],"total":null,"page":2,"pageSize":50}"#
             case ["fulfillment": "DELIVERY", "page": "1", "pageSize": "50"]:
                 body = Self.fullResponse(count: 20)
