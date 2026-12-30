@@ -1,5 +1,19 @@
 # iOS ⇄ Web UI Feature Parity — Progress Tracker
 
+## December 29, 2026 · Warehouse operations
+
+The native client targets the [PR #550 snapshot at b41b3e5](https://github.com/laolinxiaolin/tire-shop/tree/b41b3e5a3257d5958ceb84c72140b47ae4cf62d5). The staff route comparison covers 81 page templates across 51 menu destinations, 28 other entry points and two links. It checks that screens are reachable. Use the scenarios below to check their behavior against a test server with the matching API.
+
+| Where to check | What to try |
+| --- | --- |
+| Users, Employees, Warehouses | Link an active employee to a new login. Assign a manager to one warehouse and a clerk to that manager’s team. Change the clerk’s site and reopen the app. Confirm the previous cart and navigation are cleared. Change a commission payout selection and verify its funding account updates before confirmation. |
+| Customers and sales | Set a warehouse price level, clear the override, and compare the result with the default. Edit local notes on a shared profile. Switch warehouses during a price review. Try to confirm a draft changed by another operator. |
+| Inventory, transfers and receiving | Compare inventory with and without cost access. Dispatch stock, receive part at the destination, then resolve a shortage. Verify the separate receiving list for local staff. |
+| Orders, approvals and returns | Check local preparation and head-office handoff controls. Review a refund under and over the manager limit in Stripe test mode. Check partial return tax, exchange pricing, warranty claims and linked replacement drafts. |
+| Warehouse Accounts and Payment Accounts | Configure asset mappings and receipt accounts. Check opening allocations, shared clearing and payout reconciliation. Review site-specific cash, expenses, customer credit and supplier funding. |
+
+Use `node scripts/verify-web-routes.mjs /path/to/tire-shop/apps/web` against that snapshot. The simulator suite uses fixture requests and includes local receiving, staff creation, customer pricing and account screens. Live payment settlement, warehouse cutover and production ledger reconciliation require separate verification. Existing servers without assignment fields keep their legacy session behavior. An explicit unassigned or incomplete local session cannot open the app.
+
 ## December 29, 2026
 
 This pass compared controls and data within the [staff web console at 06ec87b](https://github.com/laolinxiaolin/tire-shop/tree/06ec87b3580898c76027146da4f5406889e20428/apps/web). The page count stayed at 79. Permissions and warehouse access determine which actions appear.

@@ -1592,6 +1592,7 @@ private struct PaymentApplicationPaymentSheet: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var auth: AuthStore
 
+    @EnvironmentObject private var lang: I18nStore
     let application: PaymentApplicationDetail
     let onDone: () -> Void
 
@@ -1614,7 +1615,16 @@ private struct PaymentApplicationPaymentSheet: View {
         _amount = State(initialValue: String(format: "%.2f", application.remaining))
     }
 
+    private var eligible: [PaymentFundingAccount] {
+        guard let value = PaymentApplicationAmount.parse(amount) else { return [] }
+        let sites = PaymentApplicationLine.installmentSites(application.lines, amount: value)
+        return accounts.filter { $0.funds(sites) }
+    }
+
     var body: some View {
+        let options = eligible
+        let funding = Binding(get: { options.contains(where: { $0.id == accountId }) ? accountId : "" },
+                              set: { accountId = $0 })
         NavigationStack {
             Form {
                 Section("Payment") {
@@ -1622,9 +1632,9 @@ private struct PaymentApplicationPaymentSheet: View {
                     TextField("Amount", text: $amount)
                         .keyboardType(.decimalPad)
                     AdaptiveDatePicker("Paid on", selection: $paidAt, displayedComponents: .date)
-                    FormOptionPicker(title: "Paid from", selection: $accountId, options: accounts, id: \.id,
+                    FormOptionPicker(title: "Paid from", selection: funding, options: options, id: \.id,
                                      placeholder: loading ? "Loading accounts..." : "Select account") { account in
-                        "\(account.code) · \(account.name)"
+                        account.fundingLabel(lang)
                     }
                     TextField("Method (wire, ACH, check)", text: $method)
                     TextField("Reference / confirmation #", text: $reference)
@@ -1633,6 +1643,9 @@ private struct PaymentApplicationPaymentSheet: View {
                 }
 
                 Section {
+                    if !loading && options.isEmpty && PaymentApplicationAmount.parse(amount) != nil {
+                        Text(lang.accounting("No account covers the warehouses in this installment.", "没有可支付本次分期涉及仓库的账户。")).foregroundStyle(Theme.warning)
+                    }
                     if let proof {
                         Label(proof.filename, systemImage: "doc.badge.checkmark")
                             .foregroundStyle(Theme.success)
@@ -1674,7 +1687,7 @@ private struct PaymentApplicationPaymentSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(saving ? "Registering..." : "Register") { Task { await submit() } }
-                        .disabled(saving || loading || preparingProof)
+                        .disabled(saving || loading || preparingProof || !options.contains(where: { $0.id == accountId }))
                 }
             }
         }
@@ -1688,7 +1701,7 @@ private struct PaymentApplicationPaymentSheet: View {
         do {
             accounts = try await PaymentApplicationsAPI().payoutAccounts()
             if accountId.isEmpty {
-                accountId = accounts.first(where: { $0.code == "1020" })?.id ?? accounts.first?.id ?? ""
+                accountId = eligible.first(where: { $0.code == "1020" })?.id ?? eligible.first?.id ?? ""
             }
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not load payout accounts."
@@ -1707,7 +1720,7 @@ private struct PaymentApplicationPaymentSheet: View {
             errorMessage = "The amount exceeds the approved remaining balance."
             return
         }
-        guard !accountId.isEmpty else {
+        guard eligible.contains(where: { $0.id == accountId }) else {
             errorMessage = "Select a funding account."
             return
         }

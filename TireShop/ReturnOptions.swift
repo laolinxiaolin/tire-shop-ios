@@ -6,7 +6,9 @@ struct ReturnOptions {
         let title: String
         var qty = 1
         var price: String
-        let canEdit: Bool
+        var canEdit: Bool
+        var retail: String?
+        var quoted: String?
     }
 
     var type = "RETURN"
@@ -36,7 +38,7 @@ struct ReturnOptions {
         var net: Decimal { replacement - refund }
     }
 
-    /// This mirrors the web preview. The saved draft uses original tax remainders and updated replacement tax rates.
+    /// Allocate refund tax against earlier returns. The saved draft confirms replacement rates.
     func estimate(for sale: Returnable, quantities: [String: Int]) -> Estimate? {
         func cents(_ amount: Decimal) -> Decimal {
             var value = amount
@@ -63,7 +65,9 @@ struct ReturnOptions {
             }
             outgoing = cents(outgoing)
         }
-        return Estimate(subtotal: subtotal, tax: cents(subtotal * rate), fee: cost, replacement: outgoing + cents(outgoing * rate))
+        let refundTax = SaleTaxMath.refund(subtotal: subtotal, rate: rate, basis: sale.taxBasis)
+        let replacementTax = SaleTaxMath.amount(subtotal: outgoing, rate: rate)
+        return Estimate(subtotal: subtotal, tax: refundTax, fee: cost, replacement: outgoing + replacementTax)
     }
 
     func input(for sale: Returnable, quantities: [String: Int], refund: String, tender: String?,
@@ -82,13 +86,16 @@ struct ReturnOptions {
         if replacing {
             guard !replacements.isEmpty else { return nil }
             for item in replacements {
-                // Preserve the price snapshot as on the web. The service always forces a warranty replacement to zero.
                 guard let amount = Self.amount(item.price) ?? (freeReplacement ? 0 : nil), item.qty > 0 else { return nil }
-                outgoing.append(ReplacementLineInput(skuId: item.id, qty: item.qty, unitPrice: amount))
+                // Supplying an automatic price as an override changes its authorization and audit trail.
+                let edited = item.canEdit && item.quoted.flatMap(Self.amount) != amount
+                guard freeReplacement || item.retail == nil || item.quoted != nil else { return nil }
+                outgoing.append(ReplacementLineInput(skuId: item.id, qty: item.qty,
+                                                     unitPrice: !freeReplacement && edited ? amount : nil))
             }
         }
         return CreateReturnInput(type: type, reason: reason?.nilIfBlank, restockingFee: fee,
-            refundMethod: replacing ? "STORE_CREDIT" : refund, paymentMethodId: replacing ? nil : tender,
+            refundMethod: replacing ? "STORE_CREDIT" : refund, paymentMethodId: replacing ? nil : (refund == "ORIGINAL" ? sale.originalPaymentMethodId : tender),
             notes: notes?.nilIfBlank, lines: items, replacementLines: replacing ? outgoing : nil,
             warrantyDisposition: type == "WARRANTY" ? disposition : nil, supplierId: claim ? supplier : nil,
             deliveryFeeRefund: deliveryRefund)
@@ -147,6 +154,13 @@ struct ReturnOptionsFields: View {
     @State private var suppliers: [Supplier] = []
     @State private var picking = false
     @State private var problem: String?
+    @State private var priceError: String?
+    @State private var retry = 0
+
+    private var priceRequest: ExchangePriceRequest? {
+        guard options.type == "EXCHANGE", sale.location != nil, !options.replacements.isEmpty else { return nil }
+        return .init(saleId: sale.saleId, skuIds: options.replacements.map(\.id))
+    }
 
     var body: some View {
         Section(i18n.plan("Return type", "退换货类型")) {
@@ -159,9 +173,11 @@ struct ReturnOptionsFields: View {
                 Toggle(i18n.plan("Provide a replacement", "提供替换商品"), isOn: $options.warrantyReplace)
                 Picker(i18n.plan("Warranty disposition", "质保处理"), selection: $options.disposition) {
                     Text(i18n.plan("Write off", "核销")).tag("WRITE_OFF")
-                    Text(i18n.plan("Supplier claim", "向供应商索赔")).tag("SUPPLIER_CLAIM")
+                    if auth.canReviewReturnSupplier {
+                        Text(i18n.plan("Supplier claim", "向供应商索赔")).tag("SUPPLIER_CLAIM")
+                    }
                 }
-                if options.claim {
+                if options.claim, auth.canReviewReturnSupplier {
                     Picker(i18n.plan("Supplier", "供应商"), selection: $options.supplier) {
                         Text(i18n.plan("Choose supplier", "选择供应商")).tag("")
                         ForEach(suppliers) { Text($0.name).tag($0.id) }
@@ -192,7 +208,7 @@ struct ReturnOptionsFields: View {
                             LabeledContent(i18n.plan("Warranty replacement", "质保换货"), value: AppFormat.money(0))
                         } else {
                             AppTextField(label: i18n.plan("Unit price", "单价"), text: $row.price,
-                                         keyboardType: .decimalPad, disabled: !row.canEdit)
+                                         keyboardType: .decimalPad, disabled: !row.canEdit || pricing)
                         }
                         Button(i18n.plan("Remove", "移除"), role: .destructive) {
                             let id = row.id
@@ -201,11 +217,59 @@ struct ReturnOptionsFields: View {
                     }
                 }
                 if pricing { ProgressView() }
+                if let priceError, priceRequest != nil {
+                    InlineErrorText(message: priceError)
+                    Button(i18n.t("common.retry")) { retry += 1 }
+                }
                 Button(i18n.plan("Add replacement", "添加替换轮胎")) { picking = true }.disabled(pricing)
             }
             .sheet(isPresented: $picking) {
-                SkuSearchSheet { sku in Task { await add(sku) } }
+                if let warehouse = sale.location {
+                    ReturnReplacementPicker(saleID: sale.saleId, warehouse: warehouse) { item in
+                        if let index = options.replacements.firstIndex(where: { $0.id == item.id }) {
+                            options.replacements[index].qty += 1
+                        } else {
+                            options.replacements.append(.init(id: item.id, title: item.sku + " · " + item.size,
+                                                              price: item.priceRetail, canEdit: false, retail: item.priceRetail))
+                        }
+                    }
+                } else {
+                    SkuSearchSheet { sku in Task { await add(sku) } }
+                }
             }
+            .task(id: priceRequest) { await refreshPrices() }
+            .task(id: retry) { if retry > 0 { await refreshPrices() } }
+            .onDisappear { pricing = false }
+        }
+    }
+
+    private func refreshPrices() async {
+        guard let request = priceRequest else { pricing = false; return }
+        let session = AppSessionIdentity(auth)
+        pricing = true
+        priceError = nil
+        defer { if !Task.isCancelled, request == priceRequest { pricing = false } }
+        do {
+            let response = try await ReturnsAPI().preview(request)
+            guard session.isCurrent(auth), !Task.isCancelled, request == priceRequest else { return }
+            var rows = options.replacements
+            for index in rows.indices {
+                let row = rows[index]
+                let price = response.enabled ? response.prices.first(where: { $0.skuId == row.id })?.unitPrice : row.retail
+                guard let price, let amount = Double(price), amount.isFinite, amount >= 0, !response.enabled || amount > 0 else {
+                    throw URLError(.badServerResponse)
+                }
+                let quoted = String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), amount)
+                let canEdit = !response.enabled || auth.has("sales.price.override")
+                if !canEdit || row.quoted == nil || row.price == row.quoted { rows[index].price = quoted }
+                rows[index].quoted = quoted
+                rows[index].canEdit = canEdit
+            }
+            options.replacements = rows
+        } catch {
+            guard session.isCurrent(auth), !Task.isCancelled, request == priceRequest else { return }
+            for index in options.replacements.indices { options.replacements[index].quoted = nil }
+            priceError = error.localizedDescription
         }
     }
 
@@ -246,5 +310,63 @@ struct ReturnOptionsFields: View {
                 price: String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), amount),
                 canEdit: !policy.enabled || auth.has("sales.price.override")))
         } catch { if session.isCurrent(auth) { problem = error.localizedDescription } }
+    }
+}
+
+
+private struct ReturnReplacementPicker: View {
+    let saleID: String
+    let warehouse: String
+    let select: (ReturnReplacementSku) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var i18n: I18nStore
+    @State private var query = ""
+    @State private var page = 1
+    @State private var data: Paged<ReturnReplacementSku>?
+    @State private var error: String?
+    @State private var retry = 0
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let error {
+                    InlineErrorText(message: error)
+                    Button(i18n.t("common.retry")) { retry += 1 }
+                } else if let data {
+                    if data.items.isEmpty { Text(i18n.t("inventory.noStock")) }
+                    ForEach(data.items) { item in
+                        Button {
+                            select(item)
+                            dismiss()
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(item.sku + " · " + item.size).font(.headline)
+                                Text(item.brand + " " + item.model).foregroundStyle(.secondary)
+                                Text(warehouse + " · " + i18n.t("inventory.available") + " " + item.available.formatted())
+                                    .font(.subheadline.monospacedDigit())
+                            }
+                        }
+                    }
+                    AccountingPager(page: $page, total: data.total, size: data.pageSize)
+                } else {
+                    ProgressView()
+                }
+            }
+            .navigationTitle(i18n.plan("Replacement tires", "替换轮胎"))
+            .searchable(text: $query)
+            .onChange(of: query) { _, _ in page = 1 }
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button(i18n.plan("Cancel", "取消")) { dismiss() } } }
+            .task(id: "\(page)-\(retry)-\(query)") {
+                data = nil
+                error = nil
+                do {
+                    if !query.isEmpty { try await Task.sleep(for: .milliseconds(250)) }
+                    let result = try await ReturnsAPI().replacements(saleId: saleID, q: String(query.prefix(120)).nilIfBlank, page: page)
+                    if !Task.isCancelled { data = result }
+                } catch {
+                    if !Task.isCancelled { self.error = error.localizedDescription }
+                }
+            }
+        }
     }
 }

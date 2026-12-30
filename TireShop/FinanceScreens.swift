@@ -168,8 +168,8 @@ struct MoneyNativeView: View {
     private var tabs: [Tab] {
         var available: [Tab] = []
         if auth.has("receivables.view") { available.append(.receivables) }
-        if auth.has("payables.view") { available.append(.payables) }
-        if auth.has("paymentapps.view") { available.append(.applications) }
+        if !auth.isLocal && auth.has("payables.view") { available.append(.payables) }
+        if !auth.isLocal && auth.has("paymentapps.view") { available.append(.applications) }
         // Numbered documents carry their own permissions: someone who can only
         // see payment applications must not mount the receipt and
         // supplier-payment requests.
@@ -186,6 +186,17 @@ struct MoneyNativeView: View {
     var body: some View {
         VStack(spacing: 0) {
             if let selectedTab {
+                if auth.isLocal {
+                    DisclosureGroup(i18n.accounting("Supplier bills and local expenses", "供应商账单和本仓支出")) {
+                        Text(i18n.accounting("Head office pays supplier bills. Send the vendor, bill reference and warehouse code to your accountant.", "供应商账单由总部付款。请将供应商、单据号和仓库代码交给总部会计。"))
+                            .font(.subheadline)
+                        if auth.has("accounting.recordLocalExpense") {
+                            NavigationLink(value: AppRoute.module("cashAccounts")) {
+                                Label(i18n.accounting("Record a local expense", "记录本仓支出"), systemImage: "minus.circle")
+                            }
+                        }
+                    }.padding(.horizontal).padding(.bottom, Theme.Space.sm)
+                }
                 if tabs.count > 1 {
                     SectionTabs(i18n.t("nav.money"), selection: Binding(
                         get: { self.selectedTab ?? selectedTab }, set: { tab = $0 }
@@ -601,7 +612,26 @@ struct CollectReceivableSheet: View {
     @EnvironmentObject private var i18n: I18nStore
     @Environment(\.dismiss) private var dismiss
 
-    @State private var detail: ReceivableCustomerDetail?
+    @State private var statement: ReceivableCustomerDetail?
+    @State private var location = ""
+    private var detail: ReceivableCustomerDetail? { statement?.receipt(at: location) }
+
+    private func switchWarehouse(_ code: String) {
+        guard !controlsLocked, location != code else { return }
+        location = code
+        collectionDraft = ReceivableCollectionDraft()
+        bulkAmount = ""
+        bulkFollowsFull = false
+        unappliedQuickAmount = false
+        creditText = ""
+        reference = ""
+        note = ""
+        plannedDepositDate = ""
+        review = nil
+        errorMessage = nil
+        submissionIdentity = FinanceSubmissionIdentity()
+    }
+
     @State private var methods: [PaymentMethod] = []
     @State private var paymentMethodId = ""
     @State private var reference = ""
@@ -814,6 +844,15 @@ struct CollectReceivableSheet: View {
                     }
                     .disabled(refreshing)
                 }
+            }
+            if let locations = statement?.receiptLocations, locations.count > 1 {
+                Picker(i18n.accounting("Warehouse", "仓库"), selection: Binding(get: { location }, set: switchWarehouse)) {
+                    ForEach(locations, id: \.self) { code in
+                        Text(code.nilIfBlank ?? i18n.accounting("Unassigned", "未分配")).tag(code)
+                    }
+                }.disabled(controlsLocked)
+            } else if !location.isEmpty {
+                LabeledContent(i18n.accounting("Warehouse", "仓库"), value: location)
             }
             if canCollect {
                 Section("Payment") {
@@ -1062,6 +1101,7 @@ struct CollectReceivableSheet: View {
             (selectedMethod?.name ?? "—") + " · " + AppFormat.money(state.totalReceived),
             i18n.t("payment.appliedToInvoices") + " " + AppFormat.money(state.totalApplied)
         ]
+        if !location.isEmpty { lines.insert(location, at: 1) }
         if state.shortCount > 0 {
             lines.append(i18n.accounting("Left open on partial invoices", "部分付款发票未结清金额") + " (\(state.shortCount)) " + AppFormat.money(state.totalShort))
         }
@@ -1136,7 +1176,10 @@ struct CollectReceivableSheet: View {
             )
             try Task.checkCancellation()
             guard session.isCurrent(auth) else { return }
-            detail = loadedDetail
+            statement = loadedDetail
+            if !loadedDetail.receiptLocations.contains(location) {
+                location = loadedDetail.receiptLocations.first ?? ""
+            }
             // This endpoint records manual tenders. Processor-backed methods
             // must use their gateway flow and are rejected by the backend here.
             methods = loadedMethods.filter { $0.isActive && $0.processor == nil }
@@ -1202,7 +1245,10 @@ struct CollectReceivableSheet: View {
 
         do {
             let expectedStoreCredit = state.credit > 0
-            let applications = state.applications
+            guard let detail else { return }
+            let applications = try detail.reviewedApplications(
+                state.applications, methodCode: selectedMethod?.account.code, feeRate: selectedMethod?.feeRate
+            )
             let adjustments = try collectionDraft.submissionAdjustments(originalBalances: originalBalances)
             let input = ReceivablesPayInput(
                 customerId: customer.id,
@@ -1233,6 +1279,12 @@ struct CollectReceivableSheet: View {
         } catch {
             guard session.isCurrent(auth) else { return }
             recovery.recordFailure(error, invoiceIds: Set(state.applications.map(\.invoiceId)))
+            if (error as? APIError)?.code == "PAYMENT_STORE_CREDIT_INSUFFICIENT" {
+                let fresh = try? await detailLoader(customer.id)
+                guard session.isCurrent(auth), !Task.isCancelled else { return }
+                statement?.storeCredit = fresh?.storeCredit ?? 0
+                statement?.storeCreditByLocation = fresh?.storeCreditByLocation ?? [:]
+            }
             if !Task.isCancelled {
                 errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not record the payment."
             }
@@ -1359,6 +1411,7 @@ extension PayableVendor: Identifiable {
 }
 
 private struct PayVendorSheet: View {
+    @EnvironmentObject private var lang: I18nStore
     let vendorKey: String
     let onPaid: () -> Void
 
@@ -1389,6 +1442,8 @@ private struct PayVendorSheet: View {
     /// same amounts instead of rebuilding the allocation state for each row.
     private struct PayableState {
         var applications: [PayableApplication] = []
+        var sites: [String?] = []
+        var eligible: [PaymentFundingAccount] = []
         var parsedAmounts = FinanceAllocationAmounts([:])
         var overpaidRows: Set<String> = []
         var totalSelected = 0.0
@@ -1407,11 +1462,14 @@ private struct PayVendorSheet: View {
                 PayableApplication(costId: item.id, amount: amount)
             )
             state.totalSelected += amount
+            state.sites.append(item.fundingSite)
 
             if FinanceMoney.excess(amount: amount, balance: item.availableForDirectPayment) > 0 {
                 state.overpaidRows.insert(item.id)
             }
         }
+        let sites = state.sites
+        state.eligible = accounts.filter { $0.funds(sites) }
         return state
     }
 
@@ -1444,7 +1502,7 @@ private struct PayVendorSheet: View {
                         .disabled(
                             busy
                                 || !state.parsedAmounts.canSubmit
-                                || accountId.isEmpty
+                                || !state.eligible.contains(where: { $0.id == accountId })
                                 || !state.overpaidRows.isEmpty
                                 || pendingApproval
                         )
@@ -1478,11 +1536,23 @@ private struct PayVendorSheet: View {
         Form {
             Section("Payment") {
                 AdaptiveDatePicker("Paid on", selection: $paidAt, displayedComponents: .date)
-                FormOptionPicker(title: "Paid from", selection: $accountId, options: accounts, id: \.id) {
-                    "\($0.name) (\($0.code))"
+                let funding = Binding(get: { state.eligible.contains(where: { $0.id == accountId }) ? accountId : "" },
+                                      set: { accountId = $0 })
+                FormOptionPicker(title: "Paid from", selection: funding, options: state.eligible, id: \.id,
+                                 placeholder: lang.accounting("Select a funding account", "请选择付款账户")) {
+                    $0.fundingLabel(lang)
+                }
+                if state.eligible.isEmpty && !state.applications.isEmpty {
+                    Text(lang.accounting("No account covers all selected warehouses. Pay one warehouse at a time.", "没有账户可支付全部所选仓库的账单。请按仓库分别付款。")).foregroundStyle(Theme.warning)
                 }
                 TextField("Reference / wire #", text: $reference)
                 TextField("Note (optional)", text: $note)
+                if detail.mixedDestinations {
+                    Text(lang.accounting("Choose the bills to pay, or fill one warehouse.", "请选择账单或按仓库填入金额。")).font(.subheadline)
+                    ForEach(detail.fundingSites, id: \.self) { code in
+                        Button(lang.accounting("Fill ", "填入 ") + code) { payAll(detail, site: code) }
+                    }
+                }
                 Button("Pay all available balances") { payAll(detail) }
             }
 
@@ -1497,6 +1567,9 @@ private struct PayVendorSheet: View {
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             Text(AppFormat.money(item.remaining))
                                 .font(.subheadline)
+                        }
+                        if let code = item.fundingSite {
+                            Label(code, systemImage: "shippingbox").font(.caption).foregroundStyle(Theme.muted)
                         }
                         if let container = item.container {
                             sourceLink("\(container.ref ?? container.id) · \(container.supplier.name)",
@@ -1591,9 +1664,9 @@ private struct PayVendorSheet: View {
         }
     }
 
-    private func payAll(_ detail: PayableVendorDetail) {
+    private func payAll(_ detail: PayableVendorDetail, site: String? = nil) {
         var next: [String: String] = [:]
-        for item in detail.items {
+        for item in detail.items where site == nil || site == item.fundingSite {
             next[item.id] = String(format: "%.2f", item.availableForDirectPayment)
         }
         amounts = next
@@ -1609,9 +1682,9 @@ private struct PayVendorSheet: View {
             detail = loadedDetail
             accounts = loadedAccounts
             if accountId.isEmpty {
-                accountId = loadedAccounts.first(where: { $0.code == "1020" })?.id ?? loadedAccounts.first?.id ?? ""
+                accountId = loadedAccounts.first(where: { $0.code == "1020" })?.id ?? loadedAccounts.first(where: { $0.warehouseId == nil })?.id ?? ""
             }
-            payAll(loadedDetail)
+            if !loadedDetail.mixedDestinations { payAll(loadedDetail) }
 
             let costIds = Set(loadedDetail.items.map(\.id))
             if let approvals = try? await ApprovalsAPI().list(status: "PENDING", pageSize: 100) {
@@ -1643,7 +1716,7 @@ private struct PayVendorSheet: View {
             errorMessage = "One or more amounts exceed the available balance."
             return
         }
-        guard !accountId.isEmpty else {
+        guard state.eligible.contains(where: { $0.id == accountId }) else {
             errorMessage = "Select the account to pay from."
             return
         }
@@ -2237,13 +2310,17 @@ struct AccountingNativeView: View {
 
     var body: some View {
         if auth.has("accounting.view") {
-            AccountingContentView(canReadSales: auth.has("sales.viewAll"))
-                .id(FinanceReadScope(auth))
+            LedgerScopeView { _ in
+                AccountingContentView(canReadSales: auth.has("sales.viewAll"))
+            }.id(FinanceReadScope(auth))
         }
     }
 }
 
 private struct AccountingContentView: View {
+    @Environment(\.ledgerFilter) private var ledger
+    @EnvironmentObject private var auth: AuthStore
+    @EnvironmentObject private var lang: I18nStore
     typealias Tab = AccountingNativeView.Tab
     let canReadSales: Bool
     @State private var tab: Tab = .pnl
@@ -2266,6 +2343,20 @@ private struct AccountingContentView: View {
             }
         }
         .background(Theme.background)
+        .toolbar {
+            if auth.administersLedger && auth.user?.warehouseScope != nil {
+                ToolbarItem(placement: .secondaryAction) {
+                    NavigationLink(lang.accounting("Warehouse accounts", "仓库资产账户")) {
+                        WarehouseAccountsScreen(warehouseID: ledger.warehouseID)
+                    }
+                }
+                ToolbarItem(placement: .secondaryAction) {
+                    NavigationLink(lang.accounting("Payment accounts", "仓库收款账户")) {
+                        PaymentAccountsScreen(warehouseID: ledger.warehouseID)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2275,6 +2366,7 @@ private struct PnlRequestKey: Hashable {
 }
 
 private struct PnlTabView: View {
+    @Environment(\.ledgerFilter) private var ledger
     @EnvironmentObject private var auth: AuthStore
     @EnvironmentObject private var i18n: I18nStore
     @State private var from = FinanceDay.monthStart
@@ -2302,6 +2394,11 @@ private struct PnlTabView: View {
 
             if let report, report.period == requestKey {
                 let pnl = report.values
+                if ledger.company && !ledger.sites.isEmpty {
+                    NavigationLink(i18n.accounting("Compare warehouses", "仓库对比")) {
+                        WarehouseProfitComparison(sites: ledger.sites, from: requestKey.from, to: requestKey.to)
+                    }
+                }
                 pnlSection(rows: pnl.revenue, total: pnl.revenueTotal, positive: true)
                 pnlSection(rows: pnl.expenses, total: pnl.expensesTotal, positive: false)
 
@@ -2363,7 +2460,7 @@ private struct PnlTabView: View {
         defer { if activeRequest == request { activeRequest = nil } }
         errorMessage = nil
         do {
-            let loaded = try await AccountingAPI().pnl(from: key.from, to: key.to)
+            let loaded = try await AccountingAPI(warehouseID: ledger.warehouseID).pnl(from: key.from, to: key.to)
             guard activeRequest == request, key == requestKey, !Task.isCancelled, session.isCurrent(auth),
                   auth.has("sales.viewAll") else { return }
             report = (key, loaded)
@@ -2376,18 +2473,32 @@ private struct PnlTabView: View {
 }
 
 private struct TrialBalanceTabView: View {
+    @Environment(\.ledgerFilter) private var ledger
+    @EnvironmentObject private var auth: AuthStore
+    @State private var selected: CashAccount?
+
     var body: some View {
-        AsyncContentView(load: AccountingAPI().accounts) { accounts in
+        AsyncContentView(load: AccountingAPI(warehouseID: ledger.warehouseID).accounts) { accounts in
             List(accounts) { account in
-                RowLine(
+                let row = RowLine(
                     title: "\(account.code) · \(account.name)",
-                    subtitle: account.type,
+                    subtitle: ([account.type] + (account.warehouseAccess ?? []).map(\.code)).joined(separator: " · "),
                     trailing: AppFormat.money(account.balance)
                 )
-            }
-            .listStyle(.plain)
+                if auth.has("sales.viewAll") {
+                    Button {
+                        selected = CashAccount(id: account.id, code: account.code, name: account.name,
+                                               type: account.type, balance: account.balance)
+                    } label: { row }
+                } else {
+                    row
+                }
+            }.listStyle(.plain)
         }
         .workbookExport(.trialBalance)
+        .sheet(item: $selected) { account in
+            if auth.has("sales.viewAll") { AccountHistorySheet(account: account, cash: false) }
+        }
     }
 }
 
@@ -2404,7 +2515,19 @@ func journalRefRoute(refType: String?, refId: String?) -> AppRoute? {
     return nil
 }
 
+/// A journal reference may identify a payment or adjustment. Only follow a
+/// sale link the server has resolved and authorized for the current user.
+func journalRefRoute(refType: String?, refId: String?, saleId: String?) -> AppRoute? {
+    if let sale = saleId?.nilIfBlank, !sale.contains("/"), !sale.contains(":"), sale != ".", sale != ".." {
+        return .saleDetail(sale)
+    }
+    guard let route = journalRefRoute(refType: refType, refId: refId) else { return nil }
+    if case .saleDetail = route { return nil }
+    return route
+}
+
 private struct JournalTabView: View {
+    @Environment(\.ledgerFilter) private var ledger
     @EnvironmentObject private var auth: AuthStore
     @State private var items: [JournalEntry] = []
     @State private var total = 0
@@ -2443,7 +2566,7 @@ private struct JournalTabView: View {
         let session = AppSessionIdentity(auth)
         errorMessage = nil
         do {
-            let page = try await AccountingAPI().journal(page: 1, pageSize: pageSize)
+            let page = try await AccountingAPI(warehouseID: ledger.warehouseID).journal(page: 1, pageSize: pageSize)
             guard !Task.isCancelled, session.isCurrent(auth), auth.has("sales.viewAll") else { return }
             items = page.items
             total = page.total
@@ -2462,7 +2585,7 @@ private struct JournalTabView: View {
         let session = AppSessionIdentity(auth)
         loadingMore = true
         let nextPage = loadedPage + 1
-        if let page = try? await AccountingAPI().journal(page: nextPage, pageSize: pageSize) {
+        if let page = try? await AccountingAPI(warehouseID: ledger.warehouseID).journal(page: nextPage, pageSize: pageSize) {
             guard !Task.isCancelled, session.isCurrent(auth), auth.has("sales.viewAll") else { return }
             items.appendNewElements(from: page.items)
             total = page.total
@@ -2492,7 +2615,7 @@ private struct JournalEntryRow: View {
                 }
             }
 
-            if let route = journalRefRoute(refType: entry.refType, refId: entry.refId) {
+            if let route = journalRefRoute(refType: entry.refType, refId: entry.refId, saleId: entry.saleId) {
                 NavigationLink(value: route) {
                     Text(entry.memo ?? "—")
                         .font(.subheadline)
@@ -2509,7 +2632,7 @@ private struct JournalEntryRow: View {
 
             ForEach(entry.lines) { line in
                 AdaptiveStack {
-                    Text("\(line.account.code) \(line.account.name)")
+                    Text([line.warehouse?.code, "\(line.account.code) \(line.account.name)"].compactMap { $0 }.joined(separator: " · "))
                         .font(.caption)
                         .foregroundStyle(Theme.muted)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -2543,10 +2666,16 @@ struct CashAccountsSnapshot {
     let methods: Result<Paged<PaymentMethod>, Error>
 
     static func load(
-        canReadSales: Bool, pageSize: Int = 30, api: CashAccountsAPI = .init(),
+        canReadSales: Bool, pageSize: Int = 30, api: CashAccountsAPI = .init(), company: Bool = true,
         transferFilter: AccountingRecordFilter = .init(kind: .transfers),
         expenseFilter: AccountingRecordFilter = .init(kind: .expenses)
     ) async -> Self {
+        if !company || api.warehouseID != nil {
+            let accounts = await financeResult { try await api.list() }
+            return Self(accounts: accounts, transfers: nil,
+                        expenses: .success(.init(items: [], total: 0, page: 1, pageSize: pageSize)),
+                        methods: .success(.init(items: [], total: 0, page: 1, pageSize: pageSize)))
+        }
         async let accounts = financeResult { try await api.list() }
         async let transfers: Result<Paged<CashTransfer>, Error>? = canReadSales
             ? await financeResult { try await transferFilter.load(CashTransfer.self, page: 1, size: pageSize, client: api.client) } : nil
@@ -2571,13 +2700,15 @@ struct CashAccountsNativeView: View {
 
     var body: some View {
         if auth.has("accounting.view") {
-            CashAccountsContentView(scope: FinanceReadScope(auth))
-                .id(FinanceReadScope(auth))
+            LedgerScopeView { _ in
+                CashAccountsContentView(scope: FinanceReadScope(auth))
+            }.id(FinanceReadScope(auth))
         }
     }
 }
 
 private struct CashAccountsContentView: View {
+    @Environment(\.ledgerFilter) private var ledger
     typealias Tab = CashAccountsNativeView.Tab
     @EnvironmentObject private var auth: AuthStore
     @EnvironmentObject private var i18n: I18nStore
@@ -2624,7 +2755,14 @@ private struct CashAccountsContentView: View {
 
     private let pageSize = 30
 
-    private var canManage: Bool { auth.has("accounting.manage") }
+    @State private var accessAccount: CashAccount?
+    private var canManage: Bool {
+        auth.has("accounting.manage") && !auth.isLocal && auth.user?.isDemo != true && ledger.active
+    }
+    private var canRecordExpense: Bool {
+        canManage || (auth.isLocal && auth.localWarehouseID != nil && auth.localWarehouseCode != nil &&
+                      auth.user?.isDemo != true && auth.has("accounting.recordLocalExpense"))
+    }
     private var canReadSales: Bool { auth.has("sales.viewAll") }
     private var isCurrent: Bool { scope == FinanceReadScope(auth) && !Task.isCancelled }
     private var tabs: [Tab] { Tab.available(canReadSales: canReadSales) }
@@ -2646,15 +2784,19 @@ private struct CashAccountsContentView: View {
         .background(Theme.background)
         .task { if !loaded { await load() } }
         .toolbar {
-            if canManage {
+            if canRecordExpense {
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
-                        Button { showingAddAccount = true } label: { Label(i18n.t("accounting.cash.addAccount"), systemImage: "building.columns") }
-                        if canReadSales {
+                        if auth.administersLedger && ledger.active {
+                            Button { showingAddAccount = true } label: { Label(i18n.t("accounting.cash.addAccount"), systemImage: "building.columns") }
+                        }
+                        if canManage && canReadSales {
                             Button { showingTransfer = true } label: { Label("Transfer funds", systemImage: "arrow.left.arrow.right") }
                         }
                         Button { showingExpense = true } label: { Label("Record expense", systemImage: "minus.circle") }
-                        Button { showingAddMethod = true } label: { Label("Add payment method", systemImage: "creditcard") }
+                        if canManage && ledger.company {
+                            Button { showingAddMethod = true } label: { Label("Add payment method", systemImage: "creditcard") }
+                        }
                     } label: {
                         Label(i18n.t("common.actions"), systemImage: "plus")
                     }
@@ -2662,13 +2804,18 @@ private struct CashAccountsContentView: View {
             }
         }
         .workbookExport(.cashBalances(balanceFilter))
+        .sheet(item: $accessAccount) { account in
+            if auth.administersLedger { CashAccessSheet(account: account) { Task { await load() } } }
+        }
         .sheet(isPresented: $showingAddAccount) {
             AddCashAccountSheet { account in
                 loadGeneration += 1
                 refreshing = false
-                accounts.removeAll { $0.id == account.id }
-                accounts.append(account)
-                accounts.sort { $0.code < $1.code }
+                if ledger.company {
+                    accounts.removeAll { $0.id == account.id }
+                    accounts.append(account)
+                    accounts.sort { $0.code < $1.code }
+                }
                 Task { await load() }
             }
         }
@@ -2753,14 +2900,22 @@ private struct CashAccountsContentView: View {
                     Text(i18n.accounting("No matching accounts.", "没有符合条件的账户。")).foregroundStyle(Theme.muted)
                 }
                 ForEach(visible) { account in
-                    if canReadSales {
-                        Button {
-                            historyAccount = account
-                        } label: {
+                    VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                        if canReadSales {
+                            Button { historyAccount = account } label: { accountRow(account) }.buttonStyle(.plain)
+                        } else {
                             accountRow(account)
                         }
-                    } else {
-                        accountRow(account)
+                        if let access = account.warehouseAccess {
+                            let codes = access.map(\.code).joined(separator: ", ")
+                            let status = codes.nilIfBlank ?? i18n.accounting("Company only", "仅限公司")
+                            if auth.administersLedger {
+                                Button { accessAccount = account } label: {
+                                    Label(status, systemImage: "building.2").font(.subheadline).frame(minHeight: 36)
+                                }.buttonStyle(.borderless)
+                            } else { Text(status).font(.caption).foregroundStyle(Theme.muted) }
+                        }
+                        if account.cashReadOnly == true { Text(i18n.accounting("History only", "仅历史记录")).font(.caption) }
                     }
                 }
                 AdaptiveStack {
@@ -2772,19 +2927,21 @@ private struct CashAccountsContentView: View {
                 }
             }
 
-            Section {
-                SectionTabs("Category", selection: selection, options: tabs, label: \.rawValue)
-            }
-            .listRowInsets(EdgeInsets())
-            .listRowBackground(Color.clear)
+            if ledger.company {
+                Section {
+                    SectionTabs("Category", selection: selection, options: tabs, label: \.rawValue)
+                }
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
 
-            switch selection.wrappedValue {
-            case .transfers:
-                transfersSection
-            case .expenses:
-                expensesSection
-            case .methods:
-                methodsSection
+                switch selection.wrappedValue {
+                case .transfers:
+                    transfersSection
+                case .expenses:
+                    expensesSection
+                case .methods:
+                    methodsSection
+                }
             }
         }
         .listStyle(.insetGrouped)
@@ -3052,6 +3209,7 @@ private struct CashAccountsContentView: View {
         defer { if generation == loadGeneration { refreshing = false; loaded = true } }
         let snapshot = await CashAccountsSnapshot.load(
             canReadSales: canReadSales, pageSize: pageSize,
+            api: CashAccountsAPI(warehouseID: ledger.warehouseID), company: ledger.company,
             transferFilter: transferFilter, expenseFilter: expenseFilter
         )
         guard generation == loadGeneration, isCurrent else { return }
@@ -3200,7 +3358,9 @@ private struct CashAccountsContentView: View {
 }
 
 private struct AccountHistorySheet: View {
+    @Environment(\.ledgerFilter) private var ledger
     let account: CashAccount
+    var cash = true
 
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var auth: AuthStore
@@ -3282,7 +3442,9 @@ private struct AccountHistorySheet: View {
             Text(item.memo ?? "—")
                 .font(.subheadline)
                 .foregroundStyle(Theme.text)
-            if let route = journalRefRoute(refType: item.refType, refId: item.refId) {
+            if let code = item.warehouseCode { Text(code).font(.caption).foregroundStyle(Theme.muted) }
+            if item.mainCash == true { Text(lang.accounting("Main cash", "主仓现金")).font(.caption) }
+            if let route = journalRefRoute(refType: item.refType, refId: item.refId, saleId: item.saleId) {
                 NavigationLink(value: route) {
                     Label(lang.accounting("View transaction", "查看交易"), systemImage: "doc.text.magnifyingglass")
                         .font(.subheadline.weight(.medium)).foregroundStyle(Theme.primary)
@@ -3298,7 +3460,7 @@ private struct AccountHistorySheet: View {
         let session = AppSessionIdentity(auth)
         errorMessage = nil
         do {
-            let page = try await AccountingAPI().accountHistory(code: account.code, page: 1, pageSize: pageSize)
+            let page = try await AccountingAPI(warehouseID: ledger.warehouseID).accountHistory(code: account.code, page: 1, pageSize: pageSize, cash: cash)
             guard !Task.isCancelled, session.isCurrent(auth), auth.has("sales.viewAll") else { return }
             items = page.items
             total = page.total
@@ -3318,7 +3480,7 @@ private struct AccountHistorySheet: View {
         let session = AppSessionIdentity(auth)
         loadingMore = true
         let nextPage = loadedPage + 1
-        if let page = try? await AccountingAPI().accountHistory(code: account.code, page: nextPage, pageSize: pageSize) {
+        if let page = try? await AccountingAPI(warehouseID: ledger.warehouseID).accountHistory(code: account.code, page: nextPage, pageSize: pageSize, cash: cash) {
             guard !Task.isCancelled, session.isCurrent(auth), auth.has("sales.viewAll") else { return }
             items.appendNewElements(from: page.items)
             total = page.total
@@ -3329,12 +3491,18 @@ private struct AccountHistorySheet: View {
 }
 
 struct TransferFundsSheet: View {
+    @Environment(\.ledgerFilter) private var ledger
     let accounts: [CashAccount]
     let onDone: () -> Void
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var i18n: I18nStore
+    @State private var source = CashWarehouseChoice()
+    @State private var destination = CashWarehouseChoice()
+    @State private var checkLocation: String?
+    @State private var settlementKey = UUID().uuidString
+    @State private var charges: [String: LedgerSplit.Charges] = [:]
     @State private var fromCode: String
     @State private var toCode: String
     @State private var amount = ""
@@ -3343,7 +3511,8 @@ struct TransferFundsSheet: View {
     @State private var note = ""
     @State private var checks: UndepositedChecks?
     @State private var checksError: String?
-    @State private var loadingChecks = false
+    @State private var checksRequest: UUID?
+    private var loadingChecks: Bool { checksRequest != nil }
     @State private var checkedIds = Set<String>()
     @State private var today = CheckDates.string(Date())
     @State private var confirmationFor: CheckDepositDraft?
@@ -3361,21 +3530,112 @@ struct TransferFundsSheet: View {
     ) {
         self.accounts = accounts
         self.onDone = onDone
-        let codes = accounts.map(\.code)
+        let available = accounts.filter { $0.cashReadOnly != true }
+        let codes = available.map(\.code)
+        func preset(_ code: String?) -> String? {
+            guard let code else { return nil }
+            return available.first { $0.code == code }?.code ?? available.first { $0.sourceCode == code }?.code ?? code
+        }
         _fromCode = State(initialValue: CheckDepositDraft.initialAccountCode(
-            preset: initialFromCode, accountCodes: codes, fallbackIndex: 0
+            preset: preset(initialFromCode), accountCodes: codes, fallbackIndex: 0
         ))
         _toCode = State(initialValue: CheckDepositDraft.initialAccountCode(
-            preset: initialToCode, accountCodes: codes, fallbackIndex: 1
+            preset: preset(initialToCode), accountCodes: codes, fallbackIndex: 1
         ))
     }
 
-    // An empty or failed check lookup must never turn account 1010 into a
-    // manual-amount transfer, which would leave the check payments unlinked.
-    private var isCheckDeposit: Bool { fromCode == "1010" }
+    private var sourceAccounts: [CashAccount] { source.accounts(in: ledger, initial: accounts) }
+    private var from: CashAccount? { sourceAccounts.first { $0.code == fromCode } }
+    private var isCheckDeposit: Bool { from?.isCheckDrawer == true }
+    private var settlementSites: [LedgerSite] { from?.sharedSites ?? [] }
+    private var settlement: Bool { !settlementSites.isEmpty }
+    private var direct: Bool { !isCheckDeposit && !settlement }
+    private var fromID: String? { source.id(ledger) ?? (direct ? from?.postingWarehouse : nil) }
+    private var toID: String? { destination.id(ledger) ?? (direct ? to?.postingWarehouse : nil) }
+    private var drawerOwner: String? { source.id(ledger) ?? from?.warehouseId }
 
-    private var checkedItems: [UndepositedCheck] {
-        (checks?.items ?? []).filter { checkedIds.contains($0.id) }
+    private var checkLocations: [String] {
+        var seen = Set<String>()
+        return (checks?.items ?? []).map { $0.location ?? "" }.filter { seen.insert($0).inserted }
+    }
+    private var location: String {
+        if let drawerOwner {
+            return ledger.sites.first(where: { $0.id == drawerOwner })?.code ?? from?.warehouseCode ?? ""
+        }
+        return checkLocation ?? checkLocations.first ?? ""
+    }
+    private var eligibleChecks: [UndepositedCheck] {
+        (checks?.items ?? []).filter { ($0.location ?? "") == location }
+    }
+    private var checkedItems: [UndepositedCheck] { eligibleChecks.filter { checkedIds.contains($0.id) } }
+    private var destinations: [CashAccount] {
+        let options = isCheckDeposit ? sourceAccounts : destination.accounts(in: ledger, initial: accounts)
+        return options.filter { account in
+            guard !account.isCheckDrawer else { return false }
+            if settlement { return account.code == "1020" }
+            return !isCheckDeposit || account.acceptsChecks(owner: drawerOwner, location: location)
+        }
+    }
+    private var to: CashAccount? { destinations.first { $0.code == toCode } }
+    private var needsSite: Bool {
+        direct && ((fromID == nil && from?.needsWarehouse == true) || (toID == nil && to?.needsWarehouse == true))
+    }
+    private var needsCompany: Bool { settlement && (fromID != nil || toID != nil) }
+    private var splits: [LedgerSplit]? {
+        guard settlement, let gross = LedgerCurrency.parse(amount), let fees = LedgerCurrency.parse(fee.nilIfBlank ?? "0") else { return nil }
+        return LedgerSplit.matching(charges, sites: settlementSites, gross: gross, fees: fees)
+    }
+
+    private func resetTransfer() {
+        checkedIds = []
+        charges = [:]
+        confirmationFor = nil
+        amount = ""
+        fee = ""
+        reference = ""
+        note = ""
+        errorMessage = nil
+    }
+
+    private var accountsSection: some View {
+        Section {
+            CashWarehousePicker(title: i18n.accounting("From warehouse", "转出仓库"), choice: $source) {
+                resetTransfer()
+                fromCode = ""
+                checkLocation = nil
+                checks = nil
+            }
+            FormOptionPicker(title: i18n.t("accounting.cash.fromAccount"), selection: $fromCode,
+                             options: sourceAccounts, id: \.code, placeholder: i18n.t("accounting.cash.selectAccount")) {
+                "\($0.code) — \($0.name)"
+            }
+            if !isCheckDeposit {
+                CashWarehousePicker(title: i18n.accounting("To warehouse", "转入仓库"), choice: $destination) {
+                    resetTransfer()
+                    toCode = ""
+                }
+            } else if drawerOwner == nil && checkLocations.count > 1 {
+                Picker(i18n.accounting("Deposit warehouse", "存款仓库"), selection: Binding(get: { location }, set: {
+                    checkLocation = $0
+                    checkedIds = []
+                    confirmationFor = nil
+                    toCode = ""
+                })) {
+                    ForEach(checkLocations, id: \.self) { code in
+                        Text(code.nilIfBlank ?? i18n.accounting("Unassigned", "未分配")).tag(code)
+                    }
+                }
+            }
+            FormOptionPicker(title: i18n.t("accounting.cash.toAccount"), selection: $toCode,
+                             options: destinations, id: \.code, placeholder: i18n.t("accounting.cash.selectAccount")) {
+                "\($0.code) — \($0.name)"
+            }
+            if needsSite {
+                Text(i18n.accounting("Choose a warehouse for each shared account.", "请为每个共享账户选择仓库。")).foregroundStyle(Theme.warning)
+            } else if needsCompany {
+                Text(i18n.accounting("Choose Company on both sides for card settlement.", "银行卡结算时转出、转入仓库均请选择公司。")).foregroundStyle(Theme.warning)
+            }
+        }
     }
 
     private var checkedTotal: Double { checkedItems.reduce(0) { $0 + $1.amount } }
@@ -3395,7 +3655,7 @@ struct TransferFundsSheet: View {
     private var confirmationVisible: Bool { draft.isConfirmed(by: confirmationFor) }
 
     private var submissionDisabled: Bool {
-        saving || fromCode.isEmpty || toCode.isEmpty ||
+        saving || from == nil || to == nil || needsSite || needsCompany || (settlement && splits == nil) ||
         (isCheckDeposit && (checks == nil || checksError != nil || loadingChecks || checkedItems.isEmpty))
     }
 
@@ -3413,16 +3673,7 @@ struct TransferFundsSheet: View {
         NavigationStack {
             ScrollViewReader { scroll in
                 Form {
-                    Section {
-                        FormOptionPicker(title: i18n.t("accounting.cash.fromAccount"), selection: $fromCode,
-                                         options: accounts, id: \.code, placeholder: i18n.t("accounting.cash.selectAccount")) {
-                            "\($0.code) — \($0.name)"
-                        }
-                        FormOptionPicker(title: i18n.t("accounting.cash.toAccount"), selection: $toCode,
-                                         options: accounts, id: \.code, placeholder: i18n.t("accounting.cash.selectAccount")) {
-                            "\($0.code) — \($0.name)"
-                        }
-                    }
+                    accountsSection
 
                     if isCheckDeposit {
                         checkSelectionSection
@@ -3446,6 +3697,11 @@ struct TransferFundsSheet: View {
                                 "fee": AppFormat.money(feeValue)
                             ]))
                         }
+                    }
+
+                    if settlement && !needsCompany {
+                        LedgerSplitFields(sites: settlementSites, gross: LedgerCurrency.parse(amount) ?? 0,
+                                          fees: LedgerCurrency.parse(fee) ?? 0, charges: $charges)
                     }
 
                     if confirmationVisible {
@@ -3481,10 +3737,14 @@ struct TransferFundsSheet: View {
                     .disabled(submissionDisabled || confirmationVisible)
                 }
             }
-            .onChange(of: fromCode) { _, code in
-                if code == "1010" {
-                    toCode = accounts.contains { $0.code == "1020" } ? "1020" : ""
-                }
+            .onChange(of: fromCode) {
+                checkedIds = []
+                charges = [:]
+                confirmationFor = nil
+                checkLocation = nil
+                if isCheckDeposit || settlement {
+                    toCode = destinations.first { ($0.sourceCode ?? $0.code) == "1020" }?.code ?? ""
+                } else if to == nil { toCode = "" }
             }
             .onChange(of: draft) { _, updated in
                 if confirmationFor != updated { confirmationFor = nil }
@@ -3495,7 +3755,10 @@ struct TransferFundsSheet: View {
             .onReceive(Timer.publish(every: 30, on: .main, in: .common).autoconnect()) { now in
                 today = CheckDates.string(now)
             }
-            .task { await loadChecks() }
+            .task(id: isCheckDeposit ? fromCode : "") {
+                guard isCheckDeposit else { return }
+                await loadChecks()
+            }
             .interactiveDismissDisabled(saving)
             .onDisappear {
                 if saving { submissionTask?.cancel() }
@@ -3511,13 +3774,13 @@ struct TransferFundsSheet: View {
                     .disabled(loadingChecks)
             } else if loadingChecks || checks == nil {
                 ProgressView(i18n.t("common.loading"))
-            } else if let checks, checks.items.isEmpty {
+            } else if eligibleChecks.isEmpty {
                 Text(i18n.t("checks.empty")).foregroundStyle(Theme.muted)
-            } else if let checks {
-                Button(i18n.t(checkedItems.count == checks.items.count ? "accounting.cash.deselectAll" : "accounting.cash.selectAll")) {
-                    checkedIds = checkedItems.count == checks.items.count ? [] : Set(checks.items.map(\.id))
+            } else {
+                Button(i18n.t(checkedItems.count == eligibleChecks.count ? "accounting.cash.deselectAll" : "accounting.cash.selectAll")) {
+                    checkedIds = checkedItems.count == eligibleChecks.count ? [] : Set(eligibleChecks.map(\.id))
                 }
-                ForEach(checks.items) { check in
+                ForEach(eligibleChecks) { check in
                     Button {
                         if checkedIds.contains(check.id) {
                             checkedIds.remove(check.id)
@@ -3613,28 +3876,28 @@ struct TransferFundsSheet: View {
 
     @MainActor
     private func loadChecks() async {
-        guard !loadingChecks else { return }
-        loadingChecks = true
+        let request = UUID()
+        checksRequest = request
         checksError = nil
-        defer { loadingChecks = false }
+        defer { if checksRequest == request { checksRequest = nil } }
         do {
-            let response = try await CashAccountsAPI().undepositedChecks()
-            guard !Task.isCancelled else { return }
+            let response = try await CashAccountsAPI(warehouseID: source.id(ledger)).undepositedChecks()
+            guard !Task.isCancelled, checksRequest == request else { return }
             checks = response
             checkedIds.formIntersection(Set(response.items.map(\.id)))
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, checksRequest == request else { return }
             checksError = (error as? LocalizedError)?.errorDescription ?? i18n.t("accounting.cash.checksLoadFailed")
         }
     }
 
     @MainActor
     private func submit(confirmed: Bool) async {
-        guard accounts.contains(where: { $0.code == fromCode }), accounts.contains(where: { $0.code == toCode }) else {
+        guard !submissionDisabled else {
             errorMessage = i18n.t("accounting.cash.selectAccount")
             return
         }
-        guard fromCode != toCode else {
+        guard fromCode != toCode || (direct && fromID != toID) else {
             errorMessage = i18n.t("accounting.cash.differentAccounts")
             return
         }
@@ -3675,7 +3938,11 @@ struct TransferFundsSheet: View {
                 fee: feeValue,
                 note: note.nilIfBlank,
                 reference: reference.nilIfBlank,
-                paymentIds: isCheckDeposit ? checkedItems.map(\.id).sorted() : nil
+                paymentIds: isCheckDeposit ? checkedItems.map(\.id).sorted() : nil,
+                fromWarehouseId: fromID,
+                toWarehouseId: isCheckDeposit ? nil : toID,
+                allocations: splits,
+                idempotencyKey: settlement ? settlementKey : nil
             )
             let idempotencyKey = try submissionIdentity.key(for: input)
             _ = try await CashAccountsAPI().createTransfer(input, idempotencyKey: idempotencyKey)
@@ -3699,6 +3966,7 @@ struct TransferFundsSheet: View {
 }
 
 private struct RecordExpenseSheet: View {
+    @Environment(\.ledgerFilter) private var ledger
     let accounts: [CashAccount]
     let onDone: () -> Void
 
@@ -3720,6 +3988,14 @@ private struct RecordExpenseSheet: View {
     @State private var submissionTask: Task<Void, Never>?
     @State private var preparingReceipt = false
     @State private var confirmingFinishLater = false
+    @State private var choice = CashWarehouseChoice()
+    private var eligible: [CashAccount] {
+        choice.accounts(in: ledger, initial: accounts).filter { $0.allowsExpense(local: ledger.local) }
+    }
+    private var selectedAccount: CashAccount? { eligible.first { $0.code == paidFromCode } }
+    private var needsSite: Bool {
+        !ledger.local && choice.id(ledger) == nil && selectedAccount?.needsWarehouse == true
+    }
 
     var body: some View {
         NavigationStack {
@@ -3728,8 +4004,15 @@ private struct RecordExpenseSheet: View {
                     FormOptionPicker(title: "Category", selection: $expenseCode, options: expenseAccounts, id: \.code, placeholder: "Select...") {
                         "\($0.code) — \($0.name)"
                     }
-                    FormOptionPicker(title: "Paid from", selection: $paidFromCode, options: accounts, id: \.code) {
+                    CashWarehousePicker(title: i18n.accounting("Expense warehouse", "支出仓库"), choice: $choice) {
+                        paidFromCode = ""
+                        errorMessage = nil
+                    }
+                    FormOptionPicker(title: "Paid from", selection: $paidFromCode, options: eligible, id: \.code, placeholder: i18n.t("accounting.cash.selectAccount")) {
                         "\($0.code) — \($0.name)"
+                    }
+                    if needsSite {
+                        Text(i18n.accounting("Choose the warehouse paying this expense.", "请选择支付本次支出的仓库。")).foregroundStyle(Theme.warning)
                     }
                     TextField("Amount $", text: $amount)
                         .keyboardType(.decimalPad)
@@ -3738,7 +4021,9 @@ private struct RecordExpenseSheet: View {
                 .disabled(receiptSubmission.createdExpenseId != nil)
 
                 Section("Payee (optional)") {
-                    FormOptionPicker(title: "Vendor", selection: $vendorId, options: vendors, id: \.id, placeholder: "None") { $0.name }
+                    if !ledger.local {
+                        FormOptionPicker(title: "Vendor", selection: $vendorId, options: vendors, id: \.id, placeholder: "None") { $0.name }
+                    }
                     TextField("Payee name", text: $payee)
                 }
                 .disabled(receiptSubmission.createdExpenseId != nil)
@@ -3749,31 +4034,33 @@ private struct RecordExpenseSheet: View {
                 }
                 .disabled(receiptSubmission.createdExpenseId != nil)
 
-                Section {
-                    ForEach(receiptSubmission.pendingReceipts) { receipt in
-                        HStack {
-                            Label(receipt.filename, systemImage: "doc")
-                                .font(.subheadline)
-                            Spacer()
-                            Button(role: .destructive) {
-                                receiptSubmission.pendingReceipts.removeAll { $0.id == receipt.id }
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
+                if !ledger.local {
+                    Section {
+                        ForEach(receiptSubmission.pendingReceipts) { receipt in
+                            HStack {
+                                Label(receipt.filename, systemImage: "doc")
+                                    .font(.subheadline)
+                                Spacer()
+                                Button(role: .destructive) {
+                                    receiptSubmission.pendingReceipts.removeAll { $0.id == receipt.id }
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityLabel(i18n.t("expenseReceipt.remove", ["filename": receipt.filename]))
                             }
-                            .buttonStyle(.borderless)
-                            .accessibilityLabel(i18n.t("expenseReceipt.remove", ["filename": receipt.filename]))
                         }
+                        DocumentUploadSourcePicker(disabled: receiptSubmission.saving, preparing: $preparingReceipt) { receipt in
+                            receiptSubmission.pendingReceipts.append(receipt)
+                            errorMessage = nil
+                        } onError: { message in
+                            errorMessage = message
+                        }
+                    } header: {
+                        Text(i18n.t("expenseReceipt.optional"))
+                    } footer: {
+                        Text(i18n.t(receiptSubmission.createdExpenseId == nil ? "expenseReceipt.uploadAfterSave" : "expenseReceipt.saved"))
                     }
-                    DocumentUploadSourcePicker(disabled: receiptSubmission.saving, preparing: $preparingReceipt) { receipt in
-                        receiptSubmission.pendingReceipts.append(receipt)
-                        errorMessage = nil
-                    } onError: { message in
-                        errorMessage = message
-                    }
-                } header: {
-                    Text(i18n.t("expenseReceipt.optional"))
-                } footer: {
-                    Text(i18n.t(receiptSubmission.createdExpenseId == nil ? "expenseReceipt.uploadAfterSave" : "expenseReceipt.saved"))
                 }
 
                 if let errorMessage {
@@ -3802,7 +4089,7 @@ private struct RecordExpenseSheet: View {
                 }
             }
             .onAppear {
-                if paidFromCode.isEmpty { paidFromCode = accounts.first?.code ?? "" }
+                if paidFromCode.isEmpty && (!ledger.local || eligible.count == 1) { paidFromCode = eligible.first?.code ?? "" }
             }
             .onChange(of: vendorId) {
                 if let vendor = vendors.first(where: { $0.id == vendorId }) {
@@ -3817,7 +4104,7 @@ private struct RecordExpenseSheet: View {
                     } catch {
                         errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not load expense categories."
                     }
-                    vendors = (try? await VendorsAPI().list(active: true, pageSize: 200).items) ?? []
+                    if !ledger.local { vendors = (try? await VendorsAPI().list(active: true, pageSize: 200).items) ?? [] }
                 }
             }
             .interactiveDismissDisabled(receiptSubmission.saving || preparingReceipt || (receiptSubmission.createdExpenseId != nil && !receiptSubmission.pendingReceipts.isEmpty))
@@ -3845,7 +4132,7 @@ private struct RecordExpenseSheet: View {
             errorMessage = "Select a category"
             return
         }
-        guard !paidFromCode.isEmpty else {
+        guard let selectedAccount, !needsSite else {
             errorMessage = "Select the account it was paid from"
             return
         }
@@ -3859,9 +4146,10 @@ private struct RecordExpenseSheet: View {
                     paidFromCode: paidFromCode,
                     date: FinanceDay.string(date),
                     payee: payee.nilIfBlank,
-                    vendorId: vendorId.nilIfBlank,
+                    vendorId: ledger.local ? nil : vendorId.nilIfBlank,
                     reference: reference.nilIfBlank,
-                    note: note.nilIfBlank
+                    note: note.nilIfBlank,
+                    warehouseId: ledger.local ? nil : (choice.id(ledger) ?? selectedAccount.postingWarehouse)
                 )
                 let idempotencyKey = try submissionIdentity.key(for: input)
                 return try await CashAccountsAPI().createExpense(
@@ -3914,7 +4202,7 @@ private struct AddPaymentMethodSheet: View {
     let onDone: () -> Void
 
     init(accounts: [CashAccount], editing: PaymentMethod? = nil, onDone: @escaping () -> Void) {
-        self.accounts = accounts
+        self.accounts = accounts.filter { $0.warehouseId == nil && $0.cashReadOnly != true }
         self.editing = editing
         self.onDone = onDone
         _name = State(initialValue: editing?.name ?? "")
@@ -3956,7 +4244,7 @@ private struct AddPaymentMethodSheet: View {
                     FormOptionPicker(title: "Linked account", selection: $accountCode, options: accounts, id: \.code, placeholder: "Select...") {
                         "\($0.code) — \($0.name)"
                     }
-                    FormOptionPicker(title: "Pays out to", selection: $payoutAccountCode, options: accounts, id: \.code, placeholder: "Select...") {
+                    FormOptionPicker(title: "Pays out to", selection: $payoutAccountCode, options: accounts.filter { $0.canFundPayouts != false }, id: \.code, placeholder: "Select...") {
                         "\($0.code) — \($0.name)"
                     }
                     TextField("Fee rate % (optional)", text: $feeRatePercent)
@@ -4559,6 +4847,13 @@ private struct PayFetSheet: View {
 // MARK: - End of day report
 
 struct EodNativeView: View {
+    var body: some View {
+        LedgerScopeView { _ in EodScopedContent() }
+    }
+}
+
+private struct EodScopedContent: View {
+    @Environment(\.ledgerFilter) private var ledger
     @EnvironmentObject private var auth: AuthStore
     @State private var date = Date()
     @State private var report: EodReport?
@@ -4843,7 +5138,7 @@ struct EodNativeView: View {
         defer { if activeRequest == id { activeRequest = nil } }
         errorMessage = nil
         do {
-            let loaded = try await EodAPI().report(date: day)
+            let loaded = try await EodAPI(warehouseID: ledger.warehouseID).report(date: day)
             guard activeRequest == id, day == requestDay, !Task.isCancelled, session.isCurrent(auth) else { return }
             guard loaded.date == day else { throw URLError(.badServerResponse) }
             report = loaded

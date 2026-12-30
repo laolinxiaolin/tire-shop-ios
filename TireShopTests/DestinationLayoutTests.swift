@@ -86,6 +86,29 @@ final class DestinationLayoutTests: XCTestCase {
             }
         }
 
+        let local = AuthStore(api: APIClient(session: URLSession(configuration: config)), storage: LayoutStorage())
+        local.user = SessionUser(id: "local", email: "staff@example.invalid", fullName: "Site manager",
+            roleId: "role_manager", roleName: "Manager", homeWarehouse: "NORTH", isAdmin: false,
+            permissions: ["inventory.view", "purchasing.view", "purchasing.receive", "customers.manage",
+                          "customers.view", "customers.viewAll", "users.manageLocal", "transfers.view", "payments.collect"],
+            approvalPermissions: ["inventory.adjust"], mfaMethod: nil,
+            warehouseScope: "LOCAL", warehouseId: "2", warehouseCode: "NORTH")
+        local.ready = true
+        let fixture: Customer = try await CustomersAPI(client: APIClient(session: URLSession(configuration: config))).get(id: "fixture")
+        for layout in layouts {
+            i18n.setLanguage(layout.language)
+            window.overrideUserInterfaceStyle = layout.language == .zh ? .dark : .light
+            try await check(NavigationStack { WarehouseReceivingScreen() }, in: parent, key: "localReceiving",
+                            auth: local, i18n: i18n, layout: layout)
+            try await check(NavigationStack { CustomerWarehousePricing(customer: fixture) }, in: parent, key: "warehousePricing",
+                            auth: auth, i18n: i18n, layout: layout)
+            try await check(UserEditorView(user: nil, roles: [.init(id: "staff", name: "Counter staff", description: nil)],
+                                          warehouses: [], onSaved: {}), in: parent, key: "localUser",
+                            auth: local, i18n: i18n, layout: layout)
+            try await check(NavigationStack { NewCustomerNativeView() }, in: parent, key: "localCustomer",
+                            auth: local, i18n: i18n, layout: layout)
+        }
+
         // Exercise the same workflows at the Duo's outer, inner and shared-window
         // sizes. The inner display can be regular even in the taller orientation.
         let duoLayouts = [
@@ -203,7 +226,7 @@ final class DestinationLayoutTests: XCTestCase {
             XCTAssertLessThanOrEqual(list.contentSize.width, list.bounds.width + 1, "Horizontal spill: \(name)")
         }
         if ["profile", "customizeTabs", "more", "newCustomer", "newSku", "dashboard", "tapToPay", "purchasing",
-            "monthlySales", "eod", "shopSettings", "customerAnalytics", "newTransfer", "quoteDetail", "quoteEmail"].contains(key) {
+            "warehousePricing", "localUser", "localCustomer", "monthlySales", "eod", "shopSettings", "customerAnalytics", "newTransfer", "quoteDetail", "quoteEmail"].contains(key) {
             XCTAssertFalse(lists.isEmpty, "Missing scrollable content: \(name)")
         }
         let format = UIGraphicsImageRendererFormat()
@@ -289,9 +312,31 @@ private final class LayoutProtocol: URLProtocol {
             "lowStockCount":0,"lowStock":[],"topSkus":[],"mostOrderedSkus":[],
             "purchaseContracts":{"contractCount":0,"totalQty":0,"skus":[]},"followUpsDue":6,"atRiskCount":12}
             """
+        case "/api/containers" where url.query?.contains("pageSize=25") == true:
+            body = """
+            {"items":[{"id":"delivery","ref":"PO-12853","location":"NORTH","status":"ARRIVED","updatedAt":"2026-12-29T01:00:00Z",
+              "supplier":{"name":"Tire supplies"},"contractLinked":false,"attachments":[],
+              "lines":[{"id":"line","qty":60,"sku":{"sku":"TS-2380","size":"235/65R17"}}]}],"page":1,"pageSize":25,"total":1}
+            """
+        case "/api/customers/fixture/warehouses":
+            body = #"[{"warehouseId":"2","priceLevel":"FLEET"}]"#
+        case "/api/customers/salespeople":
+            body = #"[{"id":"s1","fullName":"Local sales staff"}]"#
+        case "/api/accounting/warehouse-accounts":
+            body = """
+            {"sites":[{"id":"1","code":"MAIN","name":"Central distribution center","accountRoutes":[]}],
+             "assets":[{"id":"c","code":"1000","name":"Cash","shareable":false},{"id":"s","code":"1031","name":"Stripe clearing","shareable":true}],
+             "settlementSites":[{"id":"1","code":"MAIN"}]}
+            """
+        case "/api/accounting/payment-accounts":
+            body = """
+            {"configured":false,"methods":[{"id":"cash","name":"Cash","sourceCode":"1000","accountId":"d"}],
+             "accounts":[{"id":"d","code":"1040","name":"Drawer","canFundPayouts":true}]}
+            """
         case "/api/warehouses":
             body = """
-            [{"id":"1","code":"MAIN","name":"Central distribution center","isDefault":true,"active":true,"createdAt":"","updatedAt":""}]
+            [{"id":"1","code":"MAIN","name":"Central distribution center","isDefault":true,"active":true,"createdAt":"","updatedAt":""},
+             {"id":"2","code":"NORTH","name":"Northern warehouse","isDefault":false,"active":true,"createdAt":"","updatedAt":""}]
             """
         case "/api/accounting/reports/warehouse-performance":
             body = #"{"from":"2026-12-01","to":"2026-12-28","rows":[]}"#

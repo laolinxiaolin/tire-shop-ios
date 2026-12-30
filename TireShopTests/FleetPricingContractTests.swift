@@ -120,6 +120,42 @@ final class FleetPricingContractTests: XCTestCase {
         XCTAssertEqual(price.version, "sku-1-batch-1")
     }
 
+    func testSavedDraftPricePreviewIncludesWarehouseOnlyWithDraft() async throws {
+        let api = FleetPricingAPI(client: client())
+        let prices = try await api.preview(customerId: "retained", skuIds: ["sku-1"], draftId: "sale-1", location: "NORTH")
+        XCTAssertEqual(prices.first?.unitPrice, "255.00")
+        _ = try await api.preview(customerId: "customer-1", skuIds: ["sku-1"], location: "EAST")
+    }
+
+    func testReviewWritesBindToTheInvoiceOrDraftShownToTheOperator() async throws {
+        let api = SalesAPI(client: client())
+        let version = "2026-12-29T17:21:00.100Z"
+        let confirmed = try await api.confirm(id: "sale-1", expectedUpdatedAt: version)
+        XCTAssertEqual(confirmed.updatedAt, version)
+        _ = try await api.promoteToQuote(id: "sale-1", expectedUpdatedAt: version)
+        _ = try await api.reverseToDraft(id: "sale-1", expectedInvoiceId: "i1")
+        let compact = try JSONDecoder().decode(SaleCreateResult.self,
+            from: Data(#"{"id":"sale-1","status":"DRAFT","updatedAt":"2026-12-29T17:21:00.100Z"}"#.utf8))
+        XCTAssertEqual(compact.updatedAt, version)
+    }
+
+    func testCommissionFundingPreviewUsesTheCurrentSelection() async throws {
+        let selection = CommissionPayoutCreateInput(entryIds: ["a", "b"], paymentMethodId: "cash", expectedAmount: 75,
+                                                    from: "2026-12-01", to: "2026-12-29")
+        let account = try await EmployeesAPI(client: client()).payoutFunding(id: "staff", selection: selection)
+        XCTAssertEqual(account.code, "1000-NORTH")
+        let result = CommissionFundingReview(selection: selection, account: account).confirmed(selection)
+        XCTAssertEqual(result?.expectedFundingAccountId, "north-cash")
+    }
+
+    func testCardReviewUsesOriginalIdentifiersAndDoesNotCreateASecondPayment() async throws {
+        let api = PaymentsAPI(client: client())
+        let status = try await api.settleTerminal(paymentIntentId: "pi_fixture")
+        XCTAssertTrue(status.booked)
+        let response = try await api.requestRefund(paymentId: "p1", amount: 15.75, reason: "Order cancelled")
+        XCTAssertEqual(response.approvalRequest?.payload, .object(["centralReview": .bool(true)]))
+    }
+
     func testPreviewBatchesWithinServerLimitAndDeduplicatesWhilePreservingOrder() async throws {
         let ids = (0..<205).map { "sku-\($0)" }
         let prices = try await FleetPricingAPI(client: client()).preview(
@@ -198,7 +234,13 @@ private final class FleetContractProtocol: URLProtocol {
                 let body = try XCTUnwrap(JSONSerialization.jsonObject(with: bodyData()) as? [String: Any])
                 let customerId = try XCTUnwrap(body["customerId"] as? String)
                 let ids = try XCTUnwrap(body["skuIds"] as? [String])
-                guard Set(body.keys) == ["customerId", "skuIds"], (1...100).contains(ids.count) else {
+                var keys: Set<String> = ["customerId", "skuIds"]
+                if customerId == "retained" {
+                    guard body["draftId"] as? String == "sale-1", body["location"] as? String == "NORTH"
+                    else { throw URLError(.badServerResponse) }
+                    keys.formUnion(["draftId", "location"])
+                }
+                guard Set(body.keys) == keys, (1...100).contains(ids.count) else {
                     throw URLError(.badServerResponse)
                 }
                 if customerId == "outside-scope" {
@@ -213,6 +255,28 @@ private final class FleetContractProtocol: URLProtocol {
                          "unitPrice": "255.00", "priceSource": "AGREEMENT", "version": "\(id)-batch-\(ids.count)"]
                     })
                 }
+            case ("POST", "/api/sales/sale-1/confirm"), ("POST", "/api/sales/sale-1/quote"):
+                let body = try JSONDecoder().decode([String: String].self, from: bodyData())
+                guard body == ["expectedUpdatedAt": "2026-12-29T17:21:00.100Z"] else { throw URLError(.badServerResponse) }
+                responseData = Data((Self.saleJSON.dropLast() + #","updatedAt":"2026-12-29T17:21:00.100Z"}"#).utf8)
+            case ("POST", "/api/sales/sale-1/reverse-to-draft"):
+                let body = try JSONDecoder().decode([String: String].self, from: bodyData())
+                guard body == ["expectedInvoiceId": "i1"] else { throw URLError(.badServerResponse) }
+                responseData = Data(Self.saleJSON.utf8)
+            case ("POST", "/api/employees/staff/payout-funding"):
+                let body = try JSONDecoder().decode(CommissionPayoutCreateInput.self, from: bodyData())
+                guard body.entryIds == ["a", "b"], body.paymentMethodId == "cash", body.expectedAmount == 75,
+                      body.from == "2026-12-01", body.to == "2026-12-29", body.expectedFundingAccountId == nil
+                else { throw URLError(.badServerResponse) }
+                responseData = Data(#"{"id":"north-cash","name":"North drawer","code":"1000-NORTH"}"#.utf8)
+            case ("POST", "/api/payments/stripe/terminal/settle"):
+                let body = try JSONDecoder().decode([String: String].self, from: bodyData())
+                guard body == ["paymentIntentId": "pi_fixture"] else { throw URLError(.badServerResponse) }
+                responseData = Data(#"{"booked":true,"status":"succeeded"}"#.utf8)
+            case ("POST", "/api/payments/p1/refund-request"):
+                let body = try JSONDecoder().decode([String: JSONValue].self, from: bodyData())
+                guard body == ["amount": .number(15.75), "reason": .string("Order cancelled")] else { throw URLError(.badServerResponse) }
+                responseData = Data(#"{"approvalRequest":{"id":"approval","payload":{"centralReview":true}}}"#.utf8)
             case ("PATCH", "/api/customers/customer-1"):
                 let body = try JSONDecoder().decode([String: String].self, from: bodyData())
                 guard body == ["priceLevel": "FLEET"] else { throw URLError(.badServerResponse) }

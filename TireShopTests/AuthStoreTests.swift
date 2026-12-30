@@ -585,6 +585,32 @@ final class AuthStoreTests: XCTestCase {
         XCTAssertFalse(auth.has("inventory.read"))
     }
 
+    func testWarehouseRefreshReplacesAccessAndRejectsLostAssignment() async throws {
+        let user = Self.currentUserJSON.replacingOccurrences(of: #""inventory.read""#,
+            with: #""inventory.view","inventory.adjust","users.manage""#)
+        let site = user.replacingOccurrences(of: #""isAdmin":false"#, with:
+            #""isAdmin":false,"warehouseScope":"LOCAL","warehouseId":"east","warehouseCode":"EAST""#)
+        let moved = site.replacingOccurrences(of: "EAST", with: "WEST").replacingOccurrences(of: "east", with: "west")
+        let storage = MemorySessionStorage(session: savedSession())
+        let (api, _) = sessionClient([.http(200, site), .http(200, site), .http(200, moved), .http(200, user)])
+        let auth = AuthStore(api: api, storage: storage)
+        await auth.restore()
+        let session = AppSessionIdentity(auth)
+        XCTAssertEqual(auth.localWarehouseCode, "EAST")
+        XCTAssertFalse(auth.has("inventory.adjust"))
+        XCTAssertTrue(auth.canActOrRequest("inventory.adjust"))
+        XCTAssertFalse(auth.has("users.manage"))
+        await auth.refreshSession()
+        XCTAssertTrue(session.isCurrent(auth))
+        await auth.refreshSession()
+        XCTAssertFalse(session.isCurrent(auth))
+        XCTAssertEqual(auth.localWarehouseID, "west")
+        await auth.refreshSession()
+        XCTAssertNil(auth.user)
+        XCTAssertNil(storage.session)
+        XCTAssertNil(api.token)
+    }
+
     private static let currentUserJSON = """
     {"id":"staff-1","email":"staff@example.com","fullName":"Staff User",
      "roleId":"stock-clerk","roleName":"Stock Clerk","isAdmin":false,

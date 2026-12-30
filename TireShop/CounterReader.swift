@@ -68,7 +68,7 @@ struct CounterReaderLink: View {
     @EnvironmentObject private var i18n: I18nStore
 
     var body: some View {
-        if auth.has("payments.collect"), auth.has("sales.view"), auth.user?.isDemo != true {
+        if !auth.isLocal && auth.has("payments.collect"), auth.has("sales.view"), auth.user?.isDemo != true {
             NavigationLink {
                 CounterReaderScreen(invoice: invoice, reference: reference, customer: customer)
                     .id(AppSessionIdentity(auth))
@@ -100,7 +100,7 @@ private struct CounterReaderScreen: View {
 
     private var key: CounterAttempts.Key { .init(server: session?.server ?? Server.baseURLString, invoice: invoice) }
     private var allowed: Bool {
-        auth.has("payments.collect") && auth.has("sales.view") && auth.user?.isDemo != true && session?.isCurrent(auth) == true
+        !auth.isLocal && auth.has("payments.collect") && auth.has("sales.view") && auth.user?.isDemo != true && session?.isCurrent(auth) == true
     }
     private var request: CounterReaderRequest? {
         CounterReaderRequest(invoice: invoice, reader: readers.first { $0.id == selected }, text: amount,
@@ -184,7 +184,7 @@ private struct CounterReaderScreen: View {
                            "请先核实读卡器和发票状态。离开此页面不会取消收款。"))
             if case .waiting(let intent) = phase {
                 Text(intent).font(.footnote).textSelection(.enabled)
-                Button(i18n.plan("Check payment status", "查询支付状态")) { Task { await poll(intent) } }
+                Button(i18n.plan("Check payment status", "查询支付状态")) { Task { await poll(intent, verify: true) } }
                     .disabled(busy)
             }
             if phase != .sending && !busy && allowed {
@@ -255,11 +255,21 @@ private struct CounterReaderScreen: View {
         }
     }
 
-    private func poll(_ intent: String) async {
-        guard allowed, !busy else { return }
+    private func poll(_ intent: String, verify: Bool = false) async {
+        guard allowed, !busy, attempts.entries[key] == .waiting(intent) else { return }
         busy = true
         defer { busy = false }
         do {
+            if verify, auth.user?.warehouseScope != nil {
+                // Reconcile only this original intent. Never dispatch another charge on retry.
+                let status = try await PaymentsAPI().settleTerminal(paymentIntentId: intent)
+                guard allowed, attempts.entries[key] == .waiting(intent), !Task.isCancelled else { return }
+                if status.booked {
+                    recorded = true
+                    attempts.entries[key] = nil
+                    return
+                }
+            }
             for _ in 0..<60 {
                 try await Task.sleep(for: .seconds(2))
                 guard allowed, attempts.entries[key] == .waiting(intent) else { return }

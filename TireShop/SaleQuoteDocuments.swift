@@ -28,7 +28,7 @@ enum SaleQuoteAction: CaseIterable {
     }
 
     func isAvailable(for sale: Sale, canView: Bool, canManage: Bool, demo: Bool) -> Bool {
-        guard canView, sale.invoice == nil else { return false }
+        guard canView, sale.invoice == nil, !sale.requiresReturnWorkflow else { return false }
         switch self {
         case .preview, .share, .print:
             // As on web the server renders a masked PDF for demo sessions.
@@ -71,7 +71,7 @@ extension SalesAPI {
     // The quote document endpoints render the current sale even if a different
     // window has already invoiced it. Check the reviewed version before use.
     func isCurrentQuote(_ sale: Sale) async throws -> Bool {
-        guard sale.status == "QUOTE", sale.invoice == nil else { return false }
+        guard sale.status == "QUOTE", sale.invoice == nil, !sale.requiresReturnWorkflow else { return false }
         let current: Sale = try await client.request("/sales/\(sale.id)", cachePolicy: .reloadIgnoringLocalCacheData)
         return current == sale
     }

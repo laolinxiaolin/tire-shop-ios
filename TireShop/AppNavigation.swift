@@ -205,7 +205,7 @@ struct AppRouteDestinationView: View {
                 PlaceholderScreen(title: i18n.t("screen.fallbackTitle"))
             }
         case .tapToPayEducation:
-            authorized(auth.has("payments.collect") || auth.has("settings.manage")) {
+            authorized(!auth.isLocal && (auth.has("payments.collect") || auth.has("settings.manage"))) {
                 TapToPayEducationView()
             }
         case .newInventoryCount:
@@ -302,19 +302,20 @@ struct AppRouteDestinationView: View {
             }
         case .containerDetail(let id):
             authorized(auth.has("purchasing.view")) {
-                ContainerDetailNativeView(id: id)
+                if auth.isLocal { WarehouseReceivingScreen(containerID: id) }
+                else { ContainerDetailNativeView(id: id) }
             }
         case .purchaseOrderDetail(let id):
-            authorized(auth.has("purchasing.view")) {
+            authorized(!auth.isLocal && auth.has("purchasing.view")) {
                 PurchaseOrderDetailNativeView(id: id)
             }
         case .supplierPurchaseOrders(let id):
-            authorized(auth.has("purchasing.view")) {
+            authorized(!auth.isLocal && auth.has("purchasing.view")) {
                 PurchaseOrdersListNativeView(supplierId: id)
                     .navigationTitle(i18n.t("purchasing.purchaseOrders"))
             }
         case .supplierDetail(let id):
-            authorized(auth.has("purchasing.view")) {
+            authorized(!auth.isLocal && auth.has("purchasing.view")) {
                 SupplierDetailNativeView(id: id)
             }
         case .vendorDetail(let id):
@@ -326,11 +327,11 @@ struct AppRouteDestinationView: View {
                 PaymentApplicationDetailNativeView(id: id)
             }
         case .paymentApplicationEditor(let id, let vendorId):
-            authorized(auth.has("paymentapps.manage")) {
+            authorized(auth.has("paymentapps.manage") && auth.has("paymentapps.view")) {
                 PaymentApplicationEditorNativeView(id: id, presetVendorId: vendorId)
             }
         case .tapToPay(let invoiceId, let amount, let saleId, let saleRef, let customerName):
-            authorized(auth.has("payments.collect")) {
+            authorized(!auth.isLocal && auth.has("payments.collect")) {
                 TapToPayNativeView(
                     invoiceId: invoiceId,
                     amount: amount,

@@ -89,6 +89,10 @@ struct SessionUser: Codable, Identifiable, Equatable {
     var mfaMethod: String?
     var demo: Bool? = nil
     var demoMode: Bool? = nil
+    var warehouseScope: String? = nil
+    var warehouseId: String? = nil
+    var warehouseCode: String? = nil
+    var employeeId: String? = nil
     var isDemo: Bool { demo == true || demoMode == true }
 }
 

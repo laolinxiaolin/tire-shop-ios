@@ -1,5 +1,36 @@
 import SwiftUI
 
+/// Match the inventory journal. Resolve each SKU at each site to cents before summing.
+enum InventoryValuation {
+    static func amount(_ quantity: Int, _ unitCost: String?) -> Decimal? {
+        guard let raw = unitCost, let price = Decimal(string: raw, locale: Locale(identifier: "en_US_POSIX")),
+              !price.isNaN else { return nil }
+        var total = Decimal(quantity) * price
+        var rounded = Decimal.zero
+        NSDecimalRound(&rounded, &total, 2, .plain)
+        return rounded
+    }
+
+    static func variance(before: Int, after: Int, unitCost: String?) -> Decimal? {
+        guard let from = amount(before, unitCost), let to = amount(after, unitCost) else { return nil }
+        return to - from
+    }
+
+    static func display(_ amount: Decimal?) -> String {
+        guard let amount else { return "—" }
+        return AppFormat.money(NSDecimalNumber(decimal: amount).doubleValue)
+    }
+
+    static func unit(_ cost: String?) -> String { display(amount(1, cost)) }
+}
+
+extension TireSku {
+    func unitCost(at warehouse: String?) -> String? {
+        guard let warehouse else { return priceCost }
+        return inventory.first { $0.location == warehouse }?.unitCost
+    }
+}
+
 /// Snapshot the rows on demand. The list merges overlapping pages by SKU, so
 /// group the displayed rows into ranges without counting duplicate SKUs.
 struct InventoryBreakdown: Identifiable {
@@ -28,6 +59,7 @@ struct InventoryBreakdown: Identifiable {
 struct InventoryBreakdownSheet: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var i18n: I18nStore
+    @EnvironmentObject private var auth: AuthStore
     let snapshot: InventoryBreakdown
 
     var body: some View {
@@ -56,7 +88,9 @@ struct InventoryBreakdownSheet: View {
             LabeledContent(total.location ?? i18n.t("inventory.allWarehouses"),
                            value: i18n.t(total.skus == 1 ? "inventory.oneSku" : "inventory.skuCount", ["n": total.skus.formatted()]))
             LabeledContent(i18n.t("inventory.onHand"), value: total.units.formatted())
-            LabeledContent(i18n.t("inventory.costValue"), value: AppFormat.money(total.costValue))
+            if auth.canViewCost, let cost = total.costValue {
+                LabeledContent(i18n.t("inventory.costValue"), value: AppFormat.money(cost))
+            }
             LabeledContent(i18n.t("inventory.retailValue"), value: AppFormat.money(total.retailValue))
         }.monospacedDigit()
     }

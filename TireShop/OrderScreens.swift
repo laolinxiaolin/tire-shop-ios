@@ -17,7 +17,7 @@ final class OrdersListStore: PagedListStore<Order, String> {
 }
 
 private struct StaffOrderSummary: Codable, Identifiable {
-    let id, status, fulfillment, createdAt, total: String
+    let id, status, fulfillment, createdAt, total, location: String
     let ref, handoffState, paidAt, fulfillmentStatus, retailPickupAt, retailPickupTimeZone: String?
     let customer: OrderCustomerRef?
     let storefrontPrepaid: Bool?
@@ -38,6 +38,7 @@ private struct StaffOrderQuery: Equatable {
     var queue = "ACTIVE"
     var status = ""
     var method = ""
+    var local: String?
 }
 
 struct OrdersListNativeView: View {
@@ -48,21 +49,35 @@ struct OrdersListNativeView: View {
         var path = "/orders?queue=\(scope.queue)&page=\(page)&pageSize=\(size)"
         if !scope.status.isEmpty { path += "&status=\(scope.status)" }
         if !scope.method.isEmpty { path += "&method=\(scope.method)" }
-        return try await APIClient.shared.request(path, cachePolicy: .reloadIgnoringLocalCacheData)
+        let page: Paged<StaffOrderSummary> = try await APIClient.shared.request(path, cachePolicy: .reloadIgnoringLocalCacheData)
+        guard scope.local == nil || page.items.allSatisfy({ $0.location == scope.local }) else {
+            throw URLError(.cannotParseResponse)
+        }
+        return page
+    }
+
+    private var scopedFilter: StaffOrderQuery {
+        var query = filter
+        query.local = auth.localWarehouseCode
+        return query
     }
 
     var body: some View {
-        AdaptiveFilterList(onRefresh: { await store.reload(scope: filter) }) {
+        AdaptiveFilterList(onRefresh: {
+            if auth.canOperateShopOrders { await store.reload(scope: scopedFilter) }
+        }) {
             VStack(alignment: .leading) {
                 SectionTabs(i18n.shop("Queue", "队列"), selection: $filter.queue,
                             options: ["ACTIVE","FULFILLED","REVIEW","ALL"], label: { i18n.orderLabel($0) })
                 ViewThatFits(in: .horizontal) {
-                    HStack { filters }
+                    HStack(spacing: Theme.Space.lg) { filters }
                     VStack(alignment: .leading) { filters }
                 }
             }.padding(.horizontal, Theme.Space.lg)
         } rows: {
-            if !store.loaded { LoadingView(label: i18n.t("common.loading")) }
+            if !auth.canOperateShopOrders {
+                EmptyStateView(text: i18n.shop("Access denied.", "无权访问。"))
+            } else if !store.loaded || store.scope != scopedFilter { LoadingView(label: i18n.t("common.loading")) }
             else {
                 ForEach(store.items) { order in
                     NavigationLink(value: AppRoute.orderDetail(order.id)) {
@@ -76,6 +91,10 @@ struct OrdersListNativeView: View {
                                 Label(ref, systemImage: "doc.text").font(.caption)
                             }
                             LabeledContent(i18n.orderLabel(order.fulfillment), value: AppFormat.money(order.total))
+                            if order.fulfillmentStatus == "EXPIRED" {
+                                Label(i18n.orderLabel("EXPIRED"), systemImage: "clock.badge.exclamationmark")
+                                    .font(.caption).foregroundStyle(.orange)
+                            }
                             if !order.closed, let remaining = order.remainingQty {
                                 Text(i18n.shop("\(remaining) remaining", "剩余 \(remaining) 件")).font(.caption)
                             }
@@ -105,12 +124,12 @@ struct OrdersListNativeView: View {
         }
         .background(Theme.background)
         .onChange(of: filter.queue) { _, _ in filter.status = "" }
-        .task(id: filter) { if auth.canOperateShopOrders { await store.reload(scope: filter) } }
+        .task(id: scopedFilter) { if auth.canOperateShopOrders { await store.reload(scope: scopedFilter) } }
         .modifier(ShopReadTracking(section: "orders", ids: placedOrderIDs))
     }
 
     private var placedOrderIDs: [String] {
-        guard store.scope == filter, let latest = store.latestPage else { return [] }
+        guard store.scope == scopedFilter, let latest = store.latestPage else { return [] }
         return latest.items.filter {
             ShopUnreadCounts.isPlaced(prepaid: $0.storefrontPrepaid, paidAt: $0.paidAt)
         }.map(\.id)
@@ -130,8 +149,10 @@ struct OrdersListNativeView: View {
             let active = [filter.status, filter.method].filter { !$0.isEmpty }.map { i18n.orderLabel($0) }
             Label(active.isEmpty ? i18n.shop("Filters", "筛选") : active.joined(separator: " · "), systemImage: "line.3.horizontal.decrease")
         }
-        if auth.canOperateShopOrders {
+        .frame(minHeight: 44)
+        if auth.canManageShopInquiries {
             NavigationLink(i18n.shop("Retail inquiries", "零售询价")) { RetailInquiriesView() }
+                .frame(minHeight: 44)
         }
     }
 }
@@ -140,7 +161,7 @@ struct OrderDetailNativeView: View {
     let id: String
     @EnvironmentObject private var auth: AuthStore
 
-    @State private var order: Order?
+    private var order: Order? { operations?.order }
     @State private var operations: ShopOrderOperations?
     @EnvironmentObject private var i18n: I18nStore
     @State private var confirmAction: Bool?
@@ -150,9 +171,11 @@ struct OrderDetailNativeView: View {
 
     var body: some View {
         Group {
-            if !loaded {
+            if !auth.canOperateShopOrders {
+                EmptyStateView(text: i18n.shop("Access denied.", "无权访问。"))
+            } else if !loaded {
                 LoadingView(label: i18n.shop("Loading...", "正在加载…"))
-            } else if let order {
+            } else if let order, !auth.isLocal || auth.localWarehouseCode == order.location {
                 content(order)
             } else {
                 RetryView(message: errorMessage ?? i18n.shop("Order not found.", "找不到订单。")) { Task { await load() } }
@@ -160,7 +183,7 @@ struct OrderDetailNativeView: View {
         }
         .navigationTitle(order?.ref ?? i18n.shop("Order", "订单"))
         .navigationBarTitleDisplayMode(.inline)
-        .task { if !loaded { await load() } }
+        .task(id: auth.sessionRevision) { if !working { await load() } }
     }
 
     private func content(_ order: Order) -> some View {
@@ -183,11 +206,13 @@ struct OrderDetailNativeView: View {
             }
 
             if let operations {
-                ShopOrderActions(order: order, details: operations) { await load() }
+                ShopOrderActions(order: order, details: operations, busy: $working) { await load() }
                     .id(operations.handoffVersion)
             }
-            NavigationLink(i18n.shop("Substitution authorization", "替代品授权")) {
-                ShopSubstitutionsView(orderID: order.id, pending: order.status == "PENDING")
+            if auth.canManageShopInquiries {
+                NavigationLink(i18n.shop("Substitution authorization", "替代品授权")) {
+                    ShopSubstitutionsView(orderID: order.id, pending: order.status == "PENDING")
+                }
             }
             Section(i18n.shop("Lines", "明细")) {
                 ForEach(order.lines) { line in
@@ -198,16 +223,17 @@ struct OrderDetailNativeView: View {
                         trailing: AppFormat.money(line.lineTotal)
                     )
                 }
-                RowLine(title: i18n.shop("Subtotal", "小计"), subtitle: nil, trailing: AppFormat.money(order.subtotal))
-                if let fee = operations?.facts.deliveryFee {
-                    RowLine(title: i18n.shop("Delivery fee", "配送费"), trailing: AppFormat.money(fee))
-                }
-                RowLine(title: i18n.shop("Total", "合计"), subtitle: nil, trailing: AppFormat.money(order.total))
+                totals(order)
             }
 
-            if order.status == "PENDING" {
+            if order.status == "PENDING", let operations {
                 Section {
-                    PrimaryButton(title: i18n.shop("Confirm into Sale", "确认并转为销售单"), loading: working) {
+                    if let block = operations.confirmationBlock {
+                        Label(reason(block), systemImage: "info.circle")
+                            .foregroundStyle(Theme.muted).font(.subheadline)
+                    }
+                    PrimaryButton(title: i18n.shop("Confirm into Sale", "确认并转为销售单"),
+                                  disabled: working || operations.confirmationBlock != nil) {
                         confirmAction = true
                     }
                     SecondaryButton(title: i18n.shop("Cancel order", "取消订单"), disabled: working) {
@@ -217,9 +243,7 @@ struct OrderDetailNativeView: View {
             } else if auth.has("sales.view"), let sale = order.sale ?? order.saleId.map({ OrderSaleRef(id: $0, ref: nil) }) {
                 Section {
                     NavigationLink(value: AppRoute.saleDetail(sale.id)) {
-                        let payment = auth.has("payments.collect") && order.fulfillment == "PICKUP"
-                            && operations?.facts.retailPaymentMethod == "PAY_ON_FULFILLMENT"
-                            && operations?.closed == false && operations?.facts.paidAt == nil
+                        let payment = auth.has("payments.collect") && operations?.pickupPayment == true
                         RowLine(title: payment ? i18n.shop("Record payment", "登记收款") : i18n.shop("View Sale", "查看销售单"),
                                 subtitle: nil, trailing: sale.ref)
                     }
@@ -233,6 +257,8 @@ struct OrderDetailNativeView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .disabled(working)
+        .refreshable { if !working { await load() } }
         .modifier(ShopReadTracking(section: "orders", ids: order.id == id && ShopUnreadCounts.isPlaced(
             prepaid: operations?.facts.storefrontPrepaid, paidAt: operations?.facts.paidAt
         ) ? [order.id] : []))
@@ -243,33 +269,69 @@ struct OrderDetailNativeView: View {
         }
     }
 
-    @MainActor
-    private func load() async {
+    @ViewBuilder private func totals(_ order: Order) -> some View {
+        if let fee = operations?.deliveryFee {
+            RowLine(title: i18n.shop("Delivery fee", "配送费"), trailing: AppFormat.money(fee))
+        }
+        let subtotal = operations?.deliveryFee == nil
+            ? i18n.shop("Subtotal", "小计") : i18n.shop("Subtotal including delivery", "含配送费小计")
+        RowLine(title: subtotal, trailing: AppFormat.money(order.subtotal))
+        let taxLabel = i18n.shop("Sales tax", "销售税") + (operations?.taxPercentage.map { " (\($0))" } ?? "")
+        RowLine(title: taxLabel, trailing: operations?.tax.map { AppFormat.money($0) } ?? "—")
+        RowLine(title: i18n.shop("Total", "合计"), trailing: AppFormat.money(order.total))
+        if let quoted = operations?.quotedCardFee {
+            RowLine(title: i18n.shop("Quoted card fee", "预计刷卡手续费"), trailing: AppFormat.money(quoted))
+        }
+    }
+
+    private func reason(_ value: ShopOrderOperations.ConfirmationBlock) -> String {
+        switch value {
+        case .checkout: return i18n.shop("Online checkout confirms this order automatically.", "此订单由线上结账自动确认。")
+        case .inactive: return i18n.shop("This warehouse is inactive.", "此仓库已停用。")
+        case .expired: return i18n.shop("The reservation has expired.", "预留已过期。")
+        }
+    }
+
+    @MainActor private func load() async {
+        guard auth.canOperateShopOrders else { return }
+        let session = AppSessionIdentity(auth)
+        let wasWorking = working
+        working = true
+        defer { working = wasWorking }
         do {
-            let data: ShopOrderOperations = try await APIClient.shared.request("/orders/" + id, cachePolicy: .reloadIgnoringLocalCacheData)
-            guard data.order.id == id else { throw URLError(.badServerResponse) }
-            order = data.order
+            let data: ShopOrderOperations = try await APIClient.shared.request(
+                "/orders", pathSegments: [id], cachePolicy: .reloadIgnoringLocalCacheData)
+            guard session.isCurrent(auth), !Task.isCancelled else { return }
+            guard data.order.id == id, !auth.isLocal || data.order.location == auth.localWarehouseCode else {
+                throw URLError(.badServerResponse)
+            }
             operations = data
             errorMessage = nil
         } catch {
+            guard session.isCurrent(auth), !Task.isCancelled else { return }
             operations = nil
-            order = nil
             errorMessage = (error as? LocalizedError)?.errorDescription ?? i18n.shop("Could not load order.", "无法加载订单。")
         }
         loaded = true
     }
 
-    @MainActor
-    private func act(confirm: Bool) async {
-        guard auth.canOperateShopOrders, !working, order?.status == "PENDING" else { return }
+    @MainActor private func act(confirm: Bool) async {
+        guard auth.canOperateShopOrders, !working, let operations, operations.order.status == "PENDING",
+              !auth.isLocal || operations.order.location == auth.localWarehouseCode,
+              !confirm || operations.confirmationBlock == nil else { return }
+        let session = AppSessionIdentity(auth)
         working = true
         defer { working = false }
         errorMessage = nil
         do {
-            order = confirm ? try await OrdersAPI().confirm(id: id) : try await OrdersAPI().cancel(id: id)
+            let _: EmptyResponse = try await APIClient.shared.request(
+                "/orders", pathSegments: [id, confirm ? "confirm" : "cancel"], method: "POST",
+                body: EmptyBody(), expectedServerURL: session.server)
+            guard session.isCurrent(auth), !Task.isCancelled else { return }
             NotificationCenter.default.post(name: .shopNotificationsChanged, object: nil)
             await load()
         } catch {
+            guard session.isCurrent(auth), !Task.isCancelled else { return }
             errorMessage = (error as? LocalizedError)?.errorDescription ?? i18n.shop("Action failed.", "操作失败。")
         }
     }

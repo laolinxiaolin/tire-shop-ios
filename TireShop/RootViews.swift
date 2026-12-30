@@ -39,9 +39,9 @@ enum AppRoute: Hashable {
 }
 
 struct RootGateView: View {
+    @Environment(\.scenePhase) private var phase
     @EnvironmentObject private var auth: AuthStore
     @EnvironmentObject private var i18n: I18nStore
-    @EnvironmentObject private var quote: QuoteStore
     @EnvironmentObject private var shopClock: ShopClockStore
     @State private var backupCodesRemaining: Int?
 
@@ -77,7 +77,7 @@ struct RootGateView: View {
                 }
             } else if let user = auth.user {
                 if shopClock.isReady(for: user.id) {
-                    RootNavigatorView()
+                    RootNavigatorView().id(auth.sessionRevision)
                 } else {
                     LoadingView(label: i18n.t("common.loading"))
                 }
@@ -99,6 +99,16 @@ struct RootGateView: View {
                 await auth.restore()
             }
         }
+        .onChange(of: phase) { _, next in
+            if next == .active { Task { await auth.refreshSession() } }
+        }
+        .task(id: auth.user != nil && phase == .active ? auth.sessionRevision : nil) {
+            guard auth.user != nil, phase == .active else { return }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                await auth.refreshSession()
+            }
+        }
         .task(id: auth.user?.id) {
             if let userID = auth.user?.id {
                 await shopClock.refresh(for: userID)
@@ -106,10 +116,7 @@ struct RootGateView: View {
                 shopClock.resetSession()
             }
         }
-        .onChange(of: auth.user?.id) { oldUserID, newUserID in
-            guard oldUserID != newUserID else { return }
-            DebugLayoutLog.event("authUserChanged old=\(oldUserID ?? "nil") new=\(newUserID ?? "nil")")
-            quote.clear()
+        .onChange(of: auth.sessionRevision) { _, _ in
             TapToPayTerminalController.shared.resetForSessionChange()
         }
         .debugLayoutProbe("RootGate")
@@ -300,7 +307,10 @@ struct RootNavigatorView: View {
             maybeShowTapToPayAnnouncement()
         }
         .onChange(of: visibleKeys, initial: true) { _, keys in
+            let useInbox = auth.user?.warehouseScope != nil && navigation.selectedDestinationKey == "dashboard"
+                && !keys.contains("dashboard") && keys.contains("notifications")
             navigation.sanitize(visibleDestinationKeys: Set(keys), pinnedKeys: tabs.pinned)
+            if useInbox { navigation.selectDestination("notifications") }
         }
         .onChange(of: tabs.pinned) { _, keys in
             navigation.sanitize(visibleDestinationKeys: Set(visibleKeys), pinnedKeys: keys)
@@ -397,7 +407,7 @@ struct RootNavigatorView: View {
     }
 
     private func maybeShowTapToPayAnnouncement() {
-        guard auth.has("payments.collect") || auth.has("settings.manage"), let key = tapToPayAnnouncementKey else { return }
+        guard !auth.isLocal, auth.has("payments.collect") || auth.has("settings.manage"), let key = tapToPayAnnouncementKey else { return }
         guard !UserDefaults.standard.bool(forKey: key) else { return }
         showTapToPayAnnouncement = true
     }
@@ -459,6 +469,7 @@ struct NavigationShell<Content: View>: View {
 }
 
 struct DestinationView: View {
+    @EnvironmentObject private var auth: AuthStore
     @EnvironmentObject private var i18n: I18nStore
 
     let destination: Destination
@@ -492,7 +503,7 @@ struct DestinationView: View {
         case "stockAdjustments":
             StockAdjustmentsLogNativeView()
         case "purchasing":
-            PurchasingNativeView()
+            if auth.isLocal { WarehouseReceivingScreen() } else { PurchasingNativeView() }
         case "vendors":
             VendorsListNativeView()
         case "customers":
@@ -547,6 +558,10 @@ struct DestinationView: View {
             ReplenishmentScreen()
         case "suppliers":
             PurchasingSuppliersListView()
+        case "warehouseAccounts":
+            WarehouseAccountsScreen()
+        case "paymentAccounts":
+            PaymentAccountsScreen()
         case "warehousePerformance":
             WarehousePerformanceScreen()
         case "accountingPeriods":
@@ -760,7 +775,12 @@ struct ProfileView: View {
                     LabeledContent(i18n.t("profile.displayName"), value: user.fullName)
                     LabeledContent(i18n.t("profile.email"), value: user.email)
                     LabeledContent(i18n.t("profile.role"), value: user.roleName)
-                    if let homeWarehouse = user.homeWarehouse?.nilIfBlank {
+                    if let code = auth.localWarehouseCode {
+                        LabeledContent(i18n.shop("Assigned warehouse", "分配仓库"), value: code)
+                    } else if user.warehouseScope == "ALL" {
+                        LabeledContent(i18n.shop("Warehouse access", "仓库访问范围"), value: i18n.t("inventory.allWarehouses"))
+                    }
+                    if !auth.isLocal, let homeWarehouse = user.homeWarehouse?.nilIfBlank {
                         LabeledContent("Home warehouse", value: homeWarehouse)
                     }
                 }

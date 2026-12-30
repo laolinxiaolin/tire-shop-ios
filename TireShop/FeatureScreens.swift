@@ -183,7 +183,7 @@ struct DashboardNativeView: View {
                     }
                 }
                 lowStockSection(summary.lowStock)
-                purchaseContractsSection(summary.purchaseContracts)
+                if auth.has("purchasing.view") { purchaseContractsSection(summary.purchaseContracts) }
                 topSellerSection(summary.topSkus)
                 mostOrderedSection(summary.mostOrderedSkus)
             }
@@ -263,7 +263,7 @@ struct DashboardNativeView: View {
 
     @ViewBuilder
     private func shortcut<Content: View>(_ key: String, route: AppRoute? = nil, @ViewBuilder content: (Bool) -> Content) -> some View {
-        if DestinationRegistry.isVisible(key, auth: auth) {
+        if DestinationRegistry.isVisible(key, auth: auth) && (key != "accounting" || auth.has("sales.viewAll")) {
             if let route {
                 NavigationLink(value: route) { content(true) }.buttonStyle(.plain)
             } else {
@@ -509,7 +509,7 @@ private struct DashboardWarehouseCard: View {
     }
 
     @MainActor private func load() async {
-        guard auth.has("accounting.view"), auth.has("sales.viewAll") else { return }
+        guard DestinationRegistry.isVisible("warehousePerformance", auth: auth) else { return }
         let ticket = UUID()
         request = ticket
         do {
@@ -655,7 +655,14 @@ private struct InventoryExportShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
+private extension AuthStore {
+    var mayExportInventory: Bool {
+        has("inventory.view") && (has("inventory.export") || user?.warehouseScope == nil)
+    }
+}
+
 private struct InventoryExportSheet: View {
+    @EnvironmentObject private var auth: AuthStore
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var i18n: I18nStore
 
@@ -698,7 +705,7 @@ private struct InventoryExportSheet: View {
                     Toggle(i18n.t("inventory.export.hideZero"), isOn: $hideZeroStock)
                         .disabled(scope == .selected)
 
-                    if warehouses.count > 1 {
+                    if !auth.isLocal, warehouses.count > 1 {
                         Picker(i18n.t("inventory.export.warehouse"), selection: $location) {
                             Text(i18n.t("inventory.allWarehouses")).tag("")
                             ForEach(warehouses) { warehouse in
@@ -761,6 +768,8 @@ private struct InventoryExportSheet: View {
 
     @MainActor
     private func export() async {
+        guard !exporting, auth.mayExportInventory, !auth.isLocal || auth.localWarehouseCode != nil else { return }
+        let session = AppSessionIdentity(auth)
         exporting = true
         errorMessage = nil
         defer { exporting = false }
@@ -774,8 +783,12 @@ private struct InventoryExportSheet: View {
                 position: usesFilters ? configuration.position : nil,
                 brand: usesFilters ? configuration.brand : nil,
                 inStock: scope == .selected ? false : hideZeroStock,
-                location: location.nilIfBlank
+                location: auth.localWarehouseCode ?? location.nilIfBlank
             )
+            guard session.isCurrent(auth), auth.mayExportInventory, !Task.isCancelled else {
+                TemporaryDownloadStore.remove(url)
+                return
+            }
             exportFile = InventoryExportFile(url: url)
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription
@@ -850,32 +863,24 @@ final class InventoryListStore: PaginatedListStore<InventorySkuPage, InventoryLi
 
 extension InventoryTotals {
     static func subtotal<Rows: Collection>(_ items: Rows, location selectedWarehouse: String?) -> Self where Rows.Element == TireSku {
-        // One pass over `items`, and one pass over each SKU's inventory rows:
-        // on-hand feeds three of the four totals, so it is resolved once per SKU
-        // rather than recomputed for units, cost value, and retail value.
         var units = 0
         var reserved = 0
-        var costValue = 0.0
-        var retailValue = 0.0
+        var costValue: Decimal? = .zero
+        var retailValue: Decimal = .zero
 
         for sku in items {
-            let skuOnHand: Int
-            if let selectedWarehouse {
-                let row = sku.inventory.first { $0.location == selectedWarehouse }
-                skuOnHand = row?.qtyOnHand ?? 0
-                reserved += row?.qtyReserved ?? 0
-            } else {
-                var allOnHand = 0
-                for row in sku.inventory {
-                    allOnHand += row.qtyOnHand
-                    reserved += row.qtyReserved
+            // Book value is rounded for each stock row. A missing cost is never zero.
+            for row in sku.inventory where selectedWarehouse == nil || row.location == selectedWarehouse {
+                units += row.qtyOnHand
+                reserved += row.qtyReserved
+                guard row.qtyOnHand != 0 else { continue }
+                if let total = costValue, let amount = InventoryValuation.amount(row.qtyOnHand, row.unitCost) {
+                    costValue = total + amount
+                } else {
+                    costValue = nil
                 }
-                skuOnHand = allOnHand
+                retailValue += InventoryValuation.amount(row.qtyOnHand, sku.priceRetail) ?? 0
             }
-
-            units += skuOnHand
-            costValue += Double(skuOnHand) * (Double(sku.priceCost) ?? 0)
-            retailValue += Double(skuOnHand) * (Double(sku.priceRetail) ?? 0)
         }
 
         return InventoryTotals(
@@ -883,8 +888,8 @@ extension InventoryTotals {
             units: units,
             reserved: reserved,
             available: units - reserved,
-            costValue: costValue,
-            retailValue: retailValue,
+            costValue: costValue.map { NSDecimalNumber(decimal: $0).doubleValue },
+            retailValue: NSDecimalNumber(decimal: retailValue).doubleValue,
             location: selectedWarehouse
         )
     }
@@ -913,7 +918,9 @@ struct InventoryListNativeView: View {
     @State private var photos: TireSku?
 
     private var columnTable: ColumnTable { management ? .sku : .inventory }
-    private var defaultFields: [CatalogField] { management ? CatalogField.management : CatalogField.inventory }
+    private var defaultFields: [CatalogField] {
+        (management ? CatalogField.management : CatalogField.inventory).filter { auth.canViewCost || !$0.requiresCostAccess }
+    }
 
     init(selectForQuote: Bool = false, dismissAfterSelection: Bool = true, management: Bool = false, client: APIClient = .shared) {
         self.management = management
@@ -956,12 +963,16 @@ struct InventoryListNativeView: View {
     @State private var breakdown: InventoryBreakdown?
 
     private var selectedLocation: String {
-        selectForQuote ? quote.location : location
+        auth.localWarehouseCode ?? (selectForQuote ? quote.location : location)
+    }
+
+    private var allowsCostSort: Bool {
+        auth.canViewCost && selectedLocation.isEmpty
     }
 
     private var items: [TireSku] { store.items }
     private var total: Int { store.total }
-    private var hasLoaded: Bool { store.latestPage != nil }
+    private var hasLoaded: Bool { store.latestPage != nil && store.scope == currentRequest && store.failedPage != 1 }
     private var errorMessage: String? { store.failedPage == 1 ? store.errorMessage : nil }
 
     private var exportConfiguration: InventoryExportConfiguration {
@@ -982,19 +993,22 @@ struct InventoryListNativeView: View {
     }
 
     private var currentRequest: InventoryListRequest {
-        InventoryListRequest(
+        let sort = sortBy == "priceCost" && !allowsCostSort ? nil : sortBy.nilIfBlank
+        return InventoryListRequest(
             q: q.nilIfBlank,
             category: category.nilIfBlank,
             position: position.nilIfBlank,
             brand: brand.nilIfBlank,
-            sortBy: sortBy.nilIfBlank,
-            sortOrder: sortBy.isEmpty ? nil : sortOrder,
+            sortBy: sort,
+            sortOrder: sort == nil ? nil : sortOrder,
             inStock: showZeroStock ? nil : true,
             location: selectedLocation.nilIfBlank
         )
     }
 
     private var readyRequest: InventoryListRequest? {
+        guard management || !warehouses.isEmpty, !auth.isLocal || auth.localWarehouseCode != nil,
+              !selectForQuote || quote.location == selectedLocation else { return nil }
         let request = currentRequest
         return warehouseLookupFinished && request.q == committedQuery ? request : nil
     }
@@ -1056,6 +1070,10 @@ struct InventoryListNativeView: View {
             guard let request, !Task.isCancelled, request == currentRequest,
                   store.scope != request || !hasLoaded else { return }
             await reload()
+        }
+        .onChange(of: selectedLocation) { _, _ in
+            selectedSkuIDs.removeAll()
+            if !allowsCostSort, sortBy == "priceCost" { sortBy = "" }
         }
         .task(id: priceRequest) { [request = priceRequest] in
             if selectForQuote { await priceHistory.load(request) }
@@ -1156,7 +1174,9 @@ struct InventoryListNativeView: View {
                 }
             }
         } rows: {
-            if let errorMessage, items.isEmpty {
+            if selectForQuote, auth.isLocal, warehouseLookupFinished, quote.location != selectedLocation {
+                InlineErrorText(message: i18n.shop("Check the warehouse on this sale first.", "请先检查销售单的仓库。"))
+            } else if let errorMessage, store.scope == currentRequest {
                 RetryView(message: errorMessage) { Task { await reload() } }
             } else if hasLoaded && items.isEmpty && !store.hasMore {
                 emptyInventory
@@ -1183,7 +1203,7 @@ struct InventoryListNativeView: View {
     private var selectedInventoryDetail: some View {
         if let id = navigation.selectedInventoryID {
             SkuLookupNativeView(idOrSku: id, initialLocation: selectedLocation.nilIfBlank)
-                .id("\(id)-\(inventoryDetailRevision)")
+                .id("\(id)-\(selectedLocation)-\(inventoryDetailRevision)")
         } else {
             BrowsingSelectionPrompt(
                 title: i18n.t("browse.inventory"),
@@ -1206,7 +1226,7 @@ struct InventoryListNativeView: View {
                 }
                 subtotalButton
             }
-            if !management, warehouses.count > 1, auth.has("transfers.manage") {
+            if !management, (auth.isLocal || warehouses.count > 1), auth.has("transfers.manage") {
                 NavigationLink(value: AppRoute.newTransfer) {
                     Label(i18n.shop("New transfer", "新建调拨"), systemImage: "arrow.left.arrow.right")
                 }
@@ -1221,12 +1241,14 @@ struct InventoryListNativeView: View {
                     Label(i18n.t("inventory.stockAdjust"), systemImage: "plus.forwardslash.minus")
                 }
             }
-            Button {
-                showingExportOptions = true
-            } label: {
-                Label(i18n.t("common.export"), systemImage: "square.and.arrow.up")
+            if auth.mayExportInventory {
+                Button {
+                    showingExportOptions = true
+                } label: {
+                    Label(i18n.t("common.export"), systemImage: "square.and.arrow.up")
+                }
+                .disabled(!hasLoaded || store.scope != currentRequest)
             }
-            .disabled(!hasLoaded || store.scope != currentRequest)
             Button {
                 selectingRows = true
             } label: {
@@ -1300,12 +1322,10 @@ struct InventoryListNativeView: View {
                     }
 
                     inventorySummaryLayout {
-                        InventoryLedgerMetric(
-                            label: i18n.t("inventory.costValue"),
-                            value: AppFormat.money(totals.costValue)
-                        )
-
-                        Divider()
+                        if auth.canViewCost, let cost = totals.costValue {
+                            InventoryLedgerMetric(label: i18n.t("inventory.costValue"), value: AppFormat.money(cost))
+                            Divider()
+                        }
 
                         InventoryLedgerMetric(
                             label: i18n.t("inventory.retailValue"),
@@ -1408,12 +1428,12 @@ struct InventoryListNativeView: View {
     @ViewBuilder
     private func catalogRow(_ sku: TireSku) -> some View {
         if let layout {
-            CatalogFieldsRow(item: sku, columns: layout.visible, location: selectedLocation.nilIfBlank, attributes: attributes ?? [])
+            CatalogFieldsRow(item: sku, columns: layout.visible.filter { auth.canViewCost || !$0.requiresCostAccess }, location: selectedLocation.nilIfBlank, attributes: attributes ?? [])
         } else if management {
             CatalogFieldsRow(item: sku, columns: [.sku, .size, .brand, .model, .itemCode, .productCode, .priceRetail, .purchasingStatus],
                              location: nil, attributes: attributes ?? [])
         } else {
-            InventorySkuRow(sku: sku, location: selectedLocation.nilIfBlank, attributes: attributes ?? [])
+            InventorySkuRow(sku: sku, location: selectedLocation.nilIfBlank, showsUnitCost: auth.canViewCost, attributes: attributes ?? [])
         }
     }
 
@@ -1528,18 +1548,20 @@ struct InventoryListNativeView: View {
                 .accessibilityLabel(i18n.t("inventory.stockAdjustSelected", ["n": selectedSkuIDs.count]))
             }
 
-            Button {
-                showingExportOptions = true
-            } label: {
-                Image(systemName: "square.and.arrow.up")
-                    .frame(minWidth: 44, minHeight: 44)
-                    .background(Theme.primary)
-                    .foregroundStyle(Theme.primaryText)
-                    .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
+            if auth.mayExportInventory {
+                Button {
+                    showingExportOptions = true
+                } label: {
+                    Image(systemName: "square.and.arrow.up")
+                        .frame(minWidth: 44, minHeight: 44)
+                        .background(Theme.primary)
+                        .foregroundStyle(Theme.primaryText)
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.Radius.sm))
+                }
+                .buttonStyle(.plain)
+                .disabled(selectedSkuIDs.isEmpty)
+                .accessibilityLabel(i18n.t("common.export"))
             }
-            .buttonStyle(.plain)
-            .disabled(selectedSkuIDs.isEmpty)
-            .accessibilityLabel(i18n.t("common.export"))
         }
         .padding(.horizontal, Theme.Space.lg)
         .padding(.vertical, Theme.Space.sm)
@@ -1658,7 +1680,7 @@ struct InventoryListNativeView: View {
                 }
             }
             .frame(minHeight: 32)
-        } else if textSize.isAccessibilitySize && !selectForQuote {
+        } else if textSize.isAccessibilitySize && !selectForQuote && !auth.isLocal {
             Menu {
                 Toggle(i18n.t("inventory.hideOutOfStock"), isOn: Binding(
                     get: { !showZeroStock }, set: { showZeroStock = !$0 }
@@ -1692,7 +1714,7 @@ struct InventoryListNativeView: View {
                 .accessibilityLabel("\(warehouse) · \(stock)")
             }
             .buttonStyle(.plain)
-        } else if selectForQuote {
+        } else if selectForQuote || auth.isLocal {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: Theme.Space.sm) {
                     stockScopeChip
@@ -1829,7 +1851,7 @@ struct InventoryListNativeView: View {
             }
 
             Section("Sort") {
-                ForEach(InventoryLabels.sortOptions) { option in
+                ForEach(InventoryLabels.sortOptions.filter { $0.id != "priceCost" || allowsCostSort }) { option in
                     Button {
                         updateSort(option.id)
                     } label: {
@@ -1933,7 +1955,7 @@ struct InventoryListNativeView: View {
     }
 
     private func canAddToQuote(_ sku: TireSku) -> Bool {
-        auth.has("sales.manage") && selectedLocation.nilIfBlank != nil
+        auth.has("sales.manage") && selectedLocation.nilIfBlank != nil && selectedLocation == quote.location
             && (quote.pricingEnabled == false || quote.customer != nil) && addingSkuID == nil
             && !loadingWarehouses && warehouseError == nil
             && warehouses.contains { $0.code == selectedLocation }
@@ -2001,7 +2023,7 @@ struct InventoryListNativeView: View {
 
         do {
             let active: [Warehouse]
-            if !didChooseInitialLocation, let firstLoad = store.firstLoad,
+            if !auth.isLocal, !didChooseInitialLocation, let firstLoad = store.firstLoad,
                let combined = try? await firstLoad.prepare(currentRequest) {
                 active = combined
             } else {
@@ -2009,13 +2031,13 @@ struct InventoryListNativeView: View {
                 active = try await WarehousesAPI(client: client).list(activeOnly: true)
             }
             guard !Task.isCancelled else { return }
-            warehouses = active
+            warehouses = active.filter { !auth.isLocal || $0.code == auth.localWarehouseCode }
             if selectForQuote {
-                if quote.location.nilIfBlank == nil {
+                if quote.location.nilIfBlank == nil || (auth.isLocal && quote.lines.isEmpty && quote.editingSaleId == nil) {
                     quote.setLocation(defaultSaleLocation())
                 }
             } else if !didChooseInitialLocation {
-                location = defaultInventoryLocation()
+                location = defaultSaleLocation()
                 didChooseInitialLocation = true
             }
         } catch {
@@ -2024,12 +2046,6 @@ struct InventoryListNativeView: View {
             warehouseError = (error as? LocalizedError)?.errorDescription ?? "Could not load warehouses."
         }
         warehouseLookupFinished = true
-    }
-
-    private func defaultInventoryLocation() -> String {
-        warehouses.first(where: \.isDefault)?.code
-            ?? warehouses.first?.code
-            ?? ""
     }
 
     private func defaultSaleLocation() -> String {
@@ -2144,8 +2160,8 @@ private struct InventorySkuRow: View {
         }
 
         if let location {
-            let cost = selectedInventory.map { AppFormat.money($0.unitCost) } ?? "—"
-            return showsUnitCost
+            let cost = InventoryValuation.unit(selectedInventory?.unitCost)
+            return showsUnitCost && selectedInventory?.unitCost != nil
                 ? "\(location) · \(i18n.t("inventory.unitCost", ["cost": cost]))"
                 : location
         }
@@ -2153,8 +2169,8 @@ private struct InventorySkuRow: View {
         let rows = sku.inventory
             .sorted { $0.location < $1.location }
             .map { row in
-                showsUnitCost
-                    ? "\(row.location) \(row.qtyOnHand) · \(AppFormat.money(row.unitCost)) cost"
+                showsUnitCost && row.unitCost != nil
+                    ? "\(row.location) \(row.qtyOnHand) · \(InventoryValuation.unit(row.unitCost)) cost"
                     : "\(row.location) \(row.qtyOnHand)"
             }
         return rows.isEmpty ? i18n.t("inventory.noStock") : rows.joined(separator: "  |  ")
@@ -2468,6 +2484,24 @@ private struct BestSellerSortOption: Identifiable {
     let labelKey: String
 }
 
+struct BestSellerAccess: Hashable {
+    let local: Bool
+    let warehouseCode: String?
+    let canViewCost: Bool
+    let exportGranted: Bool
+
+    var canExport: Bool { canViewCost && exportGranted && ready }
+    var ready: Bool { !local || warehouseCode?.nilIfBlank != nil }
+
+    func location(_ selection: String?) -> String? {
+        local ? warehouseCode?.nilIfBlank : selection
+    }
+
+    func allowsSort(_ id: String) -> Bool {
+        canViewCost || (id != "grossProfit" && id != "margin")
+    }
+}
+
 struct BestSellerRequestKey: Hashable {
     let months: Int?
     let from: String?
@@ -2475,6 +2509,8 @@ struct BestSellerRequestKey: Hashable {
     let location: String?
     let sortBy: String
     let sortOrder: String
+    var access: BestSellerAccess? = nil
+    var session: UUID? = nil
 }
 
 /// Only reuse results for a refresh of the same report. The summary,
@@ -2557,14 +2593,23 @@ private struct BestSellersNativeView: View {
         usesCustomRange && fromDay > toDay
     }
 
+    private var access: BestSellerAccess {
+        let legacy = auth.user?.warehouseScope == nil
+        return BestSellerAccess(local: auth.isLocal, warehouseCode: auth.localWarehouseCode,
+                                canViewCost: legacy || auth.canViewCost,
+                                exportGranted: auth.user != nil && auth.user?.isDemo != true && (legacy || auth.has("inventory.export")))
+    }
+
     private var requestKey: BestSellerRequestKey {
         BestSellerRequestKey(
             months: usesCustomRange ? nil : months,
             from: usesCustomRange ? fromDay : nil,
             to: usesCustomRange ? toDay : nil,
-            location: selectedWarehouse,
-            sortBy: sortBy,
-            sortOrder: sortOrder
+            location: access.location(selectedWarehouse),
+            sortBy: access.allowsSort(sortBy) ? sortBy : "qty",
+            sortOrder: access.allowsSort(sortBy) ? sortOrder : "desc",
+            access: access,
+            session: auth.sessionRevision
         )
     }
 
@@ -2573,7 +2618,7 @@ private struct BestSellersNativeView: View {
     // An explicit warehouse (including "all") is ready immediately. Resolving
     // the default later shouldn't cancel and repeat the same report request.
     private var readyRequest: BestSellerRequestKey? {
-        !invalidRange && (warehousesResolved || userPickedWarehouse) ? requestKey : nil
+        access.ready && !invalidRange && (access.local || warehousesResolved || userPickedWarehouse) ? requestKey : nil
     }
 
     var body: some View {
@@ -2584,17 +2629,19 @@ private struct BestSellersNativeView: View {
                 .listRowSeparator(.hidden)
                 .listRowBackground(Theme.background)
 
-            if invalidRange {
+            if !access.ready {
+                EmptyStateView(text: i18n.shop("Warehouse unavailable", "仓库不可用"))
+            } else if invalidRange {
                 EmptyStateView(text: i18n.t("bestSellers.rangeInvalid"))
             } else if let data {
                 if data.items.isEmpty {
                     EmptyStateView(text: i18n.t("bestSellers.empty"))
                 } else {
-                    BestSellersSummaryFooter(summary: data.summary)
+                    BestSellersSummaryFooter(summary: data.summary, showCost: access.canViewCost)
                         .listRowInsets(EdgeInsets())
                     ForEach(Array(data.items.enumerated()), id: \.element.id) { index, row in
                         NavigationLink(value: AppRoute.skuDetail(row.id)) {
-                            BestSellerNativeRow(rank: index + 1, row: row)
+                            BestSellerNativeRow(rank: index + 1, row: row, showCost: access.canViewCost)
                         }
                     }
                 }
@@ -2607,16 +2654,22 @@ private struct BestSellersNativeView: View {
         .listStyle(.plain)
         .background(Theme.background)
         .refreshable {
-            guard !invalidRange, warehousesResolved || userPickedWarehouse else { return }
+            guard readyRequest != nil else { return }
             await load()
         }
         .task(id: readyRequest) {
             guard readyRequest != nil, !Task.isCancelled else { return }
             await load()
         }
-        .onChange(of: requestKey) { _, _ in exportError = nil }
-        .task {
-            await loadWarehouses()
+        .onChange(of: requestKey) {
+            exportError = nil
+            exportFile = nil
+        }
+        .onChange(of: access.canViewCost) {
+            if !access.allowsSort(sortBy) { sortBy = "qty"; sortOrder = "desc" }
+        }
+        .task(id: auth.sessionRevision) {
+            if !access.local { await loadWarehouses() }
         }
         .sheet(item: $exportFile) { file in
             InventoryExportShareSheet(url: file.url)
@@ -2631,21 +2684,23 @@ private struct BestSellersNativeView: View {
                 }
                 .disabled(usesCustomRange)
 
-                Button {
-                    Task { await export() }
-                } label: {
-                    if exporting {
-                        ProgressView()
-                    } else {
-                        Image(systemName: "square.and.arrow.up")
+                if access.canExport {
+                    Button {
+                        Task { await export() }
+                    } label: {
+                        if exporting {
+                            ProgressView()
+                        } else {
+                            Image(systemName: "square.and.arrow.up")
+                        }
                     }
+                    .buttonStyle(.bordered)
+                    .disabled(exporting || invalidRange || data == nil)
+                    .accessibilityLabel(i18n.t("common.export"))
                 }
-                .buttonStyle(.bordered)
-                .disabled(exporting || invalidRange || data == nil)
-                .accessibilityLabel(i18n.t("common.export"))
             }
 
-            warehouseMenu
+            if !access.local { warehouseMenu }
 
             Toggle(i18n.t("bestSellers.customRange"), isOn: $usesCustomRange)
                 .font(.subheadline)
@@ -2704,6 +2759,7 @@ private struct BestSellersNativeView: View {
         if let warehouse = data?.warehouse {
             return "\(warehouse.code) — \(warehouse.name)"
         }
+        if access.local { return access.warehouseCode ?? "—" }
         if let selectedWarehouse,
            let warehouse = warehouses.first(where: { $0.code == selectedWarehouse }) {
             return warehouse.name
@@ -2765,16 +2821,16 @@ private struct BestSellersNativeView: View {
     private var sortMenu: some View {
         Menu {
             Section(i18n.t("bestSellers.sortBy")) {
-                ForEach(Self.sortOptions) { option in
+                ForEach(Self.sortOptions.filter { access.allowsSort($0.id) }) { option in
                     Button {
-                        if sortBy == option.id {
+                        if requestKey.sortBy == option.id {
                             sortOrder = sortOrder == "asc" ? "desc" : "asc"
                         } else {
                             sortBy = option.id
                             sortOrder = "desc"
                         }
                     } label: {
-                        if sortBy == option.id {
+                        if requestKey.sortBy == option.id {
                             Label(i18n.t(option.labelKey), systemImage: sortOrder == "asc" ? "arrow.up" : "arrow.down")
                         } else {
                             Text(i18n.t(option.labelKey))
@@ -2808,7 +2864,7 @@ private struct BestSellersNativeView: View {
 
     @MainActor
     private func load() async {
-        let key = requestKey
+        guard let key = readyRequest else { return }
         loading = true
         errorMessage = nil
         defer {
@@ -2828,6 +2884,11 @@ private struct BestSellersNativeView: View {
                 pageSize: 1000
             )
             guard key == requestKey, !Task.isCancelled else { return }
+            guard !access.local || response.warehouse?.code == key.location else {
+                snapshot = nil
+                errorMessage = i18n.shop("This ranking does not match your warehouse.", "畅销排名与当前仓库不符。")
+                return
+            }
             snapshot = BestSellerSnapshot(request: key, response: response)
         } catch {
             guard key == requestKey, !Task.isCancelled, !isCancelledRequest(error) else { return }
@@ -2844,7 +2905,7 @@ private struct BestSellersNativeView: View {
             // they must be selectable. Only the automatic fallback below
             // prefers active locations.
             let list = try await WarehousesAPI().list()
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !access.local else { return }
             warehouses = list
             warehousesLoaded = true
             warehousesFailed = false
@@ -2871,6 +2932,7 @@ private struct BestSellersNativeView: View {
                 selectedWarehouse = nil
             }
         } catch {
+            guard !Task.isCancelled, !access.local else { return }
             // Degrade to the combined all-warehouse view.
             warehouses = []
             warehousesFailed = true
@@ -2880,14 +2942,13 @@ private struct BestSellersNativeView: View {
 
     @MainActor
     private func export() async {
-        guard let period = data?.period else { return }
-        let key = requestKey
+        guard access.canExport, !exporting, let period = data?.period, let key = readyRequest else { return }
         exporting = true
         exportError = nil
         defer { exporting = false }
 
         do {
-            let fileName = "best-sellers-\(selectedWarehouse ?? "ALL")-\(period.from ?? "all")_\(period.to).xlsx"
+            let fileName = "best-sellers-\(key.location ?? "ALL")-\(period.from ?? "all")_\(period.to).xlsx"
             let url = try await SalesAPI().exportBestSellers(
                 months: key.months,
                 from: key.from,
@@ -2897,8 +2958,9 @@ private struct BestSellersNativeView: View {
                 sortOrder: key.sortOrder,
                 fileName: fileName
             )
-            guard key == requestKey else { return }
-            exportFile = InventoryExportFile(url: url)
+            let file = InventoryExportFile(url: url)
+            guard key == readyRequest, access.canExport, !Task.isCancelled else { return }
+            exportFile = file
         } catch {
             guard key == requestKey, !Task.isCancelled, !isCancelledRequest(error) else { return }
             exportError = (error as? LocalizedError)?.errorDescription
@@ -2912,9 +2974,10 @@ private struct BestSellerNativeRow: View {
 
     let rank: Int
     let row: BestSellerRow
+    let showCost: Bool
 
     private var profit: Double {
-        Double(row.grossProfit) ?? 0
+        row.grossProfit.flatMap(Double.init) ?? 0
     }
 
     var body: some View {
@@ -2955,15 +3018,17 @@ private struct BestSellerNativeRow: View {
                     label: i18n.t("bestSellers.col.revenue"),
                     value: AppFormat.money(row.revenue)
                 )
-                BestSellerMetric(
-                    label: i18n.t("bestSellers.col.grossProfit"),
-                    value: AppFormat.money(row.grossProfit),
-                    color: profit < 0 ? Theme.danger : Theme.success
-                )
-                BestSellerMetric(
-                    label: i18n.t("bestSellers.col.margin"),
-                    value: row.margin.map { "\($0.formatted())%" } ?? "—"
-                )
+                if showCost {
+                    BestSellerMetric(
+                        label: i18n.t("bestSellers.col.grossProfit"),
+                        value: row.grossProfit.map { AppFormat.money($0) } ?? "—",
+                        color: profit < 0 ? Theme.danger : Theme.success
+                    )
+                    BestSellerMetric(
+                        label: i18n.t("bestSellers.col.margin"),
+                        value: row.margin.map { "\($0.formatted())%" } ?? "—"
+                    )
+                }
                 BestSellerMetric(
                     label: i18n.t("bestSellers.col.lastSold"),
                     value: AppFormat.shortDate(row.lastSoldAt)
@@ -2994,6 +3059,7 @@ private struct BestSellerMetric: View {
 private struct BestSellersSummaryFooter: View {
     @EnvironmentObject private var i18n: I18nStore
     let summary: BestSellersSummary
+    let showCost: Bool
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -3001,11 +3067,13 @@ private struct BestSellersSummaryFooter: View {
                 summaryItem(i18n.t("bestSellers.total"), "\(summary.qty)")
                 summaryItem(i18n.t("bestSellers.col.sales"), "\(summary.saleCount)")
                 summaryItem(i18n.t("bestSellers.col.revenue"), AppFormat.money(summary.revenue))
-                summaryItem(
-                    i18n.t("bestSellers.col.grossProfit"),
-                    AppFormat.money(summary.grossProfit),
-                    color: (Double(summary.grossProfit) ?? 0) < 0 ? Theme.danger : Theme.success
-                )
+                if showCost {
+                    summaryItem(
+                        i18n.t("bestSellers.col.grossProfit"),
+                        summary.grossProfit.map { AppFormat.money($0) } ?? "—",
+                        color: (summary.grossProfit.flatMap(Double.init) ?? 0) < 0 ? Theme.danger : Theme.success
+                    )
+                }
                 summaryItem(i18n.t("bestSellers.skuCount"), "\(summary.skuCount)")
             }
             .padding(.horizontal, Theme.Space.lg)
@@ -3471,13 +3539,15 @@ struct SalesListNativeView: View {
             HStack(spacing: Theme.Space.sm) {
                 searchBar
                 filterMenu
-                Button {
-                    if selecting { stopSelecting() } else { selecting = true }
-                } label: {
-                    Image(systemName: selecting ? "xmark.circle.fill" : "checklist")
-                        .frame(minWidth: 44, minHeight: 44)
+                if auth.canExportRecords {
+                    Button {
+                        if selecting { stopSelecting() } else { selecting = true }
+                    } label: {
+                        Image(systemName: selecting ? "xmark.circle.fill" : "checklist")
+                            .frame(minWidth: 44, minHeight: 44)
+                    }
+                    .accessibilityLabel(selecting ? i18n.t("common.cancel") : i18n.shop("Select sales", "选择销售单"))
                 }
-                .accessibilityLabel(selecting ? i18n.t("common.cancel") : i18n.shop("Select sales", "选择销售单"))
             }
             if selecting {
                 AdaptiveStack {
@@ -3496,21 +3566,23 @@ struct SalesListNativeView: View {
             HStack(spacing: Theme.Space.sm) {
                 fulfillmentChips
                 if printSale != nil { ProgressView() }
-                Menu {
-                    if selecting { Text(i18n.t("salesList.totalSelected", ["n": selection.count])) }
-                    Button(i18n.t("sales.exportSummary")) { Task { await exportSales() } }
-                    Button(i18n.t("sales.exportLines")) { Task { await exportSales(lines: true) } }
-                } label: {
-                    if exporting {
-                        ProgressView()
-                    } else {
-                        Image(systemName: "square.and.arrow.up")
+                if auth.canExportRecords {
+                    Menu {
+                        if selecting { Text(i18n.t("salesList.totalSelected", ["n": selection.count])) }
+                        Button(i18n.t("sales.exportSummary")) { Task { await exportSales() } }
+                        Button(i18n.t("sales.exportLines")) { Task { await exportSales(lines: true) } }
+                    } label: {
+                        if exporting {
+                            ProgressView()
+                        } else {
+                            Image(systemName: "square.and.arrow.up")
+                        }
                     }
+                    .frame(minWidth: 44, minHeight: 44)
+                    .disabled(exporting || loading || !hasLoaded || auth.user?.isDemo == true ||
+                              (selecting && !exportRequest.canExport(lines: true)))
+                    .accessibilityLabel(i18n.t("common.export"))
                 }
-                .frame(minWidth: 44, minHeight: 44)
-                .disabled(exporting || loading || !hasLoaded || auth.user?.isDemo == true ||
-                          (selecting && !exportRequest.canExport(lines: true)))
-                .accessibilityLabel(i18n.t("common.export"))
             }
 
             if let exportError {
@@ -3872,7 +3944,7 @@ struct SalesListNativeView: View {
 
     @MainActor
     private func exportSales(lines: Bool = false) async {
-        guard !exporting, auth.has("sales.view"), auth.user?.isDemo != true else { return }
+        guard !exporting, auth.has("sales.view"), auth.canExportRecords else { return }
         let identity = AppSessionIdentity(auth)
         let requested = exportRequest
         guard requested.canExport(lines: lines) else {
@@ -4362,6 +4434,8 @@ struct ReturnsListNativeView: View {
     private func returnSubtitle(_ record: ReturnRecord) -> String {
         let customer = record.sale?.customer?.company ?? record.sale?.customer?.name ?? "Unknown customer"
         var parts = [ReturnLabels.status(record.status), customer]
+        if record.pendingApproval == true { parts.append(i18n.shop("Pending approval", "等待审批")) }
+        else if record.draftBlock == "REVIEW_PRICES" { parts.append(i18n.shop("Review prices", "复核价格")) }
         if let reference = record.sale?.ref { parts.append(reference) }
         parts.append(ReturnLabels.refundMethod(record.refundMethod, paymentMethod: record.paymentMethod))
         if let delivery = record.deliveryFeeRefund, (Double(delivery) ?? 0) > 0 {
@@ -4385,6 +4459,8 @@ struct ReturnDetailNativeView: View {
     @EnvironmentObject private var auth: AuthStore
 
     let id: String
+    @State private var rebuiltID: String?
+    private var currentID: String { rebuiltID ?? id }
 
     @State private var record: ReturnRecord?
     @State private var loading = false
@@ -4395,6 +4471,7 @@ struct ReturnDetailNativeView: View {
 
     private var canVoid: Bool {
         auth.has("returns.view") && auth.has("returns.void") && auth.user?.isDemo != true && record?.status == "POSTED"
+            && !auth.isLocal && (record?.warrantyDisposition != "SUPPLIER_CLAIM" || auth.canReviewReturnSupplier)
     }
 
     var body: some View {
@@ -4486,13 +4563,18 @@ struct ReturnDetailNativeView: View {
                 }
             }
 
-            if record.status == "DRAFT", auth.user?.isDemo != true, auth.has("returns.post") || auth.has("returns.void") {
+            ReturnReviewSections(record: record)
+            if record.status == "DRAFT", auth.user?.isDemo != true, auth.canActOrRequest("returns.post") || auth.has("returns.void") {
                 ReturnDraftActions(record: record, busy: $draftBusy) { updated in
-                    guard updated.id == id else { return }
+                    guard updated.id == currentID else { return }
                     loadToken = UUID()
                     self.record = updated
                     errorMessage = nil
-                } onDeleted: { dismiss() }
+                } onDeleted: { dismiss() } onRebuilt: { next in
+                    rebuiltID = next.id
+                    self.record = nil
+                    Task { await load() }
+                }
                 .disabled(loading || voiding)
             }
 
@@ -4540,7 +4622,7 @@ struct ReturnDetailNativeView: View {
             return saleLine.description
         }
         if let sku = line.sku {
-            return "\(sku.brand) \(sku.model) \(sku.size)"
+            return sku.sku
         }
         return line.skuId
     }
@@ -4555,12 +4637,15 @@ struct ReturnDetailNativeView: View {
         errorMessage = nil
         defer { if loadToken == token { loading = false } }
         do {
-            let result: ReturnRecord = try await APIClient.shared.request("/returns", pathSegments: [id], cachePolicy: .reloadIgnoringLocalCacheData)
+            let result: ReturnRecord = try await APIClient.shared.request("/returns", pathSegments: [currentID], cachePolicy: .reloadIgnoringLocalCacheData)
             guard loadToken == token, !Task.isCancelled, session.isCurrent(auth), auth.has("returns.view") else { return }
-            guard result.id == id else { throw URLError(.badServerResponse) }
+            guard result.id == currentID, !auth.isLocal || result.location == auth.localWarehouseCode else { throw URLError(.badServerResponse) }
             record = result
         } catch {
-            if loadToken == token, session.isCurrent(auth), !Task.isCancelled { errorMessage = error.localizedDescription }
+            if loadToken == token, session.isCurrent(auth), !Task.isCancelled {
+                self.record = nil
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
@@ -4572,8 +4657,8 @@ struct ReturnDetailNativeView: View {
         errorMessage = nil
         defer { voiding = false }
         do {
-            let result = try await ReturnsAPI().void(id: id, reason: voidReason.nilIfBlank)
-            guard session.isCurrent(auth), auth.has("returns.view"), result.id == id else { return }
+            let result = try await ReturnsAPI().void(id: currentID, reason: voidReason.nilIfBlank)
+            guard session.isCurrent(auth), auth.has("returns.view"), result.id == currentID else { return }
             record = result
             voidReason = ""
             NotificationCenter.default.post(name: .returnDraftDidChange, object: nil)
@@ -4635,8 +4720,8 @@ struct InventoryCountsListNativeView: View {
                                 .compactMap { $0 }.joined(separator: " · "))
                             Text(AppFormat.shortDate(count.createdAt) + " · \(count.count.lines) SKU")
                                 .foregroundStyle(.secondary).font(.subheadline)
-                            if count.status == "POSTED" {
-                                Text(i18n.plan("Cost variance", "成本差异") + " · " + AppFormat.money(count.costVariance))
+                            if count.status == "POSTED", auth.canViewCost, let cost = count.costVariance {
+                                Text(i18n.plan("Cost variance", "成本差异") + " · " + AppFormat.money(cost))
                                     .monospacedDigit()
                             }
                         }
@@ -4670,7 +4755,9 @@ struct InventoryCountsListNativeView: View {
         do {
             let result = try await InventoryCountsAPI().list(status: request.status.nilIfBlank, page: request.page, pageSize: request.size)
             guard query == request, token == generation, !Task.isCancelled else { return }
-            if result.items.isEmpty && page > 1 { page = max(1, (result.total + size - 1) / size) }
+            if auth.isLocal, result.items.contains(where: { $0.location != auth.localWarehouseCode }) {
+                failure = i18n.shop("Warehouse access has changed. Refresh and try again.", "仓库权限已变更，请刷新重试。")
+            } else if result.items.isEmpty && page > 1 { page = max(1, (result.total + size - 1) / size) }
             else { data = result }
         } catch {
             if query == request && generation == token && !Task.isCancelled { failure = error.localizedDescription }

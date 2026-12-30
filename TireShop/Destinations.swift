@@ -109,6 +109,8 @@ enum DestinationRegistry {
         Destination(key: "fetSources", title: "FET Sources", systemImage: "doc.text.magnifyingglass", group: .finance, permission: "accounting.view", requiredPermissions: ["sales.viewAll"], isBuilt: true, blurb: nil),
         Destination(key: "eod", title: "End of Day", systemImage: "moon", group: .finance, permission: "accounting.view", requiredPermissions: ["sales.viewAll"], isBuilt: true, blurb: nil),
         Destination(key: "monthlySales", title: "Monthly Sales", systemImage: "square.grid.2x2", group: .finance, permission: "accounting.view", requiredPermissions: ["sales.viewAll"], isBuilt: true, blurb: nil),
+        Destination(key: "warehouseAccounts", title: "Warehouse Accounts", systemImage: "building.2", group: .finance, permission: "accounting.manage", isBuilt: true, blurb: nil),
+        Destination(key: "paymentAccounts", title: "Payment Accounts", systemImage: "creditcard.and.123", group: .finance, permission: "accounting.manage", isBuilt: true, blurb: nil),
         Destination(key: "warehousePerformance", title: "Warehouse Performance", systemImage: "chart.bar.doc.horizontal", group: .finance, permission: "accounting.view", requiredPermissions: ["sales.viewAll"], isBuilt: true, blurb: nil),
         Destination(key: "tapToPay", title: "Tap to Pay on iPhone", systemImage: "wave.3.right.circle", group: .finance, permission: "payments.collect", isBuilt: true, blurb: nil),
         Destination(key: "employees", title: "Employees", systemImage: "person.2", group: .team, permission: "employees.view", isBuilt: true, blurb: nil),
@@ -160,6 +162,17 @@ enum DestinationRegistry {
     @MainActor
     static func isVisible(_ destination: Destination, auth: AuthStore) -> Bool {
         if destination.key == "taxData" { return auth.user?.isAdmin == true }
+        if ["warehouseAccounts", "paymentAccounts"].contains(destination.key) {
+            return auth.administersLedger
+        }
+        if auth.isLocal && ["tapToPay", "retailInquiries", "suppliers", "replenishment", "checks", "fet", "fetLedger",
+                            "fetSources", "warehousePerformance", "accountingPeriods", "stripeClearing", "tiers"].contains(destination.key) {
+            return false
+        }
+        if ["monthlySales", "warehousePerformance"].contains(destination.key),
+           auth.user?.warehouseScope != nil && !auth.canViewCost { return false }
+        if destination.key == "users" { return auth.canManageStaff }
+        if destination.key == "money", auth.has("payments.collect") { return true }
         guard destination.requiredPermissions.allSatisfy(auth.has) else { return false }
         guard let permission = destination.permission else { return true }
         return auth.has(permission)

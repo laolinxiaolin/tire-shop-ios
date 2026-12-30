@@ -103,6 +103,7 @@ extension I18nStore {
 
 extension AuthStore {
     var canOperateShopOrders: Bool { has("orders.manage") && has("sales.viewAll") }
+    var canManageShopInquiries: Bool { !isLocal && canOperateShopOrders }
 }
 
 struct RetailInquiriesView: View {
@@ -118,7 +119,7 @@ struct RetailInquiriesView: View {
 
     var body: some View {
         Group {
-            if auth.canOperateShopOrders {
+            if auth.canManageShopInquiries {
                 List {
                     Picker(i18n.shop("Status", "状态"), selection: $status) {
                         Text(i18n.orderLabel("ALL")).tag("")
@@ -167,7 +168,7 @@ struct RetailInquiriesView: View {
     }
 
     private func load() async {
-        guard auth.canOperateShopOrders else { return }
+        guard auth.canManageShopInquiries else { return }
         let id = UUID()
         request = id
         data = nil
@@ -236,7 +237,7 @@ private struct InquiryEditor: View {
         }
         .navigationTitle(inquiry.ref)
         .navigationBarTitleDisplayMode(.inline)
-        .disabled(busy || uncertain)
+        .disabled(busy || uncertain || !auth.canManageShopInquiries)
         .interactiveDismissDisabled(busy || uncertain)
         .toolbar { ToolbarItem(placement: .cancellationAction) {
             Button(i18n.shop("Done", "完成")) { if uncertain { saved() } else { dismiss() } }.disabled(busy)
@@ -248,6 +249,7 @@ private struct InquiryEditor: View {
             Text(summary(value))
         }
         .task {
+            guard auth.canManageShopInquiries else { return }
             warehouse = inquiry.warehouseCode ?? ""
             address = inquiry.deliveryAddressData?.compactMapValues { $0 } ?? [:]
             if address["postalCode"] == nil { address["postalCode"] = inquiry.postalCode }
@@ -346,7 +348,7 @@ private struct InquiryEditor: View {
     }
 
     private func submit(_ operation: String) async {
-        guard auth.canOperateShopOrders, !busy, !uncertain else { return }
+        guard auth.canManageShopInquiries, !busy, !uncertain else { return }
         busy = true
         error = nil
         defer { busy = false }

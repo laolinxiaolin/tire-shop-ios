@@ -252,6 +252,7 @@ struct PaymentSheetNativeView: View {
     @State private var errorMessage: String?
     @State private var recordingTask: Task<Void, Never>?
     @State private var showCardSheet = false
+    @State private var canKeyInLocally = false
     @State private var showOverpaymentConfirmation = false
     @State private var receiptSession: AppSessionIdentity?
 
@@ -262,7 +263,7 @@ struct PaymentSheetNativeView: View {
         initialAdjustment: CollectionAdjustmentDraft = .init(),
         methodsLoader: @escaping () async throws -> [PaymentMethod] = { try await CashAccountsAPI().methods() },
         pricingPolicyLoader: @escaping () async throws -> FleetPricingPolicy = { try await FleetPricingAPI().policy() },
-        creditLoader: @escaping (String) async -> Double? = { try? await CustomersAPI().creditBalance(id: $0).balance },
+        creditLoader: ((String) async -> Double?)? = nil,
         receiptStore: ManualReceiptStore? = nil
     ) {
         self.invoiceId = invoiceId
@@ -271,7 +272,9 @@ struct PaymentSheetNativeView: View {
         self.onPaid = onPaid
         self.methodsLoader = methodsLoader
         self.pricingPolicyLoader = pricingPolicyLoader
-        self.creditLoader = creditLoader
+        self.creditLoader = creditLoader ?? { customerID in
+            try? await CustomersAPI().creditBalance(id: customerID, invoiceId: invoiceId).balance
+        }
         _receipt = StateObject(wrappedValue: receiptStore ?? ManualReceiptStore())
         _adjustmentDraft = State(initialValue: initialAdjustment)
         let original = max(0, (balance * 100).rounded() / 100)
@@ -300,7 +303,7 @@ struct PaymentSheetNativeView: View {
                     }
                 }
 
-                if !adjustmentHasInput { Section("Card") {
+                if !adjustmentHasInput && (!auth.isLocal || canKeyInLocally) { Section("Card") {
                     Button {
                         showCardSheet = true
                     } label: {
@@ -469,6 +472,13 @@ struct PaymentSheetNativeView: View {
                 }
             }
             .onChange(of: AppSessionIdentity(auth)) { _, _ in dismiss() }
+            .task(id: AppSessionIdentity(auth)) {
+                canKeyInLocally = false
+                guard auth.isLocal, auth.has("payments.collect") else { return }
+                let status = try? await PaymentsAPI().gatewayStatus()
+                guard !Task.isCancelled else { return }
+                canKeyInLocally = status?.enabled == true && status?.canKeyIn == true
+            }
             .sheet(isPresented: $showCardSheet) {
                 if !adjustmentHasInput { KeyedCardSplitSheet(
                     invoiceId: invoiceId,
@@ -1031,7 +1041,13 @@ private struct KeyedCardSplitSheet: View {
         do {
             let prepared = try await KeyedCardChargePreparation.prepare(
                 grossAmount: confirmedQuote.amount,
-                gatewayStatus: { try await PaymentsAPI().gatewayStatus() },
+                gatewayStatus: {
+                    let gateway = try await PaymentsAPI().gatewayStatus()
+                    guard !auth.isLocal || gateway.canKeyIn == true else {
+                        throw APIError(status: 403, message: "Keyed card payments are unavailable at this warehouse.")
+                    }
+                    return gateway
+                },
                 createIntent: { gross in
                     try await PaymentsAPI().cardIntent(invoiceId: invoiceId, grossAmount: gross)
                 },

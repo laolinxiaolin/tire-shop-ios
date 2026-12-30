@@ -591,7 +591,11 @@ struct EmployeeEditorView: View {
 
     @State private var fullName: String
     @State private var employeeNo: String
+    @EnvironmentObject private var i18n: I18nStore
     @State private var userId: String
+    @State private var createLogin = false
+    @State private var savedForLogin: Employee?
+    @State private var showingLogin = false
     @State private var phone: String
     @State private var email: String
     @State private var address: String
@@ -691,6 +695,10 @@ struct EmployeeEditorView: View {
                                          options: users, id: \.id, placeholder: "No login") {
                             "\($0.fullName) (\($0.email))"
                         }
+                        if auth.user?.isAdmin == true, auth.user?.warehouseScope != nil,
+                           userId.isEmpty, employee?.userId == nil, status == "ACTIVE", auth.user?.isDemo != true {
+                            Toggle(i18n.shop("Create a login after saving", "保存后创建登录账号"), isOn: $createLogin)
+                        }
                         Text("The selected user can sign in as this employee.")
                             .font(.caption)
                             .foregroundStyle(Theme.muted)
@@ -728,6 +736,16 @@ struct EmployeeEditorView: View {
                     .disabled(saving || fullName.nilIfBlank == nil)
                 }
             }
+            .sheet(isPresented: $showingLogin, onDismiss: {
+                if let savedForLogin {
+                    onSaved(savedForLogin)
+                    dismiss()
+                }
+            }) {
+                if let savedForLogin {
+                    EmployeeLoginSheet(employee: savedForLogin) { showingLogin = false }
+                }
+            }
             .task {
                 if canSeeUsers && users.isEmpty {
                     await loadUsers()
@@ -760,7 +778,7 @@ struct EmployeeEditorView: View {
                 fullName: cleanName,
                 employeeNo: employeeNo.nilIfBlank,
                 userId: cleanUserId,
-                includeUserId: isEditing || cleanUserId != nil,
+                includeUserId: canSeeUsers && (isEditing || cleanUserId != nil),
                 phone: phone.nilIfBlank,
                 email: email.nilIfBlank,
                 address: address.nilIfBlank,
@@ -783,8 +801,14 @@ struct EmployeeEditorView: View {
             } else {
                 saved = try await EmployeesAPI().create(input)
             }
-            onSaved(saved)
-            dismiss()
+            if createLogin && auth.user?.isAdmin == true && auth.user?.isDemo != true &&
+                cleanUserId == nil && saved.userId == nil && saved.status == "ACTIVE" {
+                savedForLogin = saved
+                showingLogin = true
+            } else {
+                onSaved(saved)
+                dismiss()
+            }
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not save employee."
         }
@@ -839,6 +863,12 @@ struct CommissionPayoutStatusBadge: View {
 /// The draft reserves the lines it selects; nothing posts to accounting until
 /// it is marked paid from the payout document.
 private struct CommissionPayoutSheet: View {
+    @EnvironmentObject private var auth: AuthStore
+    @EnvironmentObject private var i18n: I18nStore
+    @State private var funding: CommissionFundingReview?
+    @State private var fundingError: String?
+    @State private var retry = 0
+    @State private var reviewed: CommissionPayoutCreateInput?
     let employeeId: String
     let onDone: () -> Void
 
@@ -889,8 +919,49 @@ private struct CommissionPayoutSheet: View {
         methods.first { $0.id == methodId }
     }
 
-    private var canCreate: Bool {
-        !creating && !loading && !selectedEntries.isEmpty && !methodId.isEmpty && payoutTotal >= 0
+    private var selection: CommissionPayoutCreateInput? {
+        guard !loading, from <= to, !selectedEntries.isEmpty, selectedMethod != nil, payoutTotal >= 0,
+              payoutTotal.isFinite, auth.user?.isDemo != true, auth.has("employees.commissions.pay") else { return nil }
+        return CommissionPayoutCreateInput(entryIds: selectedEntries.map(\.id), paymentMethodId: methodId,
+            expectedAmount: (payoutTotal * 100).rounded() / 100, from: ShopClock.dayString(from: from),
+            to: ShopClock.dayString(from: to))
+    }
+
+    private var confirmedInput: CommissionPayoutCreateInput? {
+        guard let selection else { return nil }
+        return auth.user?.warehouseScope == nil ? selection : funding?.confirmed(selection)
+    }
+
+    private var accountLabel: String? {
+        if auth.user?.warehouseScope == nil { return selectedMethod?.payoutAccount?.name }
+        guard confirmedInput != nil, let account = funding?.account else { return nil }
+        return account.code + " · " + account.name
+    }
+
+    private struct FundingQuery: Equatable {
+        let selection: CommissionPayoutCreateInput?
+        let retry: Int
+    }
+
+    private var fundingQuery: FundingQuery { .init(selection: selection, retry: retry) }
+
+    @MainActor
+    private func checkFunding(_ query: FundingQuery) async {
+        funding = nil
+        fundingError = nil
+        guard let selection = query.selection, auth.user?.warehouseScope != nil else { return }
+        let session = AppSessionIdentity(auth)
+        do {
+            try await Task.sleep(for: .milliseconds(250))
+            let account = try await EmployeesAPI().payoutFunding(id: employeeId, selection: selection)
+            guard !Task.isCancelled, session.isCurrent(auth), self.selection == selection else { return }
+            guard account.id.nilIfBlank != nil else { throw URLError(.badServerResponse) }
+            funding = CommissionFundingReview(selection: selection, account: account)
+        } catch {
+            if !Task.isCancelled, session.isCurrent(auth), self.selection == selection {
+                fundingError = error.localizedDescription
+            }
+        }
     }
 
     var body: some View {
@@ -987,8 +1058,17 @@ private struct CommissionPayoutSheet: View {
                     } else {
                         FormOptionPicker(title: "Pay out via", selection: $methodId,
                                          options: methods, id: \.id, placeholder: "Choose a method") {
-                            "\($0.name) · \($0.payoutAccount?.name ?? "—")"
+                            $0.name
                         }
+                    }
+
+                    if let accountLabel {
+                        LabeledContent(i18n.shop("Funding account", "付款账户"), value: accountLabel)
+                    } else if let fundingError {
+                        InlineErrorText(message: fundingError)
+                        Button(i18n.t("common.retry")) { retry += 1 }
+                    } else if selection != nil {
+                        ProgressView(i18n.shop("Checking funding account", "正在核对付款账户"))
                     }
 
                     if payoutTotal < 0 && !selectedEntries.isEmpty {
@@ -1000,13 +1080,14 @@ private struct CommissionPayoutSheet: View {
 
                 Section {
                     Button(creating ? "Creating..." : "Create draft payout \(AppFormat.money(payoutTotal))") {
+                        reviewed = confirmedInput
                         createPresented = true
                     }
-                    .disabled(!canCreate)
-                } footer: {
-                    Text("When paid, accounting will credit \(selectedMethod?.payoutAccount?.name ?? "—").")
+                    .disabled(creating || confirmedInput == nil)
                 }
             }
+            .disabled(creating)
+            .interactiveDismissDisabled(creating)
             .navigationTitle("Pay out by period")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1014,6 +1095,7 @@ private struct CommissionPayoutSheet: View {
             }
             .task { await loadMethods() }
             .task(id: PayoutRange(from: from, to: to)) { await loadPreview() }
+            .task(id: fundingQuery) { [fundingQuery] in await checkFunding(fundingQuery) }
             .onChange(of: methodId) { _, _ in
                 // A different funding method is a different request identity.
                 idempotencyKey = nil
@@ -1022,7 +1104,7 @@ private struct CommissionPayoutSheet: View {
                 Button("Cancel", role: .cancel) {}
                 Button("Create draft") { Task { await create() } }
             } message: {
-                Text("Reserve \(selectedEntries.count) commission line\(selectedEntries.count == 1 ? "" : "s") for \(AppFormat.money(payoutTotal)) via \(selectedMethod?.name ?? "the selected method")?")
+                Text("Reserve \(selectedEntries.count) commission line\(selectedEntries.count == 1 ? "" : "s") for \(AppFormat.money(payoutTotal)) via \(selectedMethod?.name ?? "the selected method") (\(accountLabel ?? "—"))?")
             }
         }
     }
@@ -1107,32 +1189,27 @@ private struct CommissionPayoutSheet: View {
 
     @MainActor
     private func create() async {
-        guard canCreate else { return }
+        guard !creating, let input = confirmedInput, input == reviewed else { return }
+        let session = AppSessionIdentity(auth)
         creating = true
+        defer { creating = false }
         errorMessage = nil
         do {
             let key = idempotencyKey ?? UUID().uuidString
             idempotencyKey = key
-            _ = try await EmployeesAPI().createPayout(
-                id: employeeId,
-                body: CommissionPayoutCreateInput(
-                    entryIds: selectedEntries.map(\.id),
-                    paymentMethodId: methodId,
-                    // Rounded the way the server rounds it, so a float tail
-                    // cannot fail the expected-amount check.
-                    expectedAmount: (payoutTotal * 100).rounded() / 100,
-                    from: ShopClock.dayString(from: from),
-                    to: ShopClock.dayString(from: to)
-                ),
-                idempotencyKey: key
-            )
+            _ = try await EmployeesAPI().createPayout(id: employeeId, body: input, idempotencyKey: key)
+            guard session.isCurrent(auth) else { return }
             onDone()
             dismiss()
         } catch {
+            guard session.isCurrent(auth) else { return }
             errorMessage = (error as? LocalizedError)?.errorDescription
                 ?? "Could not create the payout."
+            if let failure = error as? APIError, failure.status == 409 {
+                idempotencyKey = nil
+                retry += 1
+            }
         }
-        creating = false
     }
 }
 

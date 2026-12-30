@@ -71,9 +71,11 @@ struct SaleDetailNativeView: View {
     @State private var quoteCancellationReason = ""
     @State private var actionError: String?
     @State private var showReverseConfirm = false
+    @State private var reviewedInvoiceID: String?
     @State private var voidContext: VoidContext?
     @State private var reverting = false
     @State private var showDeleteConfirm = false
+    @State private var draftForDeletion: Sale?
     @State private var deleting = false
     @State private var confirming = false
     @State private var reloadToken = UUID()
@@ -227,30 +229,33 @@ struct SaleDetailNativeView: View {
                                 Label("Email invoice", systemImage: "envelope")
                             }
 
-                            Button {
-                                payLinkContext = PayLinkContext(invoice: invoice, saleRef: sale.ref)
-                            } label: {
-                                Label("Create / share pay link", systemImage: "link")
+                            if !auth.isLocal {
+                                Button {
+                                    payLinkContext = PayLinkContext(invoice: invoice, saleRef: sale.ref)
+                                } label: {
+                                    Label("Create / share pay link", systemImage: "link")
+                                }
                             }
                         }
 
                         if balance > 0.005 && auth.has("payments.collect") {
-                            NavigationLink(value: AppRoute.tapToPay(
-                                invoiceId: invoice.id,
-                                amount: balance,
-                                saleId: sale.id,
-                                saleRef: sale.ref,
-                                customerName: sale.customer.company ?? sale.customer.name
-                            )) {
-                                VStack(alignment: .leading, spacing: Theme.Space.xs) {
-                                    Label("Tap to Pay on iPhone", systemImage: "wave.3.right.circle")
-                                        .fontWeight(.semibold)
-                                    Text("Accept Apple Pay, contactless cards, and other contactless digital wallets on an eligible iPhone.")
-                                        .font(.caption)
-                                        .foregroundStyle(Theme.muted)
+                            if !auth.isLocal {
+                                NavigationLink(value: AppRoute.tapToPay(
+                                    invoiceId: invoice.id,
+                                    amount: balance,
+                                    saleId: sale.id,
+                                    saleRef: sale.ref,
+                                    customerName: sale.customer.company ?? sale.customer.name
+                                )) {
+                                    VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                                        Label("Tap to Pay on iPhone", systemImage: "wave.3.right.circle")
+                                            .fontWeight(.semibold)
+                                        Text("Accept Apple Pay, contactless cards, and other contactless digital wallets on an eligible iPhone.")
+                                            .font(.caption)
+                                            .foregroundStyle(Theme.muted)
+                                    }
                                 }
                             }
-
                             CounterReaderLink(invoice: invoice.id, reference: sale.ref,
                                               customer: sale.customer.company ?? sale.customer.name)
                             Button {
@@ -263,9 +268,20 @@ struct SaleDetailNativeView: View {
                 }
 
                 Section {
-                    if canSend && (sale.status == "DRAFT" || sale.status == "QUOTE") {
+                    if sale.requiresReturnWorkflow, ["DRAFT", "QUOTE"].contains(sale.status) {
+                        Label(i18n.shop("This sale is linked to a return. Review it in Returns.", "此销售单关联退货，请在退货中复核。"), systemImage: "link")
+                            .foregroundStyle(Theme.muted)
+                        if let linked = sale.replacementForReturn, auth.has("returns.view") {
+                            NavigationLink(i18n.shop("Review return", "复核退货"), value: AppRoute.returnDetail(linked.id))
+                        }
+                    } else if sale.draftRetention == "FET", sale.status == "DRAFT" {
+                        Text(i18n.shop("This draft is retained for federal excise tax records.", "此草稿需保留以备联邦消费税记录。"))
+                            .foregroundStyle(Theme.muted)
+                    }
+                    if canSend, sale.id == id, !sale.requiresReturnWorkflow, sale.invoice == nil,
+                       sale.status == "DRAFT" || sale.status == "QUOTE" {
                         Button {
-                            Task { await confirmAndInvoice() }
+                            Task { await confirmAndInvoice(sale) }
                         } label: {
                             HStack {
                                 Label("Confirm & invoice", systemImage: "checkmark.seal")
@@ -278,8 +294,8 @@ struct SaleDetailNativeView: View {
                         .disabled(confirming)
                     }
 
-                    if canSend {
-                        if sale.status == "DRAFT" {
+                    if canSend, sale.id == id {
+                        if sale.canEditOrdinaryDraft {
                             NavigationLink(value: AppRoute.editSale(sale.id)) {
                                 Text("Edit sale")
                             }
@@ -292,9 +308,10 @@ struct SaleDetailNativeView: View {
                         }
                     }
 
-                    if canSend, sale.id == id, sale.status == "INVOICED", let invoice = sale.invoice,
+                    if canSend, !auth.isLocal, !sale.requiresReturnWorkflow, sale.id == id, sale.status == "INVOICED", let invoice = sale.invoice,
                        Double(invoice.paidTotal) == 0, auth.user?.isDemo != true {
                         Button(role: .destructive) {
+                            reviewedInvoiceID = invoice.id
                             showReverseConfirm = true
                         } label: {
                             HStack {
@@ -308,8 +325,9 @@ struct SaleDetailNativeView: View {
                         .disabled(reverting)
                     }
 
-                    if canSend && sale.status == "DRAFT" {
+                    if canSend, sale.id == id, sale.canDeleteOrdinaryDraft {
                         Button(role: .destructive) {
+                            draftForDeletion = sale
                             showDeleteConfirm = true
                         } label: {
                             HStack {
@@ -509,7 +527,8 @@ struct SaleDetailNativeView: View {
                         pdfPreview = PreviewFile(url: url)
                     }
                     return
-                case .promote: _ = try await api.promoteToQuote(id: sale.id)
+                case .promote:
+                    _ = try await api.promoteToQuote(id: sale.id, expectedUpdatedAt: auth.user?.warehouseScope == nil ? nil : sale.updatedAt)
                 case .revert: _ = try await api.revertQuoteToDraft(id: sale.id)
                 case .cancel: _ = try await api.cancelQuote(id: sale.id, reason: reason)
                 case .email: return
@@ -529,46 +548,65 @@ struct SaleDetailNativeView: View {
 
     @MainActor
     private func deleteDraft() async {
-        guard !deleting, !confirming, quoteAction == nil else { return }
+        guard !deleting, !confirming, quoteAction == nil, canSend, let draft = draftForDeletion,
+              draft.id == id, draft.canDeleteOrdinaryDraft else { return }
+        let session = AppSessionIdentity(auth)
         deleting = true
+        defer { deleting = false; draftForDeletion = nil }
         actionError = nil
         do {
+            let fresh: Sale = try await APIClient.shared.request("/sales", pathSegments: [id], cachePolicy: .reloadIgnoringLocalCacheData)
+            guard session.isCurrent(auth), canSend, !Task.isCancelled else { return }
+            guard fresh == draft, fresh.canDeleteOrdinaryDraft else {
+                actionError = i18n.shop("The draft changed. Review it before deletion.", "草稿已变更，请复核后再删除。")
+                reloadToken = UUID()
+                return
+            }
             _ = try await SalesAPI().deleteDraft(id: id)
+            guard session.isCurrent(auth) else { return }
             BrowsingRecords.changed(.sale, id: id, deleted: true)
             dismiss()
         } catch {
             actionError = (error as? LocalizedError)?.errorDescription ?? "The draft could not be deleted."
         }
-        deleting = false
     }
 
     @MainActor
     private func reverseToDraft() async {
+        guard !reverting, !auth.isLocal, canSend, let invoice = reviewedInvoiceID?.nilIfBlank else { return }
+        let session = AppSessionIdentity(auth)
         reverting = true
+        defer { reverting = false; reviewedInvoiceID = nil }
         actionError = nil
         do {
-            _ = try await SalesAPI().reverseToDraft(id: id)
+            let payments = try await PaymentsAPI().invoicePayments(invoiceId: invoice)
+            guard session.isCurrent(auth), !Task.isCancelled else { return }
+            guard payments.isEmpty else { throw APIError(status: 409, message: "Review this invoice’s payment history first.") }
+            _ = try await SalesAPI().reverseToDraft(id: id, expectedInvoiceId: auth.user?.warehouseScope == nil ? nil : invoice)
+            guard session.isCurrent(auth) else { return }
             reloadToken = UUID()
             BrowsingRecords.changed(.sale, id: id)
         } catch {
             actionError = (error as? LocalizedError)?.errorDescription ?? "The sale could not be returned to draft."
         }
-        reverting = false
     }
 
     @MainActor
-    private func confirmAndInvoice() async {
-        guard !deleting, !confirming, quoteAction == nil else { return }
+    private func confirmAndInvoice(_ sale: Sale) async {
+        guard !deleting, !confirming, quoteAction == nil, canSend, sale.id == id,
+              !sale.requiresReturnWorkflow, sale.invoice == nil, ["DRAFT", "QUOTE"].contains(sale.status) else { return }
+        let session = AppSessionIdentity(auth)
         confirming = true
+        defer { confirming = false }
         actionError = nil
         do {
-            _ = try await SalesAPI().confirm(id: id)
+            _ = try await SalesAPI().confirm(id: id, expectedUpdatedAt: auth.user?.warehouseScope == nil ? nil : sale.updatedAt)
+            guard session.isCurrent(auth) else { return }
             reloadToken = UUID()
             BrowsingRecords.changed(.sale, id: id)
         } catch {
             actionError = (error as? LocalizedError)?.errorDescription ?? "The draft could not be confirmed and invoiced."
         }
-        confirming = false
     }
 
     @MainActor
@@ -2260,8 +2298,8 @@ struct ContainerDetailNativeView: View {
         guard let index = lines.firstIndex(where: { $0.id == lineId }) else { return }
         lines[index].skuId = sku.id
         lines[index].skuLabel = "\(sku.sku) - \(sku.brand) \(sku.model) \(sku.size)"
-        if (Double(lines[index].unitCost) ?? 0) <= 0 {
-            lines[index].unitCost = sku.priceCost
+        if (Double(lines[index].unitCost) ?? 0) <= 0, let price = sku.priceCost {
+            lines[index].unitCost = price
         }
     }
 
@@ -3611,7 +3649,12 @@ struct NewCustomerNativeView: View {
 
     private var canManagePriceLevel: Bool { auth.has("customers.priceLevel.manage") }
 
-    private var canAssign: Bool { auth.has("employees.view") }
+    private var canAssign: Bool {
+        guard auth.has("customers.manage") else { return false }
+        if auth.user?.warehouseScope == nil { return auth.has("employees.view") }
+        guard auth.has("customers.viewAll") else { return false }
+        return auth.isLocal ? auth.has("users.manageLocal") && auth.user?.isDemo != true : auth.has("employees.view")
+    }
     private var lookup: CustomerDuplicateQuery {
         CustomerDuplicateQuery(name: name, phone: phone, taxId: taxExempt ? taxExemptNumber : nil)
     }
@@ -3671,12 +3714,14 @@ struct NewCustomerNativeView: View {
                 Text(i18n.t("customers.priceLevelPending"))
             }
 
-            Section(i18n.shop("Tax", "税务")) {
-                Toggle(i18n.shop("Tax exempt", "免税"), isOn: $taxExempt)
-                if taxExempt {
-                    TextField(i18n.shop("Tax exemption number", "免税证号"), text: $taxExemptNumber)
-                    TextField(i18n.shop("Expires YYYY-MM-DD", "有效期 YYYY-MM-DD"), text: $taxExpiration)
-                        .keyboardType(.numbersAndPunctuation)
+            if !auth.isLocal {
+                Section(i18n.shop("Tax", "税务")) {
+                    Toggle(i18n.shop("Tax exempt", "免税"), isOn: $taxExempt)
+                    if taxExempt {
+                        TextField(i18n.shop("Tax exemption number", "免税证号"), text: $taxExemptNumber)
+                        TextField(i18n.shop("Expires YYYY-MM-DD", "有效期 YYYY-MM-DD"), text: $taxExpiration)
+                            .keyboardType(.numbersAndPunctuation)
+                    }
                 }
             }
 
@@ -3711,9 +3756,9 @@ struct NewCustomerNativeView: View {
             return
         }
         do {
-            let page = try await EmployeesAPI().list(status: "ACTIVE", pageSize: 1000)
+            let options = try await CustomersAPI().availableSalespeople(legacy: auth.user?.warehouseScope == nil)
             guard !Task.isCancelled, canAssign else { return }
-            staff = page.items.map { CustomerSalesperson(id: $0.id, fullName: $0.fullName, status: $0.status) }
+            staff = options
             staffError = nil
         } catch {
             if !Task.isCancelled { staffError = error.localizedDescription }
@@ -3761,11 +3806,12 @@ struct NewCustomerNativeView: View {
                 city: city.nilIfBlank,
                 postalCode: postalCode.nilIfBlank,
                 notes: notes.nilIfBlank,
-                taxExempt: taxExempt,
-                taxExemptNumber: taxExempt ? taxExemptNumber.nilIfBlank : nil,
+                taxExempt: auth.isLocal ? nil : taxExempt,
+                taxExemptNumber: !auth.isLocal && taxExempt ? taxExemptNumber.nilIfBlank : nil,
                 priceLevel: canManagePriceLevel ? priceLevel : .retail,
-                taxExemptExpiresAt: taxExempt ? try CalendarDateInput.serverValue(taxExpiration, label: i18n.shop("Expiration", "有效期")) : nil,
-                salespersonId: canAssign ? salespersonId.nilIfBlank : nil
+                taxExemptExpiresAt: !auth.isLocal && taxExempt ? try CalendarDateInput.serverValue(taxExpiration, label: i18n.shop("Expiration", "有效期")) : nil,
+                salespersonId: canAssign ? salespersonId.nilIfBlank : nil,
+                expectedWarehouse: auth.user?.warehouseScope == nil ? nil : (auth.localWarehouseCode ?? "")
             ))
             BrowsingRecords.changed(.customer, id: created.id)
             dismiss()
@@ -3785,7 +3831,8 @@ struct NewInventoryCountNativeView: View {
 
     @State private var category = ""
     @State private var position = ""
-    @State private var location = "MAIN"
+    @State private var location = ""
+    @State private var loading = false
     @State private var warehouses: [Warehouse] = []
     @State private var notes = ""
     @State private var saving = false
@@ -3808,9 +3855,13 @@ struct NewInventoryCountNativeView: View {
                 Picker(i18n.plan("Position", "轮位"), selection: $position) {
                     ForEach(TireFilterOptions.positions) { Text(i18n.t($0.labelKey)).tag($0.value) }
                 }
-                if warehouses.isEmpty {
-                    TextField("Warehouse", text: $location)
-                        .textInputAutocapitalization(.characters)
+                if loading {
+                    ProgressView()
+                } else if warehouses.isEmpty {
+                    Text(i18n.t("stockAdjust.noWarehouses"))
+                    Button(i18n.t("common.retry")) { Task { await loadWarehouses() } }
+                } else if auth.isLocal {
+                    LabeledContent(i18n.t("inventory.warehouse"), value: location)
                 } else {
                     FormOptionPicker(title: "Warehouse", selection: $location, options: warehouses, id: \.code) {
                         "\($0.code) — \($0.name)"
@@ -3830,7 +3881,7 @@ struct NewInventoryCountNativeView: View {
                 Button(saving ? "Creating..." : "Create count") {
                     Task { await save() }
                 }
-                .disabled(saving || uncertain || location.nilIfBlank == nil || !auth.has("inventory.count.manage") || auth.user?.isDemo == true)
+                .disabled(saving || uncertain || !warehouses.contains(where: { $0.code == location }) || !auth.has("inventory.count.manage") || auth.user?.isDemo == true)
             }
         }
         .disabled(saving)
@@ -3840,17 +3891,27 @@ struct NewInventoryCountNativeView: View {
 
     @MainActor
     private func loadWarehouses() async {
-        guard warehouses.isEmpty else { return }
-        guard let loaded = try? await WarehousesAPI().list(activeOnly: true) else { return }
-        warehouses = loaded
-        if !loaded.contains(where: { $0.code == location }) {
-            location = loaded.first(where: \.isDefault)?.code ?? loaded.first?.code ?? location
+        guard warehouses.isEmpty, !loading else { return }
+        let session = AppSessionIdentity(auth)
+        loading = true
+        defer { loading = false }
+        do {
+            let loaded = try await WarehousesAPI().list(activeOnly: true)
+            guard session.isCurrent(auth), !Task.isCancelled else { return }
+            warehouses = loaded.filter { !auth.isLocal || $0.code == auth.localWarehouseCode }
+            let home = auth.localWarehouseCode ?? auth.user?.homeWarehouse
+            location = warehouses.first { $0.code == home }?.code ?? warehouses.first(where: \.isDefault)?.code
+                ?? warehouses.first?.code ?? ""
+            errorMessage = nil
+        } catch {
+            if session.isCurrent(auth), !Task.isCancelled { errorMessage = error.localizedDescription }
         }
     }
 
     @MainActor
     private func save() async {
-        guard !saving, !uncertain, location.nilIfBlank != nil, auth.has("inventory.count.manage"),
+        guard !saving, !uncertain, warehouses.contains(where: { $0.code == location }),
+              !auth.isLocal || auth.localWarehouseCode == location, auth.has("inventory.count.manage"),
               auth.user?.isDemo != true else { return }
         let session = AppSessionIdentity(auth)
         saving = true

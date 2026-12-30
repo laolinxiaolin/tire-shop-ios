@@ -54,12 +54,12 @@ enum WorkbookExport: Equatable {
     func isAllowed(_ auth: AuthStore) -> Bool {
         guard auth.user != nil, auth.user?.isDemo != true else { return false }
         switch self {
-        case .records(.customers, _): return auth.has("customers.view")
+        case .records(.customers, _): return auth.has("customers.view") && auth.canExportRecords
         case .records: return auth.has("purchasing.view")
-        case .receivables: return auth.has("receivables.view")
+        case .receivables: return auth.has("receivables.view") && auth.canExportRecords
         case .payables: return auth.has("payables.view")
-        case .trialBalance, .cashBalances: return auth.has("accounting.view")
-        case .eod: return DestinationRegistry.isVisible("eod", auth: auth)
+        case .trialBalance, .cashBalances: return auth.has("accounting.view") && auth.canExportLedger
+        case .eod: return DestinationRegistry.isVisible("eod", auth: auth) && auth.canExportLedger
         case .commissions: return DestinationRegistry.isVisible("commissions", auth: auth)
         }
     }
@@ -198,6 +198,7 @@ private struct RecordExportSheet: View {
 }
 
 private struct WorkbookExportModifier: ViewModifier {
+    @Environment(\.ledgerFilter) private var ledger
     @EnvironmentObject private var auth: AuthStore
     @EnvironmentObject private var i18n: I18nStore
     let report: WorkbookExport
@@ -257,7 +258,7 @@ private struct WorkbookExportModifier: ViewModifier {
     @MainActor
     private func download(_ id: UUID) async {
         defer { if request == id { request = nil } }
-        guard let path = report.path, enabled, report.isAllowed(auth), request == id else { return }
+        guard let path = ledger.exportPath(report), enabled, report.isAllowed(auth), request == id else { return }
         let session = AppSessionIdentity(auth)
         do {
             let url = try await APIClient.shared.download(path, fileName: report.filename, preserveFileName: true)

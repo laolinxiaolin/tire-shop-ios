@@ -3,6 +3,37 @@ import XCTest
 
 @MainActor
 final class WebParityTests: XCTestCase {
+    func testSalesTaxUsesStoredScalesAndPreservesOriginalTaxOnReturns() throws {
+        let cases: [(Double, Double, Double)] = [
+            (15, 0.089, 1.34), (105, 0.089, 9.35), (135, 0.089, 12.02),
+            (1.15, 0.10, 0.12), (9_999_990_015, 0.089, 889_999_111.34),
+            (20, 0.089249, 1.78), (20, 0.08925, 1.79)
+        ]
+        for (subtotal, rate, expected) in cases {
+            XCTAssertEqual(SaleTaxMath.quoteTax(subtotal: subtotal, rate: rate), expected)
+        }
+        let quote = QuoteStore()
+        quote.setCustomer(buyer("tax"))
+        quote.addLine(itemType: "SKU", itemId: "tire", description: "Tire", qty: 1, unitPrice: 15)
+        quote.setTaxRate(8.9, isAdmin: true)
+        XCTAssertEqual(quote.taxAmount, 1.34)
+        quote.roundTotal(to: 16.34)
+        XCTAssertEqual(quote.total, 16.34)
+
+        let data = """
+        {"saleId":"a","saleStatus":"PAID","taxRate":0.089,"lines":[],"remainingDeliveryFee":15,
+         "taxBasis":{"subtotal":30,"taxAmount":2.67,"refundedSubtotal":15,"refundedTax":1.34}}
+        """
+        var sale = try JSONDecoder().decode(Returnable.self, from: Data(data.utf8))
+        var options = ReturnOptions()
+        options.delivery = "15"
+        XCTAssertEqual(options.estimate(for: sale, quantities: [:])?.tax, Decimal(string: "1.33"))
+        sale.taxBasis = .init(subtotal: 15, taxAmount: 1.35, refundedSubtotal: 0, refundedTax: 0)
+        XCTAssertEqual(options.estimate(for: sale, quantities: [:])?.tax, Decimal(string: "1.35"))
+        sale.taxBasis = nil
+        XCTAssertEqual(options.estimate(for: sale, quantities: [:])?.tax, Decimal(string: "1.34"))
+    }
+
     private func json(_ input: some Encodable) throws -> [String: Any] {
         try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(input)) as? [String: Any])
     }
@@ -303,7 +334,7 @@ extension WebParityTests {
         XCTAssertEqual(claim.restockingFee, 0)
         XCTAssertEqual(claim.refundMethod, "STORE_CREDIT")
         XCTAssertNil(claim.paymentMethodId)
-        XCTAssertEqual(claim.replacementLines?.first?.unitPrice, 91.25)
+        XCTAssertNil(claim.replacementLines?.first?.unitPrice)
         XCTAssertEqual(claim.supplierId, "warehouse")
         draft.type = "EXCHANGE"
         XCTAssertNil(input()?.supplierId)

@@ -18,6 +18,54 @@ final class SalesReportingTests: XCTestCase {
         XCTAssertNil(snapshot.data(for: .init(from: end, to: start, timeZone: zone)))
     }
 
+    func testBestSellersLocalScopeOverridesDashboardAndOtherWarehousePins() {
+        let access = BestSellerAccess(local: true, warehouseCode: "SAV", canViewCost: true, exportGranted: true)
+        XCTAssertEqual(access.location(nil), "SAV")
+        XCTAssertEqual(access.location(""), "SAV")
+        XCTAssertEqual(access.location("MAIN"), "SAV")
+        XCTAssertTrue(access.canExport)
+        let missing = BestSellerAccess(local: true, warehouseCode: " ", canViewCost: true, exportGranted: true)
+        XCTAssertFalse(missing.ready)
+        XCTAssertFalse(missing.canExport)
+        let all = BestSellerAccess(local: false, warehouseCode: nil, canViewCost: true, exportGranted: true)
+        XCTAssertNil(all.location(nil))
+        XCTAssertEqual(all.location("MAIN"), "MAIN")
+    }
+
+    func testBestSellerCostSortsAndExportsRequirePermission() {
+        let hidden = BestSellerAccess(local: false, warehouseCode: nil, canViewCost: false, exportGranted: true)
+        XCTAssertFalse(hidden.allowsSort("grossProfit"))
+        XCTAssertFalse(hidden.allowsSort("margin"))
+        XCTAssertTrue(hidden.allowsSort("revenue"))
+        XCTAssertTrue(hidden.allowsSort("qty"))
+        XCTAssertFalse(hidden.canExport)
+        let visible = BestSellerAccess(local: false, warehouseCode: nil, canViewCost: true, exportGranted: false)
+        XCTAssertTrue(visible.allowsSort("grossProfit"))
+        XCTAssertTrue(visible.allowsSort("margin"))
+        XCTAssertFalse(visible.canExport)
+    }
+
+    func testBestSellerReportDecodesWithheldCostAndInvalidatesOnPermissionChange() throws {
+        let data = Data(#"""
+        {"items":[{"id":"a","sku":"sku","brand":"Brand","model":"M","size":"S","category":"A","position":"",
+          "qty":2,"saleCount":1,"revenue":"40.00","onHand":4}],
+         "total":1,"page":1,"pageSize":1000,"summary":{"skuCount":1,"qty":2,"saleCount":1,"revenue":"40.00","grossProfit":null},
+         "period":{"months":3,"from":"2026-10-01","to":"2026-12-01","timezone":"America/New_York"},
+         "warehouse":{"code":"SAV","name":"Savannah"}}
+        """#.utf8)
+        let result = try JSONDecoder().decode(BestSellersResponse.self, from: data)
+        XCTAssertEqual(result.items.first?.revenue, "40.00")
+        XCTAssertNil(result.items.first?.grossProfit)
+        XCTAssertNil(result.items.first?.margin)
+        XCTAssertNil(result.summary.grossProfit)
+        var key = BestSellerRequestKey(months: 3, from: nil, to: nil, location: "SAV", sortBy: "qty", sortOrder: "desc")
+        key.access = .init(local: true, warehouseCode: "SAV", canViewCost: false, exportGranted: false)
+        let snapshot = BestSellerSnapshot(request: key, response: result)
+        XCTAssertEqual(snapshot.data(for: key), result)
+        key.access = .init(local: true, warehouseCode: "SAV", canViewCost: true, exportGranted: false)
+        XCTAssertNil(snapshot.data(for: key))
+    }
+
     func testBestSellerResultsOnlyMatchTheSelectedPeriodWarehouseAndSort() {
         func request(months: Int = 3, location: String? = "MAIN", sort: String = "qty") -> BestSellerRequestKey {
             BestSellerRequestKey(months: months, from: nil, to: nil, location: location, sortBy: sort, sortOrder: "desc")

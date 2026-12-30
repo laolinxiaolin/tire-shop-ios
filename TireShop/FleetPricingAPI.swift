@@ -7,7 +7,7 @@ struct FleetPricingAPI {
         try await client.request("/pricing/policy", cachePolicy: .reloadIgnoringLocalCacheData)
     }
 
-    func preview(customerId: String, skuIds: [String]) async throws -> [FleetPricePreview] {
+    func preview(customerId: String, skuIds: [String], draftId: String? = nil, location: String? = nil) async throws -> [FleetPricePreview] {
         // One result per product is enough even when several draft lines use it.
         // Preserve order while keeping each request within the server's limit.
         var seen = Set<String>()
@@ -19,7 +19,8 @@ struct FleetPricingAPI {
             let prices: [FleetPricePreview] = try await client.request(
                 "/pricing/quote-preview",
                 method: "POST",
-                body: PreviewInput(customerId: customerId, skuIds: batch)
+                body: PreviewInput(customerId: customerId, skuIds: batch, draftId: draftId,
+                                   location: draftId == nil ? nil : location)
             )
             results.append(contentsOf: prices)
         }
@@ -29,5 +30,7 @@ struct FleetPricingAPI {
     private struct PreviewInput: Encodable {
         let customerId: String
         let skuIds: [String]
+        let draftId: String?
+        let location: String?
     }
 }

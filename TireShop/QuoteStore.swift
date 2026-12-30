@@ -1,6 +1,39 @@
 import Foundation
 import SwiftUI
 
+/// Sales persist a subtotal in cents and a tax rate in millionths. Keep the
+/// product in Decimal so large amounts and exact half cents round consistently.
+enum SaleTaxMath {
+    private static func rounded(_ amount: Decimal, scale: Int) -> Decimal {
+        var input = amount
+        var result = Decimal.zero
+        NSDecimalRound(&result, &input, scale, .plain)
+        return result
+    }
+
+    static func amount(subtotal: Decimal, rate: Decimal) -> Decimal {
+        rounded(rounded(subtotal, scale: 2) * rounded(rate, scale: 6), scale: 2)
+    }
+
+    static func quoteTax(subtotal: Double, rate: Double) -> Double {
+        guard subtotal.isFinite, rate.isFinite else { return .nan }
+        let cents = Decimal((subtotal * 100).rounded())
+        let millionths = Decimal((rate * 1_000_000).rounded())
+        let tax = rounded(cents * millionths / 1_000_000, scale: 0)
+        return NSDecimalNumber(decimal: tax).doubleValue / 100
+    }
+
+    static func refund(subtotal: Decimal, rate: Decimal, basis: Returnable.TaxBasis?) -> Decimal {
+        guard subtotal > 0 else { return 0 }
+        guard let basis else { return amount(subtotal: subtotal, rate: rate) }
+        let cumulative = rounded(basis.refundedSubtotal + subtotal, scale: 2)
+        // The last refund settles the invoice's actual tax, including overrides.
+        let target = cumulative >= basis.subtotal ? basis.taxAmount
+            : min(basis.taxAmount, amount(subtotal: cumulative, rate: rate))
+        return max(0, rounded(target - basis.refundedTax, scale: 2))
+    }
+}
+
 /// The API stores a six-decimal fraction: four decimal places in a percentage.
 enum SaleTaxPercentage {
     static func isValid(_ percent: Double) -> Bool {
@@ -156,7 +189,7 @@ final class QuoteStore: ObservableObject {
     private var taxRateIsExplicit = false
     private let taxRateLoader: TaxRateLoader?
     private let pricingPolicyLoader: PricingPolicyLoader
-    private let pricingPreviewLoader: PricingPreviewLoader
+    private let pricingPreviewLoader: PricingPreviewLoader?
     private var pricingContextGeneration = 0
     private var pricingPolicyRequestId = UUID()
     private var pricingPolicyTask: Task<FleetPricingPolicy, Error>?
@@ -204,6 +237,7 @@ final class QuoteStore: ObservableObject {
     @Published var taxLookupMessage: String?
     @Published var taxResolutionId: String?
     @Published var editingSaleId: String?
+    var reviewedSaleRevision: String?
     @Published var pendingConfirmationSaleId: String?
     @Published var pendingCreationIdempotencyKey: String?
     @Published var pendingCreationInput: SaleUpsertInput?
@@ -234,9 +268,7 @@ final class QuoteStore: ObservableObject {
     }
 
     init(taxRateLoader: TaxRateLoader? = nil, pricingPolicyLoader: @escaping PricingPolicyLoader = { try await FleetPricingAPI().policy() },
-       pricingPreviewLoader: @escaping PricingPreviewLoader = { customerId, skuIds in
-        try await FleetPricingAPI().preview(customerId: customerId, skuIds: skuIds)
-    }) {
+         pricingPreviewLoader: PricingPreviewLoader? = nil) {
         self.taxRateLoader = taxRateLoader
         self.pricingPolicyLoader = pricingPolicyLoader
         self.pricingPreviewLoader = pricingPreviewLoader
@@ -251,7 +283,7 @@ final class QuoteStore: ObservableObject {
         if let taxOverride {
             return taxOverride
         }
-        return (subtotal * (effectiveTaxRate / 100) * 100).rounded() / 100
+        return SaleTaxMath.quoteTax(subtotal: subtotal, rate: effectiveTaxRate / 100)
     }
 
     var effectiveTaxRate: Double {
@@ -316,6 +348,12 @@ final class QuoteStore: ObservableObject {
         }
     }
 
+    private func previewPrices(_ customerID: String, _ ids: [String]) async throws -> [FleetPricePreview] {
+        if let pricingPreviewLoader { return try await pricingPreviewLoader(customerID, ids) }
+        return try await FleetPricingAPI().preview(customerId: customerID, skuIds: ids,
+                                                    draftId: editingSaleId, location: location.nilIfBlank)
+    }
+
     func addSku(_ sku: TireSku, qty: Int = 1, overridePrice: Double? = nil) async throws {
         let generation = pricingContextGeneration
         let requestedCustomer = customer?.id
@@ -336,7 +374,7 @@ final class QuoteStore: ObservableObject {
             return
         }
         guard let requestedCustomer else { throw QuotePricingError.pickCustomer }
-        let resolved = try await pricingPreviewLoader(requestedCustomer, [sku.id])
+        let resolved = try await previewPrices(requestedCustomer, [sku.id])
         try Task.checkCancellation()
         guard generation == pricingContextGeneration, customer?.id == requestedCustomer,
               location == requestedLocation else { throw CancellationError() }
@@ -397,7 +435,7 @@ final class QuoteStore: ObservableObject {
     private func pricingProposal(for next: QuoteCustomer, originalCustomerId: String?,
                                  originals: [QuoteLine], generation: Int) async throws -> QuotePricingProposal {
         let ids = Array(Set(originals.filter { $0.itemType == "SKU" }.map(\.itemId))).sorted()
-        let resolved = try await pricingPreviewLoader(next.id, ids)
+        let resolved = try await previewPrices(next.id, ids)
         try Task.checkCancellation()
         guard generation == pricingContextGeneration, customer?.id == originalCustomerId,
               lines == originals else { throw QuotePricingError.staleReview }
@@ -483,13 +521,16 @@ final class QuoteStore: ObservableObject {
     }
 
     func restoreDefaultTaxRate() async {
+        let requested = generation
         do {
             let general = try await SettingsAPI().general()
+            guard isCurrent(requested), !Task.isCancelled else { return }
             defaultTaxPct = SaleTaxPercentage.fromFraction(general.defaultTaxRate)
             if customer == nil && editingSaleId == nil && lines.isEmpty && !taxRateIsExplicit {
                 taxRate = defaultTaxPct
             }
         } catch {
+            guard isCurrent(requested), !Task.isCancelled else { return }
             defaultTaxPct = fallbackTaxPct
         }
     }
@@ -538,6 +579,7 @@ final class QuoteStore: ObservableObject {
 
     func setLocation(_ code: String) {
         guard location != code else { return }
+        pricingContextGeneration += 1
         location = code
         guard fulfillment == .pickup || overrideTaxRate || manualFreight else { return }
         shipment.reason = ""
@@ -778,6 +820,7 @@ final class QuoteStore: ObservableObject {
         taxLookupMessage = nil
         taxResolutionId = sale.taxResolutionId
         editingSaleId = sale.id
+        reviewedSaleRevision = sale.updatedAt
         pendingConfirmationSaleId = nil
         pendingCreationIdempotencyKey = nil
         pendingCreationInput = nil
@@ -824,6 +867,7 @@ final class QuoteStore: ObservableObject {
         taxLookupMessage = nil
         taxResolutionId = nil
         editingSaleId = nil
+        reviewedSaleRevision = nil
         pendingConfirmationSaleId = nil
         pendingCreationIdempotencyKey = nil
         pendingCreationInput = nil
@@ -832,7 +876,7 @@ final class QuoteStore: ObservableObject {
         shipment = SaleShipment()
     }
 
-    func saleInput() throws -> SaleUpsertInput {
+    func saleInput(includeRevision: Bool = false) throws -> SaleUpsertInput {
         if let issue = shipment.validation(for: fulfillment, requireAddress: false) {
             throw APIError(status: 400, message: issue)
         }
@@ -897,6 +941,9 @@ final class QuoteStore: ObservableObject {
             input.estimatedDeliveryAt = shipment.estimatedDay.nilIfBlank
             input.manualTaxRateReason = manualFreight ? shipment.reason.nilIfBlank : nil
         }
+        if includeRevision && (editingSaleId != nil || pendingConfirmationSaleId != nil) {
+            input.expectedUpdatedAt = reviewedSaleRevision
+        }
         return input
     }
 
@@ -919,7 +966,7 @@ final class QuoteStore: ObservableObject {
         if taxRate > 0 {
             for delta in [0.0, -0.01, 0.01, -0.02, 0.02] {
                 let subtotal = roundMoney(guess + delta)
-                if roundMoney(subtotal + roundMoney(subtotal * taxRate)) == target {
+                if roundMoney(subtotal + SaleTaxMath.quoteTax(subtotal: subtotal, rate: taxRate)) == target {
                     targetSubtotal = subtotal
                     break
                 }

@@ -13,6 +13,8 @@ const destinations = {
   'accounting/fet/sources': 'fetSources',
   'accounting/monthly-sales': 'monthlySales',
   'accounting/periods': 'accountingPeriods',
+  'accounting/payment-accounts': 'paymentAccounts',
+  'accounting/warehouse-accounts': 'warehouseAccounts',
   'accounting/stripe-clearing': 'stripeClearing',
   'accounting/warehouse-performance': 'warehousePerformance',
   activity: 'activity',

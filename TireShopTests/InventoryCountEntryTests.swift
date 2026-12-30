@@ -2,6 +2,45 @@ import XCTest
 @testable import TireShop
 
 final class InventoryCountEntryTests: XCTestCase {
+    func testVersionedRecountRequiresLiveBookTokenAndServerAcknowledgement() throws {
+        let json = """
+        {"id":"count","location":"MAIN","createdAt":"2026-01-10","status":"OPEN",
+         "sheetRevision":3,"pendingApproval":false,"costVariance":null,
+         "lines":[{"id":"A","countId":"count","skuId":"sku","expectedQty":10,"unitCost":null,
+         "entryVersion":3,"bookRevision":null,"needsRecount":true,"recountRevision":91,
+         "countExpr":"11","countedQty":11,
+         "sku":{"id":"sku","sku":"T","brand":"West","model":"U","size":"20","category":"TIRE","position":"ALL"}}]}
+        """
+        func decode(_ text: String) throws -> InventoryCountDetail {
+            try JSONDecoder().decode(InventoryCountDetail.self, from: Data(text.utf8))
+        }
+        let detail = try decode(json)
+        let line = try XCTUnwrap(detail.lines.first)
+        XCTAssertFalse(detail.canPost)
+        XCTAssertEqual(detail.reviewedRevision, 3)
+        XCTAssertNil(InventoryCountProgress(lines: detail.lines, edits: [:]).cost)
+        XCTAssertNil(InventoryCountExpression("11", line: line))
+        XCTAssertNil(InventoryCountExpression("", line: line, recount: true))
+        let recount = try XCTUnwrap(InventoryCountExpression("11", line: line, recount: true))
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(recount)) as? [String: Any])
+        XCTAssertTrue(payload["bookRevision"] is NSNull)
+        XCTAssertEqual(payload["entryVersion"] as? Int, 3)
+        XCTAssertEqual(payload["recountRevision"] as? Int, 91)
+        let saved = InventoryCountSaveResult(id: "A", countId: "count", countExpr: "11", countedQty: 11, entryVersion: 4, bookRevision: 91)
+        XCTAssertTrue(saved.accepts(recount, count: "count", line: "A"))
+        XCTAssertFalse(saved.accepts(recount, count: "other", line: "A"))
+        let next = json.replacingOccurrences(of: #""sheetRevision":3"#, with: #""sheetRevision":4"#)
+        XCTAssertThrowsError(try decode(next))
+        var fresh = try decode(next.replacingOccurrences(of: #""entryVersion":3"#, with: #""entryVersion":4"#)
+            .replacingOccurrences(of: #""bookRevision":null"#, with: #""bookRevision":91"#)
+            .replacingOccurrences(of: #""needsRecount":true"#, with: #""needsRecount":false"#))
+        XCTAssertTrue(fresh.matches(detail, edits: ["A": "11"], requireSaved: true, recount: "A"))
+        XCTAssertFalse(fresh.matches(detail, edits: ["A": "11"], requireSaved: true))
+        XCTAssertTrue(fresh.canPost)
+        fresh.pendingApproval = true
+        XCTAssertFalse(fresh.canPost)
+    }
+
     func testExpressionsMatchWholeNumberAdditionAndEnforceQuantityLimit() throws {
         XCTAssertEqual(InventoryCountExpression(" 40 + 50 + 10 + 8 ")?.quantity, 108)
         XCTAssertEqual(InventoryCountExpression("0")?.quantity, 0)

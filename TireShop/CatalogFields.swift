@@ -9,6 +9,8 @@ enum CatalogField: String, TableField, CaseIterable {
                                      .priceCost, .priceRetail, .priceWholesale, .priceFleet, .stock]
     static let management = allCases.filter { $0 != .stock }
 
+    var requiresCostAccess: Bool { self == .priceCost || self == .notes }
+
     @MainActor func title(_ i18n: I18nStore) -> String {
         switch self {
         case .sku: return "SKU"
@@ -57,7 +59,7 @@ enum CatalogField: String, TableField, CaseIterable {
         case .maxLoad: return item.maxLoadSingleLb?.formatted()
         case .weight: return item.weightLb
         case .plyRating: return item.plyRating
-        case .priceCost: return AppFormat.money(item.priceCost)
+        case .priceCost: return InventoryValuation.unit(item.unitCost(at: location))
         case .priceRetail: return AppFormat.money(item.priceRetail)
         case .priceWholesale: return item.priceWholesale.map(AppFormat.money)
         case .priceFleet: return item.priceFleet.map(AppFormat.money)

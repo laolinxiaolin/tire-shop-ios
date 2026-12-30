@@ -2,6 +2,23 @@ import XCTest
 @testable import TireShop
 
 final class InventoryAvailabilityTests: XCTestCase {
+    func testWarehouseValuationRoundsEachBookRowAndNeverSubstitutesCatalogCost() throws {
+        var first = stock("ONE", onHand: 1, reserved: 0)
+        var last = stock("TWO", onHand: 1, reserved: 1)
+        first["unitCost"] = "1.0050"
+        last["unitCost"] = "2.0050"
+        let tire = try sku("a", inventory: [first, last])
+        XCTAssertEqual(InventoryTotals.subtotal([tire], location: "ONE").costValue, 1.01)
+        XCTAssertEqual(InventoryTotals.subtotal([tire], location: nil).costValue, 3.02)
+        XCTAssertEqual(InventoryValuation.variance(before: 1, after: 2, unitCost: "0.0050"), 0)
+        XCTAssertNil(tire.unitCost(at: "THREE"))
+        last["unitCost"] = NSNull()
+        let hidden = try sku("a", inventory: [first, last])
+        XCTAssertNil(hidden.unitCost(at: "TWO"))
+        XCTAssertNil(InventoryTotals.subtotal([hidden], location: nil).costValue)
+        XCTAssertEqual(InventoryTotals.subtotal([hidden], location: "ONE").costValue, 1.01)
+    }
+
     func testSubtotalsSeparateLoadedRangesSelectedRowsAndAllMatches() throws {
         let first = try sku("a", inventory: [stock("MAIN", onHand: 2, reserved: 1), stock("OTHER", onHand: 8, reserved: 2)])
         let second = try sku("b", inventory: [stock("MAIN", onHand: 5, reserved: 2)])

@@ -94,6 +94,17 @@ struct CheckReminderBanner: View {
 }
 
 struct ChecksNativeView: View {
+    var store: ChecksListStore? = nil
+
+    var body: some View {
+        LedgerScopeView { scope in
+            ChecksScopedContent(store: store, warehouseID: scope.warehouseID)
+        }
+    }
+}
+
+private struct ChecksScopedContent: View {
+    @Environment(\.ledgerFilter) private var ledger
     @EnvironmentObject private var auth: AuthStore
     @EnvironmentObject private var i18n: I18nStore
     @Environment(\.scenePhase) private var scenePhase
@@ -111,13 +122,17 @@ struct ChecksNativeView: View {
     @State private var exportFile: CheckExportFile?
 
     private var canReport: Bool { auth.has("accounting.view") }
-    private var canEdit: Bool { auth.has("payments.collect") || auth.has("accounting.manage") }
+    private var canEdit: Bool { ledger.active && auth.user?.isDemo != true && (auth.has("payments.collect") || auth.has("accounting.manage")) }
     private var canView: Bool { canReport || auth.has("payments.collect") }
     private var isCurrent: Bool { cutoff == today }
 
     @MainActor
-    init(store: ChecksListStore? = nil) {
-        _store = StateObject(wrappedValue: store ?? ChecksListStore())
+    init(store: ChecksListStore?, warehouseID: String?) {
+        _store = StateObject(wrappedValue: store ?? ChecksListStore(
+            currentLoader: { try await CashAccountsAPI(warehouseID: warehouseID).undepositedChecks() },
+            reportLoader: { try await AccountingAPI(warehouseID: warehouseID).undepositedCheckReport(asOf: $0) },
+            dateSaver: { try await AccountingAPI(warehouseID: warehouseID).updatePlannedDepositDate(paymentId: $0, plannedDepositDate: $1) }
+        ))
     }
 
     var body: some View {
@@ -145,7 +160,7 @@ struct ChecksNativeView: View {
         .navigationTitle(i18n.t("checks.title"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if canView && auth.has("accounting.manage") {
+            if canView && auth.has("accounting.manage") && ledger.active && !auth.isLocal && auth.user?.isDemo != true {
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         Task { await openDeposit() }
@@ -215,7 +230,7 @@ struct ChecksNativeView: View {
                     .disabled(store.saving)
                 }
                 AdaptiveStack {
-                    if canReport {
+                    if canReport && auth.canExportLedger {
                         Button {
                             Task { await exportReport() }
                         } label: {
@@ -341,18 +356,18 @@ struct ChecksNativeView: View {
         openingDeposit = true
         defer { openingDeposit = false }
         do {
-            depositAccounts = try await CashAccountsAPI().list()
+            depositAccounts = try await CashAccountsAPI(warehouseID: ledger.warehouseID).list()
             showDeposit = true
         } catch { actionError = error.localizedDescription }
     }
 
     private func exportReport() async {
-        guard !exporting, canReport else { return }
+        guard !exporting, canReport, auth.canExportLedger else { return }
         exporting = true
         let requestedCutoff = cutoff
         defer { exporting = false }
         do {
-            let url = try await AccountingAPI().exportUndepositedChecks(asOf: requestedCutoff)
+            let url = try await AccountingAPI(warehouseID: ledger.warehouseID).exportUndepositedChecks(asOf: requestedCutoff)
             guard requestedCutoff == cutoff, canReport else {
                 TemporaryDownloadStore.remove(url)
                 return
@@ -378,6 +393,7 @@ private struct CheckExportShareSheet: UIViewControllerRepresentable {
 }
 
 private struct CheckDepositHistoryView: View {
+    @Environment(\.ledgerFilter) private var ledger
     @EnvironmentObject private var i18n: I18nStore
     @State private var data: Paged<CashTransferDetail>?
     @State private var page = 1
@@ -444,7 +460,7 @@ private struct CheckDepositHistoryView: View {
         errorMessage = nil
         defer { if request == generation { loading = false } }
         do {
-            let result = try await CashAccountsAPI().checkDeposits(page: page, pageSize: pageSize)
+            let result = try await CashAccountsAPI(warehouseID: ledger.warehouseID).checkDeposits(page: page, pageSize: pageSize)
             try Task.checkCancellation()
             guard request == generation else { return }
             let lastPage = max(1, (result.total + pageSize - 1) / pageSize)

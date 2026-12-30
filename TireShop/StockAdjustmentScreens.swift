@@ -31,6 +31,7 @@ private struct StockAdjustDraftLine: Identifiable {
 }
 
 struct StockAdjustBatchNativeView: View {
+    @EnvironmentObject private var auth: AuthStore
     @EnvironmentObject private var i18n: I18nStore
 
     let initialSkuIDs: [String]
@@ -85,7 +86,8 @@ struct StockAdjustBatchNativeView: View {
                 continue
             }
             summary.totalDelta = total.partialValue
-            if summary.shortLine == nil, line.onHand(at: location) + delta < 0 {
+            let reserved = line.sku.inventory.first { $0.location == location }?.qtyReserved ?? 0
+            if summary.shortLine == nil, line.onHand(at: location) + delta < reserved {
                 summary.shortLine = line
             }
         }
@@ -107,7 +109,11 @@ struct StockAdjustBatchNativeView: View {
         .navigationTitle(i18n.t("stockAdjust.title"))
         .navigationBarTitleDisplayMode(.inline)
         .task {
-            await loadSetup()
+            if loading { await loadSetup() }
+        }
+        .onChange(of: location) { _, _ in
+            searchResults = []
+            scheduleSearch()
         }
         .onDisappear {
             searchTask?.cancel()
@@ -139,6 +145,11 @@ struct StockAdjustBatchNativeView: View {
                 } else {
                     WarehousePicker(title: i18n.t("inventory.warehouse"), selection: $location,
                                     warehouses: warehouses)
+                        .disabled(!lines.isEmpty || saving)
+                    if !lines.isEmpty, warehouses.count > 1 {
+                        Text(i18n.shop("Remove all lines to change warehouses.", "请先清空明细再更换仓库。"))
+                            .font(.footnote).foregroundStyle(Theme.muted)
+                    }
                 }
 
                 Picker(i18n.t("inventory.reason"), selection: $reason) {
@@ -265,7 +276,7 @@ struct StockAdjustBatchNativeView: View {
                     }
                 }
                 .disabled(
-                    saving
+                    saving || !auth.canActOrRequest("inventory.adjust")
                         || summary.changed.isEmpty
                         || summary.shortLine != nil
                         || summary.invalidLine != nil
@@ -371,19 +382,30 @@ struct StockAdjustBatchNativeView: View {
         defer { loading = false }
 
         do {
-            warehouses = try await WarehousesAPI().list(activeOnly: true)
-            location = initialLocation.flatMap { preferred in
-                warehouses.first { $0.code == preferred }?.code
-            } ?? warehouses.first(where: \.isDefault)?.code
-                ?? warehouses.first?.code
-                ?? ""
+            let active = try await WarehousesAPI().list(activeOnly: true)
+            guard !Task.isCancelled else { return }
+            warehouses = active.filter { !auth.isLocal || $0.code == auth.localWarehouseCode }
+            if let initialLocation, !warehouses.contains(where: { $0.code == initialLocation }) {
+                warehouses = []
+                errorMessage = i18n.shop("The selected warehouse is unavailable.", "所选仓库不可用。")
+                return
+            }
+            let home = auth.localWarehouseCode ?? auth.user?.homeWarehouse
+            location = initialLocation ?? warehouses.first { $0.code == home }?.code
+                ?? warehouses.first(where: \.isDefault)?.code ?? warehouses.first?.code ?? ""
 
-            if !initialSkuIDs.isEmpty {
+            if !initialSkuIDs.isEmpty, !location.isEmpty {
                 let page = try await InventoryAPI().listSkus(
                     ids: initialSkuIDs,
+                    location: location,
                     page: 1,
                     pageSize: 1000
                 )
+                guard !Task.isCancelled else { return }
+                guard Set(page.items.map(\.id)) == Set(initialSkuIDs) else {
+                    errorMessage = i18n.shop("Some selected tires are unavailable. Review the selection.", "部分所选轮胎不可用，请检查选择。")
+                    return
+                }
                 lines = page.items.map { StockAdjustDraftLine(sku: $0) }
             }
         } catch {
@@ -394,7 +416,7 @@ struct StockAdjustBatchNativeView: View {
 
     @MainActor
     private func search() async {
-        guard let query = q.nilIfBlank else {
+        guard let query = q.nilIfBlank, let warehouse = location.nilIfBlank else {
             searchResults = []
             return
         }
@@ -402,8 +424,8 @@ struct StockAdjustBatchNativeView: View {
         defer { searching = false }
 
         do {
-            let page = try await InventoryAPI().listSkus(q: query, page: 1, pageSize: 30)
-            guard !Task.isCancelled else { return }
+            let page = try await InventoryAPI().listSkus(q: query, location: warehouse, page: 1, pageSize: 30)
+            guard !Task.isCancelled, warehouse == location, query == q.nilIfBlank else { return }
             searchResults = page.items
         } catch {
             guard !Task.isCancelled else { return }
@@ -414,7 +436,8 @@ struct StockAdjustBatchNativeView: View {
     @MainActor
     private func submit() async {
         let summary = batchSummary
-        guard !saving, !summary.changed.isEmpty, summary.shortLine == nil, summary.invalidLine == nil else { return }
+        guard !saving, auth.canActOrRequest("inventory.adjust"), warehouses.contains(where: { $0.code == location }),
+              !auth.isLocal || location == auth.localWarehouseCode, !summary.changed.isEmpty, summary.shortLine == nil, summary.invalidLine == nil else { return }
         saving = true
         errorMessage = nil
         defer { saving = false }
@@ -543,8 +566,11 @@ private struct StockAdjustDraftLineEditor: View {
 }
 
 struct SkuHistoryNativeView: View {
+    @EnvironmentObject private var auth: AuthStore
+    @State private var page = 1
     @EnvironmentObject private var i18n: I18nStore
     let skuId: String
+    var location: String? = nil
 
     var body: some View {
         AsyncContentView(load: load) { history in
@@ -569,10 +595,12 @@ struct SkuHistoryNativeView: View {
                         }
                     }
                 }
+                AccountingPager(page: $page, total: history.total, size: history.pageSize)
             }
             .navigationTitle(i18n.t("inventory.history.title"))
             .navigationBarTitleDisplayMode(.inline)
         }
+        .id(page)
     }
 
     @ViewBuilder
@@ -593,7 +621,7 @@ struct SkuHistoryNativeView: View {
     }
 
     private func load() async throws -> SkuHistory {
-        try await InventoryAPI().skuHistory(id: skuId, page: 1, pageSize: 1000)
+        try await InventoryAPI().skuHistory(id: skuId, location: auth.localWarehouseCode ?? location, page: page, pageSize: 50)
     }
 
     private func reason(_ movement: SkuMovement) -> String {
@@ -606,6 +634,7 @@ struct SkuHistoryNativeView: View {
         case "ADJUSTMENT": return i18n.t("adjust.reason.ADJUSTMENT")
         case "RETURN": return i18n.t("adjust.reason.RETURN")
         case "SALE": return i18n.t("adjust.reason.SALE")
+        case "TRANSFER": return i18n.shop("Transfer", "调拨")
         default: return movement.reason.capitalized
         }
     }
@@ -617,10 +646,11 @@ struct SkuHistoryNativeView: View {
         else { return nil }
 
         let id = String(rawId.split(separator: ":").first ?? Substring(rawId))
-        if refType.hasPrefix("sale") { return .saleDetail(id) }
-        if refType == "Container" || refType.hasPrefix("container") { return .containerDetail(id) }
-        if refType.hasPrefix("return") { return .returnDetail(id) }
-        if refType == "inventory-count" { return .inventoryCountDetail(id) }
+        if auth.has("sales.view"), refType.hasPrefix("sale") { return .saleDetail(id) }
+        if auth.has("purchasing.view"), refType == "Container" || refType.hasPrefix("container") { return .containerDetail(id) }
+        if auth.has("returns.view"), refType.hasPrefix("return") { return .returnDetail(id) }
+        if auth.has("inventory.count.view"), refType == "inventory-count" { return .inventoryCountDetail(id) }
+        if auth.has("transfers.view"), refType == "stock-transfer" { return .transferDetail(id) }
         return nil
     }
 }
@@ -673,6 +703,9 @@ struct StockAdjustmentsLogNativeView: View {
     @State private var location = ""
     @State private var warehouses: [Warehouse] = []
     @State private var items: [StockAdjustBatch] = []
+    @State private var page = 1
+    @State private var generation = UUID()
+    private let pageSize = 50
     @State private var total = 0
     @State private var expandedRefs: Set<String> = []
     @State private var loaded = false
@@ -692,9 +725,8 @@ struct StockAdjustmentsLogNativeView: View {
         }
         .navigationTitle(i18n.t("adjustLog.title"))
         .navigationBarTitleDisplayMode(.inline)
-        .task {
-            if !loaded { await loadSetup() }
-        }
+        .task { if !loaded { await loadSetup() } }
+        .onChange(of: page) { _, _ in Task { await load() } }
         .onDisappear {
             searchTask?.cancel()
         }
@@ -727,11 +759,11 @@ struct StockAdjustmentsLogNativeView: View {
                         .onChange(of: q) { _, _ in scheduleSearch() }
                 }
 
-                if warehouses.count > 1 {
+                if !auth.isLocal, warehouses.count > 1 {
                     WarehousePicker(title: i18n.t("inventory.warehouse"), selection: $location,
                                     warehouses: warehouses, placeholder: i18n.t("inventory.allWarehouses"))
                     .onChange(of: location) { _, _ in
-                        Task { await load() }
+                        if page == 1 { Task { await load() } } else { page = 1 }
                     }
                 }
 
@@ -762,7 +794,7 @@ struct StockAdjustmentsLogNativeView: View {
                         ) {
                             ForEach(batch.lines) { line in
                                 NavigationLink {
-                                    SkuHistoryNativeView(skuId: line.skuId)
+                                    SkuHistoryNativeView(skuId: line.skuId, location: batch.location)
                                 } label: {
                                     AdaptiveStack(alignment: .top) {
                                         VStack(alignment: .leading, spacing: Theme.Space.xs) {
@@ -795,6 +827,7 @@ struct StockAdjustmentsLogNativeView: View {
                         .foregroundStyle(Theme.danger)
                 }
             }
+            AccountingPager(page: $page, total: total, size: pageSize)
         }
         .refreshable { await load() }
     }
@@ -804,7 +837,7 @@ struct StockAdjustmentsLogNativeView: View {
         searchTask = Task {
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled else { return }
-            await load()
+            if page == 1 { await load() } else { page = 1 }
         }
     }
 
@@ -816,22 +849,31 @@ struct StockAdjustmentsLogNativeView: View {
 
     @MainActor
     private func load() async {
+        let token = UUID()
+        generation = token
+        let warehouse = auth.localWarehouseCode ?? location.nilIfBlank
+        let requestedPage = page
+        let query = q.nilIfBlank
         loading = true
         errorMessage = nil
-        defer { loading = false }
+        items = []
+        defer { if generation == token { loading = false } }
 
         do {
             let page = try await InventoryAPI().listAdjustmentBatches(
-                q: q.nilIfBlank,
-                location: location.nilIfBlank,
-                page: 1,
-                pageSize: 1000
+                q: query,
+                location: warehouse,
+                page: requestedPage,
+                pageSize: pageSize
             )
+            guard !Task.isCancelled, generation == token, requestedPage == self.page,
+                  query == q.nilIfBlank, warehouse == (auth.localWarehouseCode ?? location.nilIfBlank) else { return }
             items = page.items
             total = page.total
             expandedRefs.formIntersection(Set(page.items.map(\.ref)))
             loaded = true
         } catch {
+            guard !Task.isCancelled, generation == token else { return }
             errorMessage = (error as? LocalizedError)?.errorDescription
                 ?? "Could not load stock adjustments."
             loaded = !items.isEmpty

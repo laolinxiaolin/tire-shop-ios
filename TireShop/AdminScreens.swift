@@ -14,7 +14,7 @@ struct UsersNativeView: View {
     @EnvironmentObject private var i18n: I18nStore
 
     @State private var users: [UserAccount] = []
-    @State private var roles: [Role] = []
+    @State private var roles: [AssignableRole] = []
     @State private var warehouses: [Warehouse] = []
     @State private var loaded = false
     @State private var errorMessage: String?
@@ -24,7 +24,7 @@ struct UsersNativeView: View {
     @State private var mfaTarget: UserAccount?
     @State private var actionError: String?
 
-    private var canManage: Bool { auth.has("users.manage") }
+    private var canManage: Bool { auth.canManageStaff && !roles.isEmpty }
 
     private var filtered: [UserAccount] {
         guard let needle = search.nilIfBlank?.lowercased() else { return users }
@@ -50,7 +50,7 @@ struct UsersNativeView: View {
                         .contentShape(Rectangle())
                         .onTapGesture { if canManage { editing = UserEditTarget(user: user) } }
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            if canManage { rowActions(user) }
+                            if canManage && user.id != auth.user?.id { rowActions(user) }
                         }
                 }
                 .listStyle(.plain)
@@ -101,26 +101,27 @@ struct UsersNativeView: View {
         }
         .tint(user.active ? Theme.danger : Theme.success)
 
-        Button { resetTarget = user } label: {
-            Label("Password", systemImage: "key")
-        }
-        .tint(Theme.primary)
+        if !auth.isLocal {
+            Button { resetTarget = user } label: {
+                Label("Password", systemImage: "key")
+            }
+            .tint(Theme.primary)
 
-        Button { mfaTarget = user } label: {
-            Label("MFA", systemImage: "lock.rotation")
+            Button { mfaTarget = user } label: {
+                Label("MFA", systemImage: "lock.rotation")
+            }
+            .tint(.orange)
         }
-        .tint(.orange)
     }
 
     @MainActor
     private func load() async {
         do {
             async let usersTask = UsersAPI().list()
-            async let rolesTask = RolesAPI().list()
-            async let warehousesTask = WarehousesAPI().list(activeOnly: true)
+            let directory = try await StaffDirectory.load(admin: auth.user?.isAdmin == true, legacy: auth.user?.warehouseScope == nil)
             users = try await usersTask
-            roles = try await rolesTask
-            warehouses = (try? await warehousesTask) ?? []
+            roles = directory.roles
+            warehouses = directory.warehouses
             errorMessage = nil
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not load users."
@@ -152,6 +153,7 @@ struct UsersNativeView: View {
 }
 
 private struct UserRow: View {
+    @EnvironmentObject private var i18n: I18nStore
     let user: UserAccount
 
     var body: some View {
@@ -164,9 +166,16 @@ private struct UserRow: View {
                 Text(user.email)
                     .font(.subheadline)
                     .foregroundStyle(Theme.muted)
+                if let employee = user.employee { Label(employee.fullName, systemImage: "person.badge.key").font(.caption) }
                 AdaptiveStack(spacing: Theme.Space.sm) {
                     Text(user.roleName)
-                    if let warehouse = user.homeWarehouse?.nilIfBlank {
+                    if user.warehouseScope == "ALL" {
+                        Label(i18n.t("inventory.allWarehouses"), systemImage: "globe")
+                    } else if let site = user.warehouse, user.warehouseScope == "LOCAL" {
+                        Label(site.code + (site.active ? "" : i18n.shop(" · Inactive", " · 已停用")), systemImage: "building.2")
+                    } else if user.warehouseScope != nil {
+                        Label(i18n.shop("Unassigned · sign-in blocked", "未分配 · 禁止登录"), systemImage: "lock").foregroundStyle(Theme.warning)
+                    } else if let warehouse = user.homeWarehouse?.nilIfBlank {
                         Label(warehouse, systemImage: "building.2")
                     }
                     if user.mfaMethod != nil {
@@ -188,18 +197,20 @@ private struct UserRow: View {
     }
 }
 
-private struct UserEditorView: View {
+struct UserEditorView: View {
+    @EnvironmentObject private var auth: AuthStore
+    @EnvironmentObject private var i18n: I18nStore
     let user: UserAccount?
-    let roles: [Role]
+    let roles: [AssignableRole]
     let warehouses: [Warehouse]
+    var employee: Employee? = nil
     let onSaved: () -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var fullName = ""
     @State private var email = ""
     @State private var password = ""
-    @State private var roleId = ""
-    @State private var homeWarehouse = ""
+    @State private var assignment = StaffAssignment(roleId: "", access: "", home: "")
     @State private var active = true
     @State private var demo = false
     @State private var saving = false
@@ -207,12 +218,11 @@ private struct UserEditorView: View {
 
     private var isNew: Bool { user == nil }
 
-    private var canSave: Bool {
-        guard fullName.nilIfBlank != nil, roleId.nilIfBlank != nil else { return false }
-        if isNew {
-            return email.nilIfBlank != nil && password.count >= 8
-        }
-        return true
+    private var own: Bool { user?.id == auth.user?.id && user != nil }
+    private var bodyToSave: StaffAccessWrite? {
+        guard let actor = auth.user else { return nil }
+        return assignment.write(actor: actor, target: user, fullName: fullName, email: email, password: password,
+                                active: active, demo: demo, employeeID: employee?.id, roles: roles, warehouses: warehouses)
     }
 
     var body: some View {
@@ -244,31 +254,37 @@ private struct UserEditorView: View {
                     }
                 }
 
-                Section("Role") {
-                    FormOptionPicker(title: "Role", selection: $roleId,
-                                     options: roles, id: \.id, placeholder: "Select a role") {
-                        $0.name
+                Section(i18n.shop("Role and access", "角色与访问范围")) {
+                    Picker(i18n.t("profile.role"), selection: Binding(get: { assignment.roleId }, set: { assignment.selectRole($0) })) {
+                        Text(i18n.t("common.select")).tag("")
+                        ForEach(roles) { Text($0.name).tag($0.id) }
+                    }.disabled(own)
+                    if auth.isLocal {
+                        LabeledContent(i18n.shop("Assigned warehouse", "分配仓库"), value: auth.localWarehouseCode ?? "—")
+                        Text(i18n.shop("Only an administrator can move staff or reset their login.", "调仓和重置登录信息请联系管理员。")).font(.footnote)
+                    } else if auth.user?.warehouseScope != nil {
+                        Picker(i18n.shop("Warehouse access", "仓库访问范围"), selection: $assignment.access) {
+                            Text(i18n.t("common.select")).tag("")
+                            if assignment.roleId != "role_manager" {
+                                Text(i18n.t("inventory.allWarehouses")).tag("ALL")
+                                Text(i18n.shop("Unassigned · sign-in blocked", "未分配 · 禁止登录")).tag("UNASSIGNED")
+                            }
+                            ForEach(warehouses.filter(\.active)) { Text($0.code + " · " + $0.name).tag($0.id) }
+                        }.disabled(own || assignment.roleId == "role_admin")
+                        if !isNew && !own {
+                            Text(i18n.shop("Changing access ends this person’s current sessions.", "更改访问权限后，该用户需要重新登录。")).font(.footnote)
+                        }
                     }
-
-                    if !warehouses.isEmpty {
-                        WarehousePicker(title: "Home warehouse", selection: $homeWarehouse,
+                    if !warehouses.isEmpty && (assignment.access == "ALL" || auth.user?.warehouseScope == nil) {
+                        WarehousePicker(title: i18n.shop("Sales default", "默认销售仓库"), selection: $assignment.home,
                                         warehouses: warehouses, placeholder: "System default")
                     }
-                }
-
-                if !isNew {
-                    Section {
-                        Toggle("Active", isOn: $active)
-                    } footer: {
-                        Text("Inactive users cannot sign in.")
+                    if assignment.roleId == "role_sales" && employee == nil && user?.employee == nil {
+                        Text(i18n.shop("Link the employee in Employees to see assigned sales and customers.", "请在员工页面关联该登录账号，以查看分配的销售和客户。")).font(.footnote)
                     }
                 }
-
-                Section {
-                    Toggle("Demo mode", isOn: $demo)
-                } footer: {
-                    Text("Demo users operate on masked data and can't export or run real accounting mutations.")
-                }
+                if !own && !isNew { Toggle("Active", isOn: $active) }
+                if !own && auth.user?.isAdmin == true { Toggle("Demo mode", isOn: $demo) }
 
                 if let errorMessage {
                     Text(errorMessage).foregroundStyle(.red).font(.subheadline)
@@ -284,7 +300,7 @@ private struct UserEditorView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") { Task { await save() } }
-                        .disabled(saving || !canSave)
+                        .disabled(saving || bodyToSave == nil)
                 }
             }
             .onAppear(perform: seed)
@@ -292,56 +308,31 @@ private struct UserEditorView: View {
     }
 
     private func seed() {
-        guard let user else {
-            roleId = roles.first?.id ?? ""
-            return
-        }
-        fullName = user.fullName
-        email = user.email
-        roleId = user.roleId
-        homeWarehouse = user.homeWarehouse ?? ""
-        active = user.active
-        demo = user.demo ?? false
+        fullName = user?.fullName ?? employee?.fullName ?? ""
+        email = user?.email ?? employee?.email ?? ""
+        assignment.roleId = user?.roleId ?? roles.first(where: { $0.id == "role_sales" })?.id ?? ""
+        if assignment.roleId == "role_admin" || user?.warehouseScope == "ALL" { assignment.access = "ALL" }
+        else if user?.warehouseScope == "UNASSIGNED" { assignment.access = "UNASSIGNED" }
+        else { assignment.access = warehouses.first { $0.id == user?.warehouseId && $0.active }?.id ?? "" }
+        assignment.home = warehouses.first { $0.code == user?.homeWarehouse && $0.active }?.code ?? ""
+        active = user?.active ?? true
+        demo = user?.demo ?? false
     }
 
     @MainActor
     private func save() async {
+        guard !saving, let body = bodyToSave else { return }
+        let session = AppSessionIdentity(auth)
         saving = true
+        defer { saving = false }
         errorMessage = nil
         do {
-            if let user {
-                _ = try await UsersAPI().update(
-                    id: user.id,
-                    body: UserPatchInput(
-                        fullName: fullName.nilIfBlank,
-                        roleId: roleId.nilIfBlank,
-                        active: active,
-                        homeWarehouse: homeWarehouse,
-                        demo: demo
-                    )
-                )
-            } else {
-                guard let email = email.nilIfBlank, let name = fullName.nilIfBlank else {
-                    saving = false
-                    return
-                }
-                _ = try await UsersAPI().create(
-                    UserCreateInput(
-                        email: email,
-                        password: password,
-                        fullName: name,
-                        roleId: roleId,
-                        homeWarehouse: homeWarehouse.nilIfBlank,
-                        demo: demo
-                    )
-                )
-            }
+            let _: EmptyResponse = try await APIClient.shared.request("/users", pathSegments: user.map { [$0.id] } ?? [],
+                method: isNew ? "POST" : "PATCH", body: body, expectedServerURL: session.server)
+            guard session.isCurrent(auth) else { return }
             onSaved()
             dismiss()
-        } catch {
-            errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not save the user."
-        }
-        saving = false
+        } catch { if session.isCurrent(auth) { errorMessage = error.localizedDescription } }
     }
 }
 
@@ -575,6 +566,7 @@ private struct RoleRow: View {
 }
 
 private struct RoleEditorView: View {
+    @EnvironmentObject private var i18n: I18nStore
     let role: Role?
     let catalog: [PermissionGroup]
     let onSaved: () -> Void
@@ -590,7 +582,7 @@ private struct RoleEditorView: View {
     private var isSystem: Bool { role?.isSystem ?? false }
     private var isAdmin: Bool { role?.isAdmin == true || (isSystem && role?.name == "Admin") }
     private var nameLocked: Bool { !isNew && isSystem }
-    private var permissionsLocked: Bool { !isNew && isAdmin }
+    private var permissionsLocked: Bool { isAdmin || (isSystem && role?.id == "role_manager") }
     private var saveDisabled: Bool { saving || (!nameLocked && name.nilIfBlank == nil) }
 
     var body: some View {
@@ -607,7 +599,7 @@ private struct RoleEditorView: View {
                         .foregroundStyle(Theme.muted)
                         .font(.subheadline)
                 }
-                if permissionsLocked {
+                if isAdmin {
                     Label("The Admin role always holds every permission.", systemImage: "lock.fill")
                         .foregroundStyle(Theme.muted)
                         .font(.subheadline)
@@ -642,7 +634,7 @@ private struct RoleEditorView: View {
 
     private func permissionRow(_ permission: PermissionGroup.Permission) -> some View {
         let binding = Binding<PermState>(
-            get: { permissionsLocked ? .granted : (states[permission.key] ?? .off) },
+            get: { isAdmin ? .granted : (states[permission.key] ?? .off) },
             set: { if !permissionsLocked { states[permission.key] = $0 } }
         )
         let approvable = permission.approvable ?? false
@@ -653,6 +645,12 @@ private struct RoleEditorView: View {
             Text(permission.key)
                 .font(.caption2)
                 .foregroundStyle(Theme.muted)
+            if permission.reserved == true {
+                Text(i18n.shop("Reserved for built-in roles", "仅限内置角色")).font(.caption)
+            } else if let mode = permission.localMode {
+                Text(mode == "approval" ? i18n.shop("Local staff must request approval", "本仓库员工需申请审批") :
+                     i18n.shop("Unavailable to local staff", "本仓库员工不可用")).font(.caption)
+            }
             Picker("State", selection: binding) {
                 ForEach(PermState.allCases) { state in
                     if state != .approval || approvable {
@@ -661,7 +659,7 @@ private struct RoleEditorView: View {
                 }
             }
             .adaptivePickerStyle()
-            .disabled(permissionsLocked)
+            .disabled(permissionsLocked || permission.reserved == true)
         }
         .padding(.vertical, Theme.Space.xs)
     }
@@ -678,8 +676,9 @@ private struct RoleEditorView: View {
     private func save() async {
         saving = true
         errorMessage = nil
-        let granted = states.filter { $0.value == .granted }.map(\.key).sorted()
-        let approval = states.filter { $0.value == .approval }.map(\.key).sorted()
+        let reserved = Set(catalog.flatMap(\.permissions).filter { $0.reserved == true }.map(\.key))
+        let granted = states.filter { !reserved.contains($0.key) && $0.value == .granted }.map(\.key).sorted()
+        let approval = states.filter { !reserved.contains($0.key) && $0.value == .approval }.map(\.key).sorted()
         do {
             if let role {
                 let cleanDescription = description.nilIfBlank
@@ -1320,6 +1319,8 @@ private struct ApprovalRow: View {
 }
 
 private struct ApprovalDetailView: View {
+    @EnvironmentObject private var auth: AuthStore
+    @State private var confirmingApproval = false
     @EnvironmentObject private var i18n: I18nStore
 
     let request: ApprovalRequest
@@ -1342,6 +1343,13 @@ private struct ApprovalDetailView: View {
             Form {
                 Section("Request") {
                     LabeledContent("Action", value: ApprovalFormat.action(current.action))
+                    if let site = current.location?.nilIfBlank {
+                        LabeledContent(i18n.shop("Warehouse", "仓库"), value: site)
+                    }
+                    if current.centralReview == true {
+                        Label(i18n.shop("Head office approval required", "需要总部审批"), systemImage: "building.2")
+                            .foregroundStyle(Theme.warning)
+                    }
                     LabeledContent("Status", value: i18n.t("approvals.status.\(current.status)"))
                     if let entity = current.entityType?.nilIfBlank {
                         LabeledContent("Entity", value: [entity, current.entityId].compactMap { $0?.nilIfBlank }.joined(separator: " · "))
@@ -1363,7 +1371,9 @@ private struct ApprovalDetailView: View {
                     Button(i18n.t("common.retry")) { Task { await loadDetail() } }
                 }
 
-                if let payload = current.payload, case let rows = ApprovalFormat.rows(payload), !rows.isEmpty {
+                if current.action == "transfers.post" {
+                    TransferApprovalSection(request: current)
+                } else if let payload = current.payload, case let rows = ApprovalFormat.rows(payload), !rows.isEmpty {
                     Section("Details") {
                         ForEach(rows, id: \.0) { key, value in
                             LabeledContent(key, value: value)
@@ -1371,7 +1381,7 @@ private struct ApprovalDetailView: View {
                     }
                 }
 
-                if let context = current.context,
+                if current.action != "transfers.post", let context = current.context,
                    let batch = ApprovalFormat.adjustBatchContext(context) {
                     Section("Stock adjustment") {
                         if let location = batch.location {
@@ -1399,7 +1409,7 @@ private struct ApprovalDetailView: View {
                             )
                         }
                     }
-                } else if let context = current.context,
+                } else if current.action != "transfers.post", let context = current.context,
                           case let rows = ApprovalFormat.rows(context),
                           !rows.isEmpty {
                     Section("Context") {
@@ -1433,13 +1443,12 @@ private struct ApprovalDetailView: View {
                     }
                 }
 
-                if isPending && detail != nil {
+                if let errorMessage {
+                    Text(errorMessage).foregroundStyle(.red).font(.subheadline)
+                }
+                if isPending && detail != nil && (isMine || current.canReview(auth.user)) {
                     Section("Add a note (optional)") {
                         TextField("Note", text: $note, axis: .vertical).lineLimit(1...4)
-                    }
-
-                    if let errorMessage {
-                        Text(errorMessage).foregroundStyle(.red).font(.subheadline)
                     }
 
                     Section {
@@ -1452,7 +1461,7 @@ private struct ApprovalDetailView: View {
                             .disabled(working)
                         } else {
                             Button {
-                                Task { await act { try await ApprovalsAPI().approve(id: current.id, note: note.nilIfBlank) } }
+                                confirmingApproval = true
                             } label: {
                                 Label("Approve", systemImage: "checkmark.circle")
                                     .foregroundStyle(Theme.success)
@@ -1468,6 +1477,14 @@ private struct ApprovalDetailView: View {
                         }
                     }
                 }
+            }
+            .confirmationDialog(ApprovalFormat.action(current.action), isPresented: $confirmingApproval, titleVisibility: .visible) {
+                Button(i18n.shop("Approve and execute", "批准并执行"), role: .destructive) {
+                    guard current.canReview(auth.user) else { return }
+                    Task { await act { try await ApprovalsAPI().approve(id: current.id, note: note.nilIfBlank) } }
+                }
+            } message: {
+                Text(i18n.shop("This will run the requested action immediately.", "此操作将立即执行该请求。"))
             }
             .navigationTitle("Approval")
             .navigationBarTitleDisplayMode(.inline)
@@ -1492,6 +1509,7 @@ private struct ApprovalDetailView: View {
 
     @MainActor
     private func act(_ operation: @escaping () async throws -> ApprovalRequest) async {
+        guard !working, detail != nil, isPending, isMine || current.canReview(auth.user) else { return }
         working = true
         errorMessage = nil
         do {
@@ -1500,6 +1518,9 @@ private struct ApprovalDetailView: View {
             dismiss()
         } catch {
             errorMessage = (error as? LocalizedError)?.errorDescription ?? "Could not complete the action."
+            detail = nil
+            await loadDetail()
+            onChanged()
         }
         working = false
     }

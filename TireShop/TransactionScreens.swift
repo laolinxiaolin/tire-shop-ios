@@ -882,7 +882,8 @@ struct NewQuoteNativeView: View {
             try await quote.loadPricingPolicy(force: true)
             guard quote.isCurrent(generation), session.isCurrent(auth), auth.has("sales.manage"),
                   intent != .saveDraft || quote.canSaveNewDraft else { return }
-            let input = try quote.saleInput()
+            let scoped = auth.user?.warehouseScope != nil
+            let input = try quote.saleInput(includeRevision: scoped)
             if let editingId = quote.editingSaleId {
                 _ = try await SalesAPI().update(id: editingId, body: input)
                 guard quote.isCurrent(generation), session.isCurrent(auth) else { return }
@@ -900,13 +901,17 @@ struct NewQuoteNativeView: View {
                         applyDefaultWarehouse()
                         return
                     }
-                    guard pendingSale.status == "DRAFT" else {
+                    guard pendingSale.id == pendingID, pendingSale.canEditOrdinaryDraft else {
                         throw APIError(status: 400, message: "This sale is no longer editable (\(pendingSale.status)).")
                     }
+                    if scoped, let reviewed = quote.reviewedSaleRevision, pendingSale.updatedAt != reviewed {
+                        throw APIError(status: 409, message: "The draft has changed. Open it in Sales and review the updated lines.")
+                    }
                     quote.adoptSavedPricing(from: pendingSale)
-                    let updated = try await SalesAPI().update(id: pendingID, body: quote.saleInput())
+                    let updated = try await SalesAPI().update(id: pendingID, body: quote.saleInput(includeRevision: scoped))
                     guard quote.isCurrent(generation), session.isCurrent(auth) else { return }
                     quote.adoptSavedPricing(from: updated)
+                    quote.reviewedSaleRevision = updated.updatedAt
                     saleID = pendingID
                 } else {
                     quote.pendingCreationInput = input
@@ -936,14 +941,18 @@ struct NewQuoteNativeView: View {
                         }
                         return
                     }
+                    if sale.savedSale?.requiresReturnWorkflow == true {
+                        throw APIError(status: 409, message: i18n.shop("Review this sale in Returns.", "请在退货中复核此销售单。"))
+                    }
                     quote.pendingConfirmationSaleId = sale.id
+                    quote.reviewedSaleRevision = sale.updatedAt
                     quote.pendingCreationInput = nil
                     quote.pendingCreationIdempotencyKey = nil
                     if let saved = sale.savedSale { quote.adoptSavedPricing(from: saved) }
                     saleID = sale.id
                 }
 
-                _ = try await SalesAPI().confirm(id: saleID)
+                _ = try await SalesAPI().confirm(id: saleID, expectedUpdatedAt: scoped ? quote.reviewedSaleRevision : nil)
                 guard quote.isCurrent(generation), session.isCurrent(auth) else { return }
                 BrowsingRecords.changed(.sale, id: saleID)
                 quote.clear()
@@ -975,7 +984,9 @@ struct NewQuoteNativeView: View {
         defer { loadingWarehouses = false }
 
         do {
-            warehouses = try await WarehousesAPI().list(activeOnly: true)
+            let active = try await WarehousesAPI().list(activeOnly: true)
+            guard !Task.isCancelled else { return }
+            warehouses = active.filter { $0.active && (!auth.isLocal || $0.code == auth.localWarehouseCode) }
             applyDefaultWarehouse()
         } catch {
             warehouses = []
@@ -984,8 +995,9 @@ struct NewQuoteNativeView: View {
     }
 
     private func applyDefaultWarehouse() {
-        guard quote.location.nilIfBlank == nil else { return }
-        let home = auth.user?.homeWarehouse?.nilIfBlank
+        guard quote.location.nilIfBlank == nil || (quote.editingSaleId == nil && quote.lines.isEmpty &&
+            !warehouses.contains(where: { $0.code == quote.location })) else { return }
+        let home = auth.localWarehouseCode ?? auth.user?.homeWarehouse?.nilIfBlank
         let selected = home.flatMap { code in warehouses.first { $0.code == code }?.code }
             ?? warehouses.first(where: \.isDefault)?.code
             ?? warehouses.first?.code
@@ -1249,7 +1261,10 @@ struct EditSaleNativeView: View {
         do {
             let sale = try await SalesAPI().get(id: id)
             guard !Task.isCancelled, quote.isCurrent(generation), session.isCurrent(auth) else { return }
-            guard sale.status == "DRAFT" else {
+            guard !sale.requiresReturnWorkflow else {
+                throw APIError(status: 409, message: i18n.shop("Review this sale in Returns.", "请在退货中复核此销售单。"))
+            }
+            guard sale.id == id, sale.canEditOrdinaryDraft else {
                 throw APIError(status: 400, message: "This sale is no longer editable (\(sale.status)).")
             }
             let customer = try await CustomersAPI().get(id: sale.customerId)
@@ -1328,8 +1343,15 @@ struct SkuDetailNativeView: View {
 
     private var sku: TireSku { refreshed ?? original }
 
+    private var stockLocation: String? { auth.localWarehouseCode ?? initialLocation }
+
+    private var stock: [TireSkuInventory] {
+        guard let stockLocation else { return sku.inventory }
+        return sku.inventory.filter { $0.location == stockLocation }
+    }
+
     private var onHand: Int {
-        sku.inventory.reduce(0) { $0 + $1.qtyOnHand }
+        stock.reduce(0) { $0 + $1.qtyOnHand }
     }
 
     var body: some View {
@@ -1346,16 +1368,21 @@ struct SkuDetailNativeView: View {
                 RowLine(title: "Retail", trailing: AppFormat.money(sku.priceRetail))
                 RowLine(title: i18n.t("sku.wholesale"), trailing: sku.priceWholesale.map(AppFormat.money) ?? "—")
                 RowLine(title: i18n.t("sku.fleet"), trailing: sku.priceFleet.map(AppFormat.money) ?? i18n.t("salePrice.fleetUnset"))
-                RowLine(title: "Cost", trailing: AppFormat.money(sku.priceCost))
+                if auth.canViewCost, let cost = sku.unitCost(at: stockLocation) {
+                    RowLine(title: CatalogField.priceCost.title(i18n), trailing: InventoryValuation.unit(cost))
+                }
             }
 
             SkuPurchasingSection(sku: sku).id(sku.id)
 
             Section("Inventory") {
-                ForEach(sku.inventory) { item in
+                if stock.isEmpty { Text(i18n.t("inventory.noStock")).foregroundStyle(Theme.muted) }
+                ForEach(stock) { item in
+                    let reserved = i18n.t("inventory.reserved", ["n": item.qtyReserved])
+                    let cost = auth.canViewCost ? item.unitCost.map { i18n.t("inventory.unitCost", ["cost": InventoryValuation.unit($0)]) } : nil
                     RowLine(
                         title: item.location,
-                        subtitle: "\(item.qtyReserved) reserved · \(AppFormat.money(item.unitCost)) cost",
+                        subtitle: [reserved, cost].compactMap { $0 }.joined(separator: " · "),
                         trailing: "\(item.qtyOnHand)"
                     )
                 }
@@ -1364,7 +1391,7 @@ struct SkuDetailNativeView: View {
             Section(i18n.shop("Specifications", "规格参数")) {
                 if let code = sku.itemCode?.nilIfBlank { RowLine(title: CatalogField.itemCode.title(i18n), trailing: code) }
                 if let code = sku.productCode?.nilIfBlank { RowLine(title: CatalogField.productCode.title(i18n), trailing: code) }
-                if let notes = sku.notes?.nilIfBlank { Text(notes).textSelection(.enabled) }
+                if auth.canViewCost, let notes = sku.notes?.nilIfBlank { Text(notes).textSelection(.enabled) }
                 ForEach([CatalogField.category, .position, .segment], id: \.self) { field in
                     RowLine(title: field.title(i18n), trailing: field.value(for: sku, at: nil, attributes: [], i18n: i18n) ?? "—")
                 }
@@ -1382,20 +1409,20 @@ struct SkuDetailNativeView: View {
                         Label(i18n.t("skuImages.title"), systemImage: "photo.on.rectangle")
                     }
                     NavigationLink("Edit tire") {
-                        SkuFormNativeView(editing: sku, onSaved: { needsReload = true })
+                        SkuFormNativeView(editing: sku, allowsCatalogCost: stockLocation == nil, onSaved: { needsReload = true })
                     }
                 }
                 if auth.canActOrRequest("inventory.adjust") {
                     NavigationLink("Adjust stock") {
-                        AdjustStockNativeView(sku: sku, initialLocation: initialLocation, onSaved: { needsReload = true })
+                        AdjustStockNativeView(sku: sku, initialLocation: stockLocation, onSaved: { needsReload = true })
                     }
                 }
                 NavigationLink("Stock history") {
-                    SkuHistoryNativeView(skuId: sku.id)
+                    SkuHistoryNativeView(skuId: sku.id, location: stockLocation)
                 }
                 if auth.has("sales.manage") {
                     NavigationLink("Add to sale") {
-                        SkuAddToQuoteView(sku: sku)
+                        SkuAddToQuoteView(sku: sku, stockLocation: stockLocation)
                     }
                 }
             }
@@ -1416,7 +1443,7 @@ struct SkuDetailNativeView: View {
         reloadError = nil
         defer { reloading = false }
         do {
-            let updated = try await InventoryAPI().getSku(id: original.id)
+            let updated = try await InventoryAPI().getSku(id: original.id, location: stockLocation)
             guard !Task.isCancelled, session.isCurrent(auth) else { return }
             refreshed = updated
             needsReload = false
@@ -1427,6 +1454,7 @@ struct SkuDetailNativeView: View {
 }
 
 struct SkuLookupNativeView: View {
+    @EnvironmentObject private var auth: AuthStore
     let idOrSku: String
     var initialLocation: String? = nil
 
@@ -1437,11 +1465,12 @@ struct SkuLookupNativeView: View {
     }
 
     private func loadSku() async throws -> TireSku {
-        try await InventoryAPI().resolveSku(idOrSku: idOrSku)
+        try await InventoryAPI().resolveSku(idOrSku: idOrSku, location: auth.localWarehouseCode ?? initialLocation)
     }
 }
 
 struct SkuLookupEditNativeView: View {
+    @EnvironmentObject private var auth: AuthStore
     let idOrSku: String
 
     var body: some View {
@@ -1451,7 +1480,7 @@ struct SkuLookupEditNativeView: View {
     }
 
     private func loadSku() async throws -> TireSku {
-        try await InventoryAPI().resolveSku(idOrSku: idOrSku)
+        try await InventoryAPI().resolveSku(idOrSku: idOrSku, location: auth.localWarehouseCode)
     }
 }
 
@@ -1461,6 +1490,7 @@ struct SkuAddToQuoteView: View {
     @EnvironmentObject private var quote: QuoteStore
     @EnvironmentObject private var i18n: I18nStore
     let sku: TireSku
+    var stockLocation: String? = nil
 
     @State private var loadingWarehouse = true
     @State private var warehouseError: String?
@@ -1478,10 +1508,11 @@ struct SkuAddToQuoteView: View {
             && (quote.pricingEnabled == false || quote.customer != nil) && !adding
             && available > 0 && !loadingWarehouse && warehouseError == nil
             && validatedWarehouse == quote.location
+            && (stockLocation == nil || stockLocation == quote.location)
     }
 
     private var available: Int {
-        guard let location = quote.location.nilIfBlank else { return 0 }
+        guard let location = quote.location.nilIfBlank, stockLocation == nil || stockLocation == location else { return 0 }
         guard let inventory = sku.inventory.first(where: { $0.location == location }) else { return 0 }
         let quantityInSale = quote.lines.filter { $0.itemType == "SKU" && $0.itemId == sku.id }
             .reduce(0) { $0 + $1.qty }
@@ -1491,6 +1522,10 @@ struct SkuAddToQuoteView: View {
     private var availabilityText: String {
         guard let location = quote.location.nilIfBlank else {
             return loadingWarehouse ? "Loading sale warehouse..." : "Select a sale warehouse first."
+        }
+        if let stockLocation, stockLocation != location {
+            return i18n.shop("This tire is shown for \(stockLocation). Select it from the sale warehouse \(location).",
+                             "当前轮胎来自 \(stockLocation)，请从销售仓库 \(location) 选择。")
         }
         return "\(available) available at \(location)"
     }
@@ -1577,7 +1612,11 @@ struct SkuAddToQuoteView: View {
                 return
             }
             if !warehouses.contains(where: { $0.code == quote.location }) {
-                let home = auth.user?.homeWarehouse?.nilIfBlank
+                guard quote.lines.isEmpty, quote.editingSaleId == nil else {
+                    warehouseError = i18n.shop("Check the warehouse on this sale first.", "请先检查销售单的仓库。")
+                    return
+                }
+                let home = auth.localWarehouseCode ?? stockLocation ?? auth.user?.homeWarehouse?.nilIfBlank
                 let selected = home.flatMap { code in warehouses.first { $0.code == code }?.code }
                     ?? warehouses.first(where: \.isDefault)?.code
                     ?? warehouses[0].code
@@ -1597,6 +1636,9 @@ struct SkuFormNativeView: View {
     @EnvironmentObject private var i18n: I18nStore
 
     let editing: TireSku?
+    // A warehouse projection contains the site's cost, not the editable catalog value.
+    var allowsCatalogCost = true
+    private var canEditCost: Bool { auth.canViewCost && allowsCatalogCost && !auth.isLocal }
     var onSaved: (() -> Void)? = nil
 
     @State private var sku = ""
@@ -1655,7 +1697,7 @@ struct SkuFormNativeView: View {
                 } else {
                     ProgressView()
                 }
-                catalogField(.notes, $notes)
+                if auth.canViewCost { catalogField(.notes, $notes) }
             }
 
             Section(i18n.shop("Specifications", "规格参数")) {
@@ -1694,7 +1736,7 @@ struct SkuFormNativeView: View {
                         .font(.footnote).foregroundStyle(Theme.warning)
                 case .ready: EmptyView()
                 }
-                catalogField(.priceCost, $priceCost, keyboard: .decimalPad)
+                if canEditCost { catalogField(.priceCost, $priceCost, keyboard: .decimalPad) }
                 catalogField(.reorderPoint, $reorderPoint, keyboard: .numberPad)
                 if editing != nil {
                     Toggle("Active", isOn: $active)
@@ -1802,7 +1844,7 @@ struct SkuFormNativeView: View {
         seeded = true
         itemCode = editing.itemCode ?? ""
         productCode = editing.productCode ?? ""
-        notes = editing.notes ?? ""
+        notes = auth.canViewCost ? (editing.notes ?? "") : ""
         sku = editing.sku
         brand = editing.brand
         model = editing.model
@@ -1818,7 +1860,7 @@ struct SkuFormNativeView: View {
         priceRetail = editing.priceRetail
         priceWholesale = editing.priceWholesale ?? ""
         priceFleet = editing.priceFleet ?? ""
-        priceCost = editing.priceCost
+        priceCost = canEditCost ? (editing.priceCost ?? "") : ""
         reorderPoint = String(editing.reorderPoint)
         active = editing.active
     }
@@ -1857,12 +1899,12 @@ struct SkuFormNativeView: View {
                     priceFleet: canManagePrices && priceFleet != (editing.priceFleet ?? "") ? priceFleet.nilIfBlank.flatMap(StandardSkuPrice.parse) : nil,
                     clearPriceFleet: canManagePrices && priceFleet != (editing.priceFleet ?? "") && priceFleet.nilIfBlank == nil,
                     priceRetail: canManagePrices && priceRetail != editing.priceRetail ? StandardSkuPrice.parse(priceRetail) : nil,
-                    priceCost: priceCost.nilIfBlank.flatMap(Double.init),
+                    priceCost: canEditCost && priceCost != (editing.priceCost ?? "") ? priceCost.nilIfBlank.flatMap(Double.init) : nil,
                     reorderPoint: reorderPoint.nilIfBlank.flatMap(Int.init),
                     active: active,
                     itemCode: itemCode == (editing.itemCode ?? "") ? nil : itemCode.trimmingCharacters(in: .whitespacesAndNewlines),
                     productCode: productCode == (editing.productCode ?? "") ? nil : productCode.trimmingCharacters(in: .whitespacesAndNewlines),
-                    notes: notes == (editing.notes ?? "") ? nil : notes.trimmingCharacters(in: .whitespacesAndNewlines)
+                    notes: !auth.canViewCost || notes == (editing.notes ?? "") ? nil : notes.trimmingCharacters(in: .whitespacesAndNewlines)
                 ))
                 BrowsingRecords.changed(.inventory, id: updated.id)
             } else {
@@ -1881,12 +1923,12 @@ struct SkuFormNativeView: View {
                     priceRetail: StandardSkuPrice.parse(priceRetail) ?? 0,
                     priceWholesale: priceWholesale.nilIfBlank.flatMap(StandardSkuPrice.parse),
                     priceFleet: priceFleet.nilIfBlank.flatMap(StandardSkuPrice.parse),
-                    priceCost: priceCost.nilIfBlank.flatMap(Double.init),
+                    priceCost: canEditCost ? priceCost.nilIfBlank.flatMap(Double.init) : nil,
                     reorderPoint: reorderPoint.nilIfBlank.flatMap(Int.init),
                     active: active,
                     itemCode: itemCode.nilIfBlank,
                     productCode: productCode.nilIfBlank,
-                    notes: notes.nilIfBlank
+                    notes: auth.canViewCost ? notes.nilIfBlank : nil
                 ))
                 BrowsingRecords.changed(.inventory, id: created.id)
             }
@@ -1966,7 +2008,9 @@ struct AdjustStockNativeView: View {
                 RowLine(title: "\(sku.brand) \(sku.model)", subtitle: "\(sku.size) - \(sku.sku)")
                 RowLine(title: "On hand", trailing: "\(current)")
                 RowLine(title: "Reserved", trailing: "\(reserved)")
-                RowLine(title: "Unit cost", trailing: currentInventory.map { AppFormat.money($0.unitCost) } ?? "—")
+                if auth.canViewCost, let cost = currentInventory?.unitCost {
+                    RowLine(title: "Unit cost", trailing: InventoryValuation.unit(cost))
+                }
                 RowLine(title: "Change", trailing: adjustment.map { $0.delta > 0 ? "+\($0.delta)" : "\($0.delta)" } ?? "—")
                 RowLine(title: "Resulting", trailing: adjustment.map { String($0.resulting) } ?? "—")
                 if adjustment == nil {
@@ -2056,6 +2100,7 @@ struct AdjustStockNativeView: View {
 
     @MainActor
     private func apply() async {
+        guard !saving, !auth.isLocal || auth.localWarehouseCode == location else { return }
         guard auth.canActOrRequest("inventory.adjust") else {
             errorMessage = "You do not have permission to adjust inventory."
             return
@@ -2105,7 +2150,12 @@ struct AdjustStockNativeView: View {
         defer { loadingWarehouses = false }
 
         do {
-            warehouses = try await WarehousesAPI().list(activeOnly: true)
+            let active = try await WarehousesAPI().list(activeOnly: true)
+            guard !Task.isCancelled else { return }
+            warehouses = active.filter { warehouse in
+                (!auth.isLocal || auth.localWarehouseCode == warehouse.code)
+                    && (initialLocation == nil || initialLocation == warehouse.code)
+            }
             if !warehouses.contains(where: { $0.code == location }) {
                 location = initialLocation.flatMap { preferred in
                     warehouses.first { $0.code == preferred }?.code
@@ -2124,6 +2174,7 @@ struct AdjustStockNativeView: View {
 }
 
 struct AdjustStockLookupNativeView: View {
+    @EnvironmentObject private var auth: AuthStore
     let idOrSku: String
 
     var body: some View {
@@ -2133,7 +2184,7 @@ struct AdjustStockLookupNativeView: View {
     }
 
     private func loadSku() async throws -> TireSku {
-        try await InventoryAPI().resolveSku(idOrSku: idOrSku)
+        try await InventoryAPI().resolveSku(idOrSku: idOrSku, location: auth.localWarehouseCode)
     }
 }
 
@@ -2229,7 +2280,7 @@ struct TapToPayEducationView: View {
     @EnvironmentObject private var auth: AuthStore
     @AppStorage("ttpoiAdminSetupReviewed.v1") private var adminSetupReviewed = false
 
-    private var canCollect: Bool { auth.has("payments.collect") }
+    private var canCollect: Bool { !auth.isLocal && auth.has("payments.collect") }
     private var canManageSettings: Bool { auth.has("settings.manage") }
 
     var body: some View {
@@ -2601,7 +2652,7 @@ struct TapToPayNativeView: View {
     let saleRef: String?
     let customerName: String?
 
-    private var canCollect: Bool { auth.has("payments.collect") }
+    private var canCollect: Bool { !auth.isLocal && auth.has("payments.collect") }
     private var invoiceOutcome: TapToPayOutcome? { terminal.outcome(for: invoiceId) }
     private var invoiceSucceeded: Bool { terminal.succeeded(for: invoiceId) }
     private var invoiceIsProcessing: Bool { terminal.isProcessing(invoiceId: invoiceId) }
@@ -3780,8 +3831,12 @@ struct ReturnRefundSelection {
         paymentMethodId = ""
     }
 
+    static func refundable(_ method: PaymentMethod) -> Bool {
+        method.isActive && method.processor?.nilIfBlank == nil && method.canRefund != false
+    }
+
     static func availableMethods(_ methods: [PaymentMethod]) -> [PaymentMethod] {
-        methods.filter { $0.isActive && $0.account.code != "2400" }
+        methods.filter { refundable($0) && $0.account.code != "2400" }
     }
 
     func resolvedPaymentMethodId(methods: [PaymentMethod]) throws -> String? {
@@ -3828,6 +3883,7 @@ struct StartReturnNativeView: View {
             Form {
                 Section(i18n.plan("Sale", "销售单")) {
                     RowLine(title: saleRef ?? returnable.saleRef ?? i18n.plan("Sale", "销售单"), subtitle: i18n.t("status.\(returnable.saleStatus)"))
+                    if let location = returnable.location { LabeledContent(i18n.t("inventory.warehouse"), value: location) }
                     RowLine(title: i18n.plan("Returnable lines", "可退货明细"), trailing: "\(returnable.lines.count)")
                 }
 
@@ -3839,7 +3895,7 @@ struct StartReturnNativeView: View {
                             set: { refundSelection.selectMethod($0) }
                         )) {
                             Text(i18n.plan("Store credit", "店内余额")).tag("STORE_CREDIT")
-                            if returnable.originalPaymentMethodId != nil {
+                            if refundMethods.contains(where: { $0.id == returnable.originalPaymentMethodId && ReturnRefundSelection.refundable($0) }) {
                                 Text(returnable.originalPaymentMethodName?.nilIfBlank ?? i18n.plan("Original tender", "原付款方式")).tag("ORIGINAL")
                             }
                             Text(i18n.plan("Cash", "现金")).tag("CASH")
@@ -3856,7 +3912,7 @@ struct StartReturnNativeView: View {
                                 Picker(i18n.plan("Payment method", "付款方式"), selection: $refundSelection.paymentMethodId) {
                                     Text(i18n.plan("Choose payment method", "请选择付款方式")).tag("")
                                     ForEach(ReturnRefundSelection.availableMethods(refundMethods)) { method in
-                                        Text("\(method.name) — \(method.account.name) (\(method.account.code))")
+                                        Text(method.name == method.account.name ? method.name : "\(method.name) — \(method.account.name) (\(method.account.code))")
                                             .tag(method.id)
                                     }
                                 }
@@ -3924,7 +3980,7 @@ struct StartReturnNativeView: View {
                     }
                     .disabled(
                         !auth.has("returns.create") || !auth.has("returns.view") || auth.user?.isDemo == true
-                            || uncertain || pricing
+                            || uncertain || pricing || (options.claim && !auth.canReviewReturnSupplier)
                             || options.input(for: returnable, quantities: selectedQuantities, refund: refundSelection.method,
                                              tender: nil, reason: reason, notes: notes) == nil
                             || (!options.replacing && refundSelection.requiresPaymentMethod &&
@@ -3956,18 +4012,24 @@ struct StartReturnNativeView: View {
     @MainActor
     private func create(returnable: Returnable) async {
         guard !saving, !uncertain, !pricing, returnable.saleId == saleId,
+              !options.claim || auth.canReviewReturnSupplier, !auth.isLocal || returnable.location == auth.localWarehouseCode,
               auth.has("returns.create"), auth.has("returns.view"), auth.user?.isDemo != true else { return }
         let session = AppSessionIdentity(auth)
         saving = true
         errorMessage = nil
         defer { saving = false }
         do {
+            if !options.replacing, refundSelection.method == "ORIGINAL",
+               !refundMethods.contains(where: { $0.id == returnable.originalPaymentMethodId && ReturnRefundSelection.refundable($0) }) {
+                errorMessage = i18n.shop("Select an available refund method.", "请选择可用退款方式。")
+                return
+            }
             let method = options.replacing ? nil : try refundSelection.resolvedPaymentMethodId(methods: refundMethods)
             guard let body = options.input(for: returnable, quantities: selectedQuantities, refund: refundSelection.method,
                                            tender: method, reason: reason, notes: notes) else { return }
-            let draft = try await ReturnsAPI().create(saleId: saleId, body: body)
+            let draft = try await ReturnsAPI().create(saleId: saleId, body: body, server: session.server)
             guard session.isCurrent(auth) else { return }
-            guard draft.saleId == saleId else { throw URLError(.badServerResponse) }
+            guard draft.saleId == saleId, draft.status == "DRAFT", ReturnDraftSettlement.validIdentity(draft) else { throw URLError(.badServerResponse) }
             createdId = draft.id
             NotificationCenter.default.post(name: .returnDraftDidChange, object: nil)
         } catch {

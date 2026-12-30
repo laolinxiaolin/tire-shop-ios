@@ -160,11 +160,17 @@ struct CustomerDetailNativeView: View {
     @State private var savingFollowUp = false
     @State private var busyFollowUpId: String?
 
-    private var canManageCustomers: Bool { auth.has("customers.manage") }
+    private var canManageCustomers: Bool {
+        guard auth.has("customers.manage") else { return false }
+        if let reviewed = customer?.reviewedWarehouse { return reviewed == (auth.localWarehouseCode ?? "") }
+        return !auth.isLocal
+    }
     private var canManagePriceLevel: Bool { canManageCustomers && auth.has("customers.priceLevel.manage") }
     private var canDeleteCustomers: Bool { auth.has("customers.delete") }
     private var canCollectPayments: Bool { auth.has("payments.collect") }
-    private var canViewEmployees: Bool { auth.has("employees.view") }
+    private var canViewEmployees: Bool {
+        auth.has("employees.view") && (auth.user?.warehouseScope == nil || auth.has("customers.viewAll"))
+    }
     private var canViewCrm: Bool { auth.has("crm.view") }
     private var canManageCrm: Bool { auth.has("crm.manage") }
 
@@ -379,12 +385,14 @@ struct CustomerDetailNativeView: View {
             }
 
             priceLevelSection(customer)
-            tagsSection
-            taxSection
-            CustomerTaxRateCard(customer: customer, onChange: applyCustomer)
+            if !auth.isLocal {
+                tagsSection
+                taxSection
+                CustomerTaxRateCard(customer: customer, onChange: applyCustomer)
+            }
             documentsSection(customer)
 
-            if canManageCustomers {
+            if canManageCustomers && !auth.isLocal {
                 storefrontSection(customer)
             }
 
@@ -489,11 +497,13 @@ struct CustomerDetailNativeView: View {
                 }
                 .disabled(uploadingDocument)
 
-                RemoteUploadButton(target: .customer, recordID: customer.id, metadata: ["kind": uploadKind], onAttached: { ids in
-                    guard !ids.isEmpty, canManageCustomers else { return }
-                    Task { await reloadCustomer() }
-                })
-                .disabled(uploadingDocument)
+                if !auth.isLocal {
+                    RemoteUploadButton(target: .customer, recordID: customer.id, metadata: ["kind": uploadKind], onAttached: { ids in
+                        guard !ids.isEmpty, canManageCustomers else { return }
+                        Task { await reloadCustomer() }
+                    })
+                    .disabled(uploadingDocument)
+                }
             }
 
             let docs = customer.documents ?? []
@@ -612,13 +622,22 @@ struct CustomerDetailNativeView: View {
         Form {
             messageSections
 
+            if auth.user?.isAdmin == true && auth.user?.warehouseScope != nil {
+                NavigationLink {
+                    CustomerWarehousePricing(customer: customer)
+                } label: {
+                    Label(i18n.shop("Warehouse pricing", "仓库定价"), systemImage: "building.2")
+                }
+            }
             Section("Account Billing") {
-                Toggle("Allow paying on account", isOn: $accountEnabled)
-                    .disabled(!canManageCustomers || savingAccount)
-                if accountEnabled {
-                    TextField("Credit limit", text: $creditLimit)
-                        .keyboardType(.decimalPad)
+                if !auth.isLocal {
+                    Toggle("Allow paying on account", isOn: $accountEnabled)
                         .disabled(!canManageCustomers || savingAccount)
+                    if accountEnabled {
+                        TextField("Credit limit", text: $creditLimit)
+                            .keyboardType(.decimalPad)
+                            .disabled(!canManageCustomers || savingAccount)
+                    }
                 }
                 if let account {
                     RowLine(title: "Open balance", trailing: AppFormat.money(account.totalBalance))
@@ -632,7 +651,7 @@ struct CustomerDetailNativeView: View {
                         trailing: AppFormat.money(storeCreditBalance)
                     )
                 }
-                if canManageCustomers {
+                if canManageCustomers && !auth.isLocal {
                     Button {
                         Task { await saveAccountSettings() }
                     } label: {
@@ -659,17 +678,18 @@ struct CustomerDetailNativeView: View {
                                 Text(AppFormat.money(invoice.balance))
                                     .fontWeight(.semibold)
                                 if canCollectPayments && invoice.balance > 0 {
-                                    NavigationLink(value: AppRoute.tapToPay(
-                                        invoiceId: invoice.id,
-                                        amount: invoice.balance,
-                                        saleId: invoice.sale.id,
-                                        saleRef: invoice.sale.ref,
-                                        customerName: customer.company ?? customer.name
-                                    )) {
-                                        Label("Tap to Pay on iPhone", systemImage: "wave.3.right.circle")
-                                            .font(.caption)
+                                    if !auth.isLocal {
+                                        NavigationLink(value: AppRoute.tapToPay(
+                                            invoiceId: invoice.id,
+                                            amount: invoice.balance,
+                                            saleId: invoice.sale.id,
+                                            saleRef: invoice.sale.ref,
+                                            customerName: customer.company ?? customer.name
+                                        )) {
+                                            Label("Tap to Pay on iPhone", systemImage: "wave.3.right.circle")
+                                                .font(.caption)
+                                        }
                                     }
-
                                     CounterReaderLink(invoice: invoice.id, reference: invoice.sale.ref,
                                                       customer: customer.company ?? customer.name).font(.caption)
                                     Button {
@@ -686,11 +706,13 @@ struct CustomerDetailNativeView: View {
                 }
             }
 
-            CustomerRetailPaymentSection(customer: customer) { approved in
-                guard self.customer?.id == customer.id else { return }
-                self.customer?.retailOnlinePaymentEnabled = approved
+            if !auth.isLocal {
+                CustomerRetailPaymentSection(customer: customer) { approved in
+                    guard self.customer?.id == customer.id else { return }
+                    self.customer?.retailOnlinePaymentEnabled = approved
+                }
+                priceTierSection(customer)
             }
-            priceTierSection(customer)
 
             if canViewEmployees {
                 salespersonSection(customer)
@@ -700,6 +722,9 @@ struct CustomerDetailNativeView: View {
 
     private func priceLevelSection(_ customer: Customer) -> some View {
         Section {
+            if let site = auth.localWarehouseCode {
+                LabeledContent(i18n.shop("Warehouse", "仓库"), value: site)
+            }
             Picker(i18n.t("customers.priceLevel"), selection: $selectedPriceLevel) {
                 Text(i18n.t("customers.level.unassigned")).tag(Optional<PriceLevel>.none)
                 ForEach([PriceLevel.retail, .fleet, .wholesale], id: \.self) { level in
@@ -1062,6 +1087,7 @@ struct CustomerDetailNativeView: View {
     @MainActor
     private func loadSupportingData(for customer: Customer) async {
         await loadAccount()
+        guard !auth.isLocal else { return }
 
         if canManageCustomers {
             await loadStorefrontUsers()
@@ -1128,8 +1154,7 @@ struct CustomerDetailNativeView: View {
     @MainActor
     private func loadSalespeople(current: CustomerSalesperson?) async {
         do {
-            let page = try await EmployeesAPI().list(status: "ACTIVE", pageSize: 1000)
-            var options = page.items.map { CustomerSalesperson(id: $0.id, fullName: $0.fullName, status: $0.status) }
+            var options = try await CustomersAPI().availableSalespeople(legacy: auth.user?.warehouseScope == nil)
             if let current, !options.contains(where: { $0.id == current.id }) {
                 options.append(current)
             }
@@ -1326,7 +1351,8 @@ struct CustomerDetailNativeView: View {
             fileURL: fileURL,
             fileName: fileName,
             mimeType: mimeType,
-            kind: uploadKind
+            kind: uploadKind,
+            expectedWarehouse: customer?.reviewedWarehouse
         )
         await reloadCustomer()
         statusMessage = "Document uploaded."
@@ -1620,6 +1646,7 @@ struct CustomerDetailNativeView: View {
 }
 
 private struct CustomerProfileEditorView: View {
+    @EnvironmentObject private var i18n: I18nStore
     @Environment(\.dismiss) private var dismiss
 
     let customer: Customer
@@ -1659,19 +1686,24 @@ private struct CustomerProfileEditorView: View {
         NavigationStack {
             Form {
                 Section("Profile") {
-                    AppTextField(label: "Name", text: $name)
-                    AppTextField(label: "Company", text: $company)
-                    AppTextField(label: "Phone", text: $phone)
-                    AppTextField(label: "Email", text: $email)
-                    TextField("Address", text: $address, axis: .vertical)
-                        .lineLimit(1...3)
-                    TextField("Address 2", text: $address2)
-                    AddressLookupFields(
-                        postalCode: $postalCode,
-                        state: $state,
-                        city: $city,
-                        county: $county
-                    )
+                    if customer.sharedIdentity == true {
+                        Text(i18n.shop("This profile is shared. You can edit notes for this warehouse.",
+                                       "此客户资料由多个仓库共享，您可以修改本仓库的备注。"))
+                    } else {
+                        AppTextField(label: "Name", text: $name)
+                        AppTextField(label: "Company", text: $company)
+                        AppTextField(label: "Phone", text: $phone)
+                        AppTextField(label: "Email", text: $email)
+                        TextField("Address", text: $address, axis: .vertical)
+                            .lineLimit(1...3)
+                        TextField("Address 2", text: $address2)
+                        AddressLookupFields(
+                            postalCode: $postalCode,
+                            state: $state,
+                            city: $city,
+                            county: $county
+                        )
+                    }
                     TextEditor(text: $notes)
                         .frame(minHeight: 120)
                 }
@@ -1711,7 +1743,7 @@ private struct CustomerProfileEditorView: View {
         errorMessage = nil
 
         do {
-            let normalizedPhone = try AppFormat.normalizeUSPhone(phone)
+            let normalizedPhone = customer.sharedIdentity == true ? nil : try AppFormat.normalizeUSPhone(phone)
             let updated = try await CustomersAPI().update(
                 id: customer.id,
                 body: CustomerProfilePatch(
@@ -1725,7 +1757,9 @@ private struct CustomerProfileEditorView: View {
                     county: county.nilIfBlank,
                     city: city.nilIfBlank,
                     postalCode: postalCode.nilIfBlank,
-                    notes: notes.nilIfBlank
+                    notes: notes.nilIfBlank,
+                    expectedWarehouse: customer.reviewedWarehouse,
+                    notesOnly: customer.sharedIdentity == true
                 )
             )
             onSaved(updated)

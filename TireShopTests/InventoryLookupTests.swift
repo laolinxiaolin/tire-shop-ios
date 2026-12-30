@@ -2,6 +2,16 @@ import XCTest
 @testable import TireShop
 
 final class InventoryLookupTests: XCTestCase {
+    func testScopedLookupAndHistoryDoNotSubstituteRedactedCosts() async throws {
+        let service = api()
+        let tire = try await service.resolveSku(idOrSku: "TIRE-001", location: "MAIN")
+        XCTAssertNil(tire.priceCost)
+        XCTAssertNil(tire.inventory.first?.unitCost)
+        let history = try await service.skuHistory(id: tire.id, location: "MAIN", page: 2, pageSize: 50)
+        XCTAssertEqual(history.page, 2)
+        XCTAssertEqual(history.onHand, 12)
+    }
+
     func testSelectedDatabaseIDLoadsEvenWhenTextSearchCannotFindIt() async throws {
         let sku = try await api().resolveSku(idOrSku: "database-id-1")
         XCTAssertEqual(sku.id, "database-id-1")
@@ -65,9 +75,16 @@ private final class InventoryLookupProtocol: URLProtocol {
         guard let url = request.url else { return }
         let status: Int
         let body: String
+        let params = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        let scoped = params.contains(URLQueryItem(name: "location", value: "MAIN"))
         switch url.path {
+        case "/api/inventory/skus/database-id-1/history" where scoped && params.contains(URLQueryItem(name: "page", value: "2")):
+            status = 200
+            body = """
+            {"sku":{"id":"database-id-1","sku":"TIRE-001","brand":"Example","model":"Road","size":"225/65R17"},
+             "items":[],"onHand":12,"page":2,"pageSize":50,"total":50}
+            """
         case "/api/inventory/skus":
-            let params = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
             let ids = params.first(where: { $0.name == "ids" })?.value
             let query = params.first(where: { $0.name == "q" })?.value
             if ids == "forbidden-id" {
@@ -76,7 +93,8 @@ private final class InventoryLookupProtocol: URLProtocol {
             } else {
                 status = 200
                 let matches = ids == "database-id-1" || ["TIRE-001", "TIRE"].contains(query ?? "")
-                let items = matches ? Self.skuJSON : ""
+                let visible = scoped ? Self.skuJSON.replacingOccurrences(of: #""80.00""#, with: "null") : Self.skuJSON
+                let items = matches ? visible : ""
                 body = "{\"items\":[\(items)],\"total\":\(items.isEmpty ? 0 : 1),\"page\":1,\"pageSize\":50}"
             }
         default:

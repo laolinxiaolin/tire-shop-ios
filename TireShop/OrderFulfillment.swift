@@ -25,6 +25,9 @@ struct ShopOrderOperations: Decodable {
         let deliveryAddressData: SaleDestinationAddress?
         let handoffState, handoffBlockReason, fulfillmentStatus, paidAt: String?
         let handoffVersion: Int?
+        let warehouseActive, retailFulfillmentPaymentReady: Bool?
+        let storefrontStripeSessionId, retailStripeSessionId: String?
+        let taxAmount, taxRate, retailCardSurcharge: String?
         let canHandoff, canCorrect, canReconcile, canConfirmPickup: Bool?
         let handoffs: [Entry]?
         let lines: [Line]
@@ -70,6 +73,91 @@ struct ShopOrderOperations: Decodable {
         }
     }
 
+    var expired: Bool { facts.fulfillmentStatus == "EXPIRED" || facts.handoffBlockReason == "PICKUP_EXPIRED" }
+    var activeSite: Bool { facts.warehouseActive != false }
+
+    enum ConfirmationBlock: Equatable { case inactive, expired, checkout }
+    var confirmationBlock: ConfirmationBlock? {
+        guard activeSite else { return .inactive }
+        guard !expired else { return .expired }
+        if facts.storefrontPrepaid == true || facts.storefrontStripeSessionId?.nilIfBlank != nil
+            || (facts.retailIdempotencyKey != nil &&
+                (facts.retailPaymentMethod == "ONLINE" || facts.retailStripeSessionId?.nilIfBlank != nil)) {
+            return .checkout
+        }
+        return nil
+    }
+
+    var pickupPayment: Bool {
+        order.status == "CONFIRMED" && order.fulfillment == "PICKUP" && !closed && !expired &&
+        facts.retailPaymentMethod == "PAY_ON_FULFILLMENT" && facts.sale?.status == "INVOICED" && order.saleId != nil
+    }
+
+    var quotedCardFee: String? {
+        guard !expired, !closed, facts.retailPaymentMethod == "ONLINE",
+              let value = facts.retailCardSurcharge, let fee = Double(value), fee.isFinite, fee > 0 else { return nil }
+        return value
+    }
+
+    var deliveryFee: String? {
+        guard let value = facts.deliveryFee, let fee = Double(value), fee.isFinite, fee > 0 else { return nil }
+        return value
+    }
+
+    // Use the recorded tax even for historic orders that have no rate.
+    var tax: Double? {
+        guard let raw = facts.taxAmount, let amount = Double(raw), amount.isFinite else { return nil }
+        return amount
+    }
+    var taxPercentage: String? {
+        guard tax != nil, let raw = facts.taxRate, let value = Double(raw), value.isFinite, value > 0 else { return nil }
+        return value.formatted(.percent.precision(.fractionLength(0...4)))
+    }
+
+    /// An appointment can change or a payment can be reversed after preparation.
+    /// Only the server can verify the current invoice and settled online transaction.
+    var preparationTargets: [String] {
+        guard activeSite, !expired, !closed, facts.retailIdempotencyKey != nil,
+              !["LEGACY_COMPLETE", "FULFILLED"].contains(facts.handoffState ?? "") else { return [] }
+        let current = facts.fulfillmentStatus ?? "PENDING"
+        guard current == "PENDING" || current == "PROCESSING" else { return [] }
+        var result = current == "PENDING" ? ["PROCESSING"] : []
+        guard order.status == "CONFIRMED",
+              facts.retailPaymentMethod != "ONLINE" || facts.retailFulfillmentPaymentReady == true else { return result }
+        if order.fulfillment == "PICKUP", facts.retailPickupStatus != "REQUESTED" { result.append("READY_FOR_PICKUP") }
+        if order.fulfillment == "DELIVERY" { result.append("SHIPPED") }
+        return result
+    }
+
+    func permitsUpdate(_ action: String, payload: [String: String], local: Bool) -> Bool {
+        guard activeSite else { return false }
+        switch action {
+        case "fulfillment":
+            return preparationTargets.contains(payload["status"] ?? "")
+        case "pickup-confirmation":
+            return !local && facts.canConfirmPickup == true && facts.retailPickupAt != nil
+                && payload["pickupAt"] == facts.retailPickupAt
+        case "pickup-notice", "pickup-written-hold":
+            return !local && canHold && (action != "pickup-notice" || facts.retailReservationNoticeRequired == true)
+                && payload["note"]?.nilIfBlank != nil && (payload["note"]?.utf16.count ?? 0) <= 2000
+        default:
+            return false
+        }
+    }
+
+    func permitsHandoff(_ kind: String, local: Bool) -> Bool {
+        guard !local, activeSite, !closed, order.status == "CONFIRMED", let version = handoffVersion,
+              version >= 0, version <= Int32.max else { return false }
+        switch kind {
+        case "HANDOFF":
+            return facts.canHandoff == true && !expired && facts.handoffBlockReason == nil
+                && facts.retailPickupStatus != "REQUESTED"
+        case "CORRECTION": return facts.canCorrect == true
+        case "RECONCILIATION": return facts.canReconcile == true
+        default: return false
+        }
+    }
+
     var unknownQuantities: Bool {
         ["LEGACY_COMPLETE", "NEEDS_REVIEW"].contains(facts.handoffState ?? "")
     }
@@ -94,7 +182,7 @@ struct ShopOrderOperations: Decodable {
     }
 
     var reservationDeadline: Date? {
-        guard !needsNotice, order.status == "PENDING" || canHold else { return nil }
+        guard !expired, !needsNotice, order.status == "PENDING" || canHold else { return nil }
         return [facts.reservationExpiresAt, facts.retailWrittenHoldUntil,
                 facts.retailReservationNoticeRequired == true ? facts.retailReservationNoticeDeadline : nil]
             .compactMap { AppFormat.date($0) }.max()
@@ -119,28 +207,30 @@ struct ShopOrderActions: View {
     @EnvironmentObject private var auth: AuthStore
     let order: Order
     let details: ShopOrderOperations
+    @Binding var busy: Bool
     let reload: () async -> Void
     @State private var kind = ""
     @State private var original: ShopOrderOperations.Entry?
     @State private var quantities: [String:String] = [:]
     @State private var reason = ""
     @State private var submission = UUID()
-    @State private var busy = false
     @State private var error: String?
     @State private var hold = Date()
     @State private var note = ""
     @State private var notice = false
     @State private var confirm = false
     @State private var stale = false
+    @State private var showProgress = true
     private var facts: ShopOrderOperations.Facts { details.facts }
     private var handoffValid: Bool {
-        guard facts.handoffVersion != nil, !stale, !order.lines.isEmpty,
+        guard details.permitsHandoff(kind, local: auth.isLocal), !stale, !order.lines.isEmpty,
+              kind != "CORRECTION" || original != nil,
               kind == "HANDOFF" || (reason.nilIfBlank != nil && reason.utf16.count <= 1000) else { return false }
         var positive = false
         for line in order.lines {
             let text = quantities[line.id] ?? ""
             if text.isEmpty, kind != "RECONCILIATION" { continue }
-            guard text.utf8.allSatisfy({ (48...57).contains($0) }), let qty = Int(text), (0...details.limit(line, kind: kind, original: original)).contains(qty) else { return false }
+            guard text.utf8.allSatisfy({ (48...57).contains($0) }), let qty = Int(text), qty <= Int32.max, (0...details.limit(line, kind: kind, original: original)).contains(qty) else { return false }
             positive = positive || qty > 0
         }
         return positive || kind == "RECONCILIATION"
@@ -152,12 +242,16 @@ struct ShopOrderActions: View {
             if stale { Button(i18n.shop("Reload order", "重新加载订单")) { Task { await reload(); stale = false; begin("") } } }
             if let state = facts.handoffState {
                 Section(i18n.shop("Order handoff", "订单交付")) {
-                    Text(i18n.orderLabel(state))
+                    Text(i18n.orderLabel(details.expired ? "EXPIRED" : details.closed ? "CLOSED" : state))
+                    if auth.isLocal, !details.closed, ["OPEN", "PARTIAL", "NEEDS_REVIEW"].contains(state) {
+                        Text(i18n.shop("Head office records and corrects handoffs.", "交付记录及更正由总部处理。"))
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                     if let blocked = facts.handoffBlockReason { Text(i18n.orderLabel(blocked)).foregroundStyle(.orange) }
-                    if kind.isEmpty {
+                    if kind.isEmpty || !details.permitsHandoff(kind, local: auth.isLocal) {
                         progress
-                        if facts.canHandoff == true { Button(i18n.shop("Record handoff", "登记交付")) { begin("HANDOFF") } }
-                        if facts.canReconcile == true { Button(i18n.shop("Reconcile quantities", "核对交付数量")) { begin("RECONCILIATION") } }
+                        if details.permitsHandoff("HANDOFF", local: auth.isLocal) { Button(i18n.shop("Record handoff", "登记交付")) { begin("HANDOFF") } }
+                        if details.permitsHandoff("RECONCILIATION", local: auth.isLocal) { Button(i18n.shop("Reconcile quantities", "核对交付数量")) { begin("RECONCILIATION") } }
                     } else { handoff }
                     history
                 }
@@ -176,7 +270,7 @@ struct ShopOrderActions: View {
             Text([AppFormat.dateTime(completion.createdAt), completion.actor?.fullName].compactMap { $0 }.joined(separator: " · "))
                 .font(.caption).foregroundStyle(.secondary)
         }
-        DisclosureGroup(i18n.shop("Handoff progress", "交付进度")) {
+        DisclosureGroup(i18n.shop("Handoff progress", "交付进度"), isExpanded: $showProgress) {
             ForEach(order.lines.sorted { $0.id < $1.id }) { line in
                 let name = details.lineNames[line.id] ?? line.description
                 let delivered = details.delivered(line.id)
@@ -206,7 +300,7 @@ struct ShopOrderActions: View {
                 ForEach(entry.lines, id: \.orderLineId) { line in
                     LabeledContent(details.lineNames[line.orderLineId] ?? line.orderLineId, value: String(line.qty))
                 }
-                if facts.canCorrect == true, entry.kind != "CORRECTION", kind.isEmpty,
+                if details.permitsHandoff("CORRECTION", local: auth.isLocal), entry.kind != "CORRECTION", kind.isEmpty,
                    order.lines.contains(where: { details.limit($0, kind: "CORRECTION", original: entry) > 0 }) {
                     Button(i18n.shop("Correct handoff", "更正交付")) { begin("CORRECTION", entry) }
                 }
@@ -271,7 +365,10 @@ struct ShopOrderActions: View {
         busy = true
         defer { busy = false }
         do {
-            let _: EmptyResponse = try await APIClient.shared.request("/orders/\(order.id)/handoffs", method: "POST", body: payload)
+            let session = AppSessionIdentity(auth)
+            let _: EmptyResponse = try await APIClient.shared.request("/orders", pathSegments: [order.id, "handoffs"],
+                                                                      method: "POST", body: payload, expectedServerURL: session.server)
+            guard session.isCurrent(auth), !Task.isCancelled else { return }
             begin("")
             await reload()
         } catch {
@@ -286,7 +383,10 @@ struct ShopOrderActions: View {
 
     private var preparation: some View {
         Section(i18n.shop("Order preparation", "订单备货")) {
-            if let state = facts.fulfillmentStatus { Text(i18n.orderLabel(state)) }
+            if let state = facts.fulfillmentStatus { Text(i18n.orderLabel(details.expired ? "EXPIRED" : state)) }
+            if !details.activeSite {
+                Text(i18n.shop("This warehouse is inactive.", "此仓库已停用。")).foregroundStyle(.secondary)
+            }
             if let person = facts.retailContact {
                 ShopContactLinks(person: person)
             }
@@ -297,9 +397,11 @@ struct ShopOrderActions: View {
                     Label(i18n.shop("Appointment confirmed", "已确认预约"), systemImage: "checkmark.circle")
                 }
                 if facts.canConfirmPickup == true {
-                    Text(i18n.shop("Awaiting warehouse confirmation", "等待仓库确认")).foregroundStyle(.orange)
-                    Button(i18n.shop("Confirm pickup appointment", "确认自提预约")) {
-                        Task { await update("pickup-confirmation", ["pickupAt":at]) }
+                    Text(i18n.shop("Awaiting confirmation from head office", "等待总部确认")).foregroundStyle(.orange)
+                    if !auth.isLocal, details.activeSite {
+                        Button(i18n.shop("Confirm pickup appointment", "确认自提预约")) {
+                            Task { await update("pickup-confirmation", ["pickupAt":at]) }
+                        }
                     }
                 }
             }
@@ -315,25 +417,21 @@ struct ShopOrderActions: View {
                 LabeledContent(i18n.shop("Notice deadline", "通知截止"), value: displayTime(until))
             }
             if let text = facts.retailWrittenHoldNote { Text(text) }
-            if details.canHold {
+            if !auth.isLocal, details.activeSite, details.canHold {
                 DisclosureGroup(i18n.shop("Record pickup deadline", "记录自提截止时间")) {
                     if facts.retailReservationNoticeRequired == true {
                         Toggle(i18n.shop("Customer notified", "已通知客户"), isOn: $notice)
                     }
-                    DatePicker(i18n.shop("Until (local time)", "截止（本地时间）"), selection: $hold)
+                    AdaptiveDatePicker(i18n.shop("Until (local time)", "截止（本地时间）"), selection: $hold,
+                                       displayedComponents: [.date, .hourAndMinute])
+                        .environment(\.timeZone, TimeZone.current)
                     TextField(i18n.shop("Written agreement or notice", "书面承诺或通知详情"), text: $note, axis: .vertical)
                     Button(i18n.shop("Save deadline", "保存截止时间")) {
                         Task { await update(notice ? "pickup-notice" : "pickup-written-hold", ["until":hold.ISO8601Format(), "note":note]) }
                     }.disabled(note.nilIfBlank == nil || note.utf16.count > 2000)
                 }
             }
-            if facts.retailIdempotencyKey != nil && !details.closed && !["LEGACY_COMPLETE","FULFILLED"].contains(facts.handoffState ?? "") {
-                let current = facts.fulfillmentStatus ?? "PENDING"
-                if current == "PENDING" { statusButton("PROCESSING") }
-                if order.status == "CONFIRMED", ["PENDING","PROCESSING"].contains(current) {
-                    statusButton(order.fulfillment == "PICKUP" ? "READY_FOR_PICKUP" : "SHIPPED")
-                }
-            }
+            ForEach(details.preparationTargets, id: \.self) { value in statusButton(value) }
         }
     }
     private func statusButton(_ value: String) -> some View {
@@ -341,11 +439,15 @@ struct ShopOrderActions: View {
     }
 
     private func update(_ target: String, _ payload: [String:String]) async {
-        guard auth.canOperateShopOrders, !busy else { return }
+        guard auth.canOperateShopOrders, !busy,
+              details.permitsUpdate(target, payload: payload, local: auth.isLocal) else { return }
+        let session = AppSessionIdentity(auth)
         busy = true
         defer { busy = false }
         do {
-            let _: EmptyResponse = try await APIClient.shared.request("/retail/orders/\(order.id)/\(target)", method: "PATCH", body: payload)
+            let _: EmptyResponse = try await APIClient.shared.request("/retail/orders", pathSegments: [order.id, target],
+                                                                      method: "PATCH", body: payload, expectedServerURL: session.server)
+            guard session.isCurrent(auth), !Task.isCancelled else { return }
             error = nil
             notice = false
             note = ""
@@ -418,14 +520,14 @@ struct ShopSubstitutionsView: View {
     @State private var model: ShopSubstitutions?
     @State private var error: String?
     @State private var busy = false
-    private var path: String { "/orders/\(orderID)/substitution-authorization" }
+    private var segments: [String] { [orderID, "substitution-authorization"] }
     var body: some View {
         Form {
             if let error {
                 InlineErrorText(message: error)
                 Button(i18n.shop("Reload", "重新加载")) { Task { await load() } }
             }
-            if let model {
+            if auth.canManageShopInquiries, let model {
                 if let message { Label(message, systemImage: "checkmark.circle").foregroundStyle(.green) }
                 if let location = model.location { LabeledContent(i18n.shop("Warehouse", "仓库"), value: location) }
                 if !model.editable {
@@ -438,13 +540,13 @@ struct ShopSubstitutionsView: View {
                 }
                 ForEach(model.lines, id: \.orderLineId) { line in
                     ShopSubstitutionLine(data: model, line: line) { body in
-                        guard auth.canOperateShopOrders, pending, self.model?.editable == true, !busy else { return }
+                        guard auth.canManageShopInquiries, pending, self.model?.editable == true, !busy else { return }
                         message = nil
                         busy = true
                         defer { busy = false }
                         do {
-                            let response: ShopSubstitutions = try await APIClient.shared.request(path, method: "PUT", body: body)
-                            guard response.orderId == orderID, auth.canOperateShopOrders,
+                            let response: ShopSubstitutions = try await APIClient.shared.request("/orders", pathSegments: segments, method: "PUT", body: body)
+                            guard response.orderId == orderID, auth.canManageShopInquiries,
                                   response.lines.contains(where: { $0.orderLineId == line.orderLineId }) else { throw URLError(.badServerResponse) }
                             self.model = self.model?.merging(response, savedID: line.orderLineId)
                             message = response.alreadyApplied == true
@@ -461,13 +563,13 @@ struct ShopSubstitutionsView: View {
         .task { await load() }
     }
     private func load() async {
-        guard auth.canOperateShopOrders, !busy else { return }
+        guard auth.canManageShopInquiries, !busy else { return }
         busy = true
         message = nil
         defer { busy = false }
         do {
-            var response: ShopSubstitutions = try await APIClient.shared.request(path, cachePolicy: .reloadIgnoringLocalCacheData)
-            guard response.orderId == orderID, auth.canOperateShopOrders else { throw URLError(.badServerResponse) }
+            var response: ShopSubstitutions = try await APIClient.shared.request("/orders", pathSegments: segments, cachePolicy: .reloadIgnoringLocalCacheData)
+            guard response.orderId == orderID, auth.canManageShopInquiries else { throw URLError(.badServerResponse) }
             if !pending {
                 response.editable = false
                 response.readOnlyReason = "CLOSED"

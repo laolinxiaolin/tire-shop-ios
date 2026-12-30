@@ -129,7 +129,7 @@ struct WarehousePerformanceScreen: View {
                 }.disabled(from > to)
             }.environment(\.timeZone, ShopClock.timeZone)
 
-            if auth.has("accounting.view") && auth.has("sales.viewAll") {
+            if DestinationRegistry.isVisible("warehousePerformance", auth: auth) {
                 AccountingRead(path: AccountingRoute.query(path, applied), revision: revision) { (report: WarehousePerformanceReport) in
                     results(report)
                 }
@@ -204,7 +204,7 @@ struct StripeClearingScreen: View {
 
     var body: some View {
         List {
-            if auth.has("accounting.view") {
+            if DestinationRegistry.isVisible("stripeClearing", auth: auth) {
                 AccountingRead(path: "/payments/gateway/reconciliation", revision: revision) { (data: StripeClearingReport) in
                     Section {
                         LabeledContent(lang.accounting("Clearing", "清算账户") + " · " + data.glClearing.code, value: data.amount(data.glClearing.balance)).bold()

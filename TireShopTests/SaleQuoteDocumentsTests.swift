@@ -78,6 +78,29 @@ final class SaleQuoteDocumentsTests: XCTestCase {
         XCTAssertEqual(cart.pendingCreationIdempotencyKey, "in-flight")
     }
 
+    func testReturnReplacementAndRetentionPreventOrdinarySaleActions() throws {
+        for status in ["DRAFT", "QUOTE"] {
+            var linked = try sale(status: status)
+            linked.replacementForReturn = .init(id: "ret")
+            let restored = try JSONDecoder().decode(Sale.self, from: JSONEncoder().encode(linked))
+            XCTAssertEqual(restored.replacementForReturn?.id, "ret")
+            XCTAssertFalse(restored.canEditOrdinaryDraft)
+            XCTAssertFalse(restored.canDeleteOrdinaryDraft)
+            XCTAssertFalse(SaleQuoteAction.allCases.contains {
+                $0.isAvailable(for: restored, canView: true, canManage: true, demo: false)
+            })
+        }
+        var retained = try sale(status: "DRAFT")
+        retained.draftRetention = "RETURN"
+        XCTAssertFalse(retained.canEditOrdinaryDraft)
+        XCTAssertFalse(retained.canDeleteOrdinaryDraft)
+        retained.draftRetention = "FET"
+        XCTAssertTrue(retained.canEditOrdinaryDraft)
+        XCTAssertFalse(retained.canDeleteOrdinaryDraft)
+        retained.draftRetention = nil
+        XCTAssertTrue(retained.canDeleteOrdinaryDraft)
+    }
+
     private func sale(status: String = "QUOTE", total: String = "120.00", empty: Bool = false,
                       invoiced: Bool = false) throws -> Sale {
         let data = QuoteDocumentStub.fixture(status: status, total: total, empty: empty, invoiced: invoiced)

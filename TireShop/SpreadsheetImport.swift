@@ -11,7 +11,7 @@ enum SpreadsheetKind: String, CaseIterable {
     @MainActor func canImport(_ auth: AuthStore) -> Bool {
         guard auth.user?.isDemo != true else { return false }
         switch self {
-        case .customers: return auth.has("customers.manage") && auth.has("customers.view")
+        case .customers: return !auth.isLocal && auth.has("customers.manage") && auth.has("customers.view")
         case .suppliers: return auth.has("purchasing.manage") && auth.has("purchasing.view")
         case .inventory: return auth.has("inventory.manage") && auth.has("pricing.manage") && auth.has("inventory.view")
         }

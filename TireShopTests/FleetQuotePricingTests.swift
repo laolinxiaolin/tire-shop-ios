@@ -334,6 +334,18 @@ final class FleetQuotePricingTests: XCTestCase {
         XCTAssertEqual(try quote.saleInput().customerId, "wholesale")
     }
 
+    func testStaleReviewCannotSurviveWarehouseRoundTrip() async throws {
+        let quote = makeStore { _, _ in [self.preview()] }
+        quote.seed(from: try savedSale(), customer: try customer("fleet", level: .fleet))
+        let originalSite = quote.location
+        let prepared = try await quote.preparePriceRefresh()
+        let proposal = try XCTUnwrap(prepared)
+        quote.setLocation("OTHER")
+        quote.setLocation(originalSite)
+        XCTAssertThrowsError(try quote.acceptPrices(proposal))
+        XCTAssertEqual(quote.lines.first?.savedLineId, "saved-tire-line")
+    }
+
     func testStaleReviewCannotOverwriteQuantityChanges() async throws {
         let quote = makeStore { _, _ in [self.preview()] }
         quote.seed(from: try savedSale(), customer: try customer("fleet", level: .fleet))

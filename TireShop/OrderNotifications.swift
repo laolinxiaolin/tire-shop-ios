@@ -50,7 +50,7 @@ struct ShopBadgeRefresh: ViewModifier {
     }
 
     func body(content: Content) -> some View {
-        let watch = Watch(session: auth.canOperateShopOrders ? AppSessionIdentity(auth) : nil,
+        let watch = Watch(session: !auth.isLocal && auth.canOperateShopOrders ? AppSessionIdentity(auth) : nil,
                           active: phase == .active, revision: refresh)
         content
             .environment(\.shopUnread, counts)
@@ -87,7 +87,7 @@ struct ShopReadTracking: ViewModifier {
     let ids: [String]
 
     func body(content: Content) -> some View {
-        let visible = auth.canOperateShopOrders && phase == .active ? ids : []
+        let visible = !auth.isLocal && auth.canOperateShopOrders && phase == .active ? ids : []
         content.task(id: visible) {
             guard !visible.isEmpty, !Task.isCancelled else { return }
             let session = AppSessionIdentity(auth)

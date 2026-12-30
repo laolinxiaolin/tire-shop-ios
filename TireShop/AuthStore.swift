@@ -32,6 +32,7 @@ final class AuthStore: ObservableObject {
     @Published private(set) var sessionRevision = UUID()
     private var installedToken: String?
     private var restoring = false
+    private var refreshingRevision: UUID?
     private var removalPending = false
     private var pendingMFA: [String: (serverURL: String, revision: UUID)] = [:]
 
@@ -39,8 +40,7 @@ final class AuthStore: ObservableObject {
     @Published private(set) var restoreError: String?
     @Published var user: SessionUser? {
         didSet {
-            permissionSet = Set(user?.permissions ?? [])
-            approvalPermissionSet = Set(user?.approvalPermissions ?? [])
+            (permissionSet, approvalPermissionSet) = user?.warehouseGrants() ?? ([], [])
         }
     }
 
@@ -99,6 +99,7 @@ final class AuthStore: ObservableObject {
                 signOut()
                 return
             }
+            guard currentUser.hasValidAssignment else { signOut(); return }
             user = currentUser
             ready = true
         } catch {
@@ -175,6 +176,41 @@ final class AuthStore: ObservableObject {
         }
     }
 
+    /// Recheck the verified identity after a warehouse move or role change. Never
+    /// let a delayed response apply to another login or a different server.
+    func refreshSession() async {
+        let revision = sessionRevision
+        guard ready, let original = user, let token = installedToken, api.token == token,
+              refreshingRevision != revision else { return }
+        let server = Server.baseURL.absoluteString
+        refreshingRevision = revision
+        defer { if refreshingRevision == revision { refreshingRevision = nil } }
+        func current() -> Bool {
+            !Task.isCancelled && revision == sessionRevision && token == api.token &&
+                server == Server.baseURL.absoluteString && user?.id == original.id
+        }
+        do {
+            let fresh = try await api.currentSession()
+            guard current() else { return }
+            guard fresh.id == original.id, fresh.hasValidAssignment,
+                  original.warehouseScope == nil || fresh.warehouseScope != nil else {
+                signOut()
+                return
+            }
+            guard fresh != original else { return }
+            if !original.sameAccess(as: fresh) {
+                // Rotate both revisions so pending multipart uploads cannot use an earlier assignment.
+                api.token = token
+                sessionRevision = UUID()
+            }
+            user = fresh
+        } catch let error as APIError where error.status == 401 || error.status == 403 {
+            if current() { signOut() }
+        } catch {
+            // A transient transport failure does not grant new permissions.
+        }
+    }
+
     func signOut() {
         sessionRevision = UUID()
         pendingMFA.removeAll()
@@ -214,6 +250,10 @@ final class AuthStore: ObservableObject {
     }
 
     private func persist(token: String, user: SessionUser, serverURL: String) throws {
+        guard user.hasValidAssignment else {
+            throw APIError(status: 401, message: "Ask an administrator to assign an active warehouse before signing in.",
+                           code: "AUTH_WAREHOUSE_REQUIRED")
+        }
         try storage.save(SavedSession(token: token, serverURL: serverURL))
         removalPending = false
         sessionRevision = UUID()

@@ -142,7 +142,9 @@ struct SaleVoidSheet: View {
             review = result
             guard submit, result == .ready else { return }
             sent = true
-            let response = try await SalesAPI().voidSale(id: sale.id, reason: reason, server: session.server)
+            let response = try await SalesAPI().voidSale(id: sale.id, reason: reason,
+                                                         expectedInvoiceId: auth.user?.warehouseScope == nil ? nil : sale.invoice?.id,
+                                                         server: session.server)
             guard session.isCurrent(auth) else { return }
             switch response {
             case .approval:

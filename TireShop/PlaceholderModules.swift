@@ -51,7 +51,7 @@ struct NotificationsNativeView: View {
                 }
                 PagedListFooter(store: pages)
             }
-            if auth.has("payments.collect") || auth.has("settings.manage") {
+            if !auth.isLocal && (auth.has("payments.collect") || auth.has("settings.manage")) {
                 NavigationLink(value: AppRoute.tapToPayEducation) {
                     Label(i18n.shop("Learn about Tap to Pay on iPhone", "了解 iPhone 轻触收款"), systemImage: "wave.3.right.circle")
                 }
@@ -116,6 +116,13 @@ struct MonthlySalesSnapshot {
 }
 
 struct MonthlySalesNativeView: View {
+    var body: some View {
+        LedgerScopeView { _ in MonthlySalesScopedContent() }
+    }
+}
+
+private struct MonthlySalesScopedContent: View {
+    @Environment(\.ledgerFilter) private var ledger
     @EnvironmentObject private var auth: AuthStore
     @EnvironmentObject private var i18n: I18nStore
     @State private var from = DayFormat.monthStart
@@ -131,7 +138,8 @@ struct MonthlySalesNativeView: View {
     @State private var exportTarget: ExportTarget?
 
     private var period: SalesDateWindow { SalesDateWindow(from: from, to: to) }
-    private var canView: Bool { auth.has("accounting.view") && auth.has("sales.viewAll") }
+    private var canView: Bool { DestinationRegistry.isVisible("monthlySales", auth: auth) }
+    private var unavailable: String { i18n.shop("Unavailable", "暂无成本") }
 
     private enum ExportMode: String {
         case all = "All columns"
@@ -164,7 +172,7 @@ struct MonthlySalesNativeView: View {
                             Button("As shown") { Task { await export(.asShown) } }
                         } label: {
                             Label(activeExport != nil ? "Exporting..." : "Export", systemImage: "square.and.arrow.up")
-                        }
+                        }.disabled(!auth.canExportLedger)
                     }
                     .disabled(activeRequest != nil || activeExport != nil || !columnsReady)
                     .font(.subheadline)
@@ -174,10 +182,15 @@ struct MonthlySalesNativeView: View {
                         ("Amount", AppFormat.money(report.summary.amount)),
                         ("Sales tax", AppFormat.money(report.summary.salesTax)),
                         ("Total FET", AppFormat.money(report.summary.totalFet)),
-                        (i18n.shop("Total cost", "总成本"), AppFormat.money(report.summary.totalCost)),
-                        ("Gross profit", AppFormat.money(report.summary.amount - report.summary.totalCost))
+                        (i18n.shop("Total cost", "总成本"), report.summary.totalCost.map { AppFormat.money($0) } ?? unavailable),
+                        (i18n.shop("Gross profit", "毛利润"), report.summary.totalCost.map { AppFormat.money(report.summary.amount - $0) } ?? unavailable)
                     ])
 
+                    if report.summary.totalCost == nil {
+                        let missing = report.summary.unvaluedLineCount ?? report.rows.filter { $0.totalCost == nil }.count
+                        Text(i18n.shop("Cost and gross profit are unavailable. Missing costs on \(missing) lines.", "有 \(missing) 条明细缺少成本，无法汇总成本和毛利润。"))
+                            .font(.subheadline).foregroundStyle(Theme.warning)
+                    }
                     let count = report.summary.lineCount
                     SectionHeader(i18n.shop(count == 1 ? "1 line" : "\(count) lines", "共 \(count) 条明细"))
 
@@ -234,7 +247,7 @@ struct MonthlySalesNativeView: View {
         defer { if activeRequest == request { activeRequest = nil } }
         errorMessage = nil
         do {
-            let report = try await MonthlySalesAPI().report(from: selection.from, to: selection.to)
+            let report = try await MonthlySalesAPI(warehouseID: ledger.warehouseID).report(from: selection.from, to: selection.to)
             guard activeRequest == request, selection == period, !Task.isCancelled,
                   session.isCurrent(auth), canView else { return }
             snapshot = MonthlySalesSnapshot(period: selection, report: report)
@@ -247,7 +260,7 @@ struct MonthlySalesNativeView: View {
 
     @MainActor
     private func export(_ mode: ExportMode) async {
-        guard canView, let snapshot, snapshot.data(for: period) != nil, !selectedColumns.isEmpty,
+        guard canView, auth.canExportLedger, let snapshot, snapshot.data(for: period) != nil, !selectedColumns.isEmpty,
               activeRequest == nil, activeExport == nil, !Task.isCancelled else { return }
         let session = AppSessionIdentity(auth)
         let request = UUID()
@@ -255,7 +268,7 @@ struct MonthlySalesNativeView: View {
         defer { if activeExport == request { activeExport = nil } }
         errorMessage = nil
         do {
-            let url = try await MonthlySalesAPI().export(
+            let url = try await MonthlySalesAPI(warehouseID: ledger.warehouseID).export(
                 from: snapshot.period.from,
                 to: snapshot.period.to,
                 columns: exportColumns(includeAll: mode == .all)
@@ -359,8 +372,8 @@ enum MonthlySalesColumnKey: String, CaseIterable, Identifiable, TableField {
         case .amount: return AppFormat.money(row.amount)
         case .taxRate: return String(format: "%.2f%%", row.taxRate * 100)
         case .salesTax: return AppFormat.money(row.salesTax)
-        case .unitCost: return AppFormat.money(row.unitCost)
-        case .totalCost: return AppFormat.money(row.totalCost)
+        case .unitCost: return row.unitCost.map { AppFormat.money($0) } ?? (language == .zh ? "暂无成本" : "Unavailable")
+        case .totalCost: return row.totalCost.map { AppFormat.money($0) } ?? (language == .zh ? "暂无成本" : "Unavailable")
         case .paymentMethod: return row.paymentMethod
         case .unitFet: return AppFormat.money(row.unitFet)
         case .totalFet: return AppFormat.money(row.totalFet)
